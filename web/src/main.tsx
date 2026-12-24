@@ -1,3 +1,4 @@
+import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -38,6 +39,8 @@ type Device = {
   id: string;
   name: string;
   created: string;
+  transport: string | null;
+  sync: keyof typeof phases;
   status: keyof typeof statuses;
 };
 function Status({ status }: { status: Device["status"] }) {
@@ -71,7 +74,9 @@ async function api<T>(path: string, data?: unknown): Promise<T> {
           409:
             path === "devices"
               ? "此国标编号已存在"
-              : "管理员状态已改变，请刷新页面",
+              : path.endsWith("/catalog")
+                ? "设备未连接，请等待重新注册"
+                : "管理员状态已改变，请刷新页面",
         } as Record<number, string>
       )[res.status] || "服务暂时不可用",
     );
@@ -298,6 +303,18 @@ function Access({ setup }: { setup: boolean }) {
   );
 }
 function Devices() {
+  const [tree, view] = useState(false),
+    [channels, setChannels] = useState<Channel[]>([]),
+    [feedback, notice] = useState("");
+  async function sync(id: string) {
+    notice("");
+    try {
+      await api("devices/" + id + "/catalog", {});
+      await load();
+    } catch (e) {
+      notice((e as Error).message);
+    }
+  }
   const [rows, set] = useState<Device[]>(),
     [q, search] = useState(""),
     [error, fail] = useState(""),
@@ -309,9 +326,13 @@ function Devices() {
   async function load() {
     const seq = ++request.current;
     try {
-      const data = await api<Device[]>("devices");
+      const [data, items] = await Promise.all([
+        api<Device[]>("devices"),
+        tree ? api<Channel[]>("channels") : Promise.resolve(null),
+      ]);
       if (seq !== request.current) return;
       set(data);
+      if (items) setChannels(items);
       fail("");
       stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     } catch (e) {
@@ -327,7 +348,9 @@ function Devices() {
         !modal.current?.open
       ) {
         e.preventDefault();
-        input.current?.focus();
+        if (tree)
+          document.querySelector<HTMLInputElement>(".catalog input")?.focus();
+        else input.current?.focus();
       }
     }
     window.addEventListener("keydown", key);
@@ -342,7 +365,7 @@ function Devices() {
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("keydown", key);
     };
-  }, []);
+  }, [tree]);
   const results = rows?.filter((d) =>
     (d.id + d.name).toLowerCase().includes(q.toLowerCase().trim()),
   );
@@ -376,91 +399,127 @@ function Devices() {
           </Button>
         </div>
         <p>
-          SIP / UDP ·{" "}
+          GB/T 28181 ·{" "}
           {rows
             ? `${rows.filter((d) => d.status === "online").length} / ${rows.length} 台在线`
             : "—"}{" "}
           {updated && ` · 上次更新 ${updated}`}
         </p>
-        <div className="panel">
-          <div className="row">
-            <Search size={16} />
-            <Input
-              aria-label="搜索设备"
-              ref={input}
-              value={q}
-              onChange={(e) => search(e.target.value)}
-              placeholder="搜索设备名称或编号"
-            />
-            <kbd>Ctrl K</kbd>
-          </div>
-          {error && (
-            <p role="alert">
-              {error}，设备状态未更新。<button onClick={load}>重试</button>
-            </p>
-          )}
-          {(!error || rows) && (
-            <div className="scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>设备名称</th>
-                    <th>国标编号</th>
-                    <th>登记时间</th>
-                    <th>接入状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {!rows
-                    ? [1, 2, 3].map((i) => (
-                        <tr key={i}>
-                          {[1, 2, 3, 4].map((j) => (
-                            <td key={j}>
-                              <div className="skeleton" />
+        <nav className="tabs" aria-label="设备视图">
+          <button aria-pressed={!tree} onClick={() => view(false)}>
+            设备列表
+          </button>
+          <button aria-pressed={tree} onClick={() => view(true)}>
+            通道目录
+          </button>
+        </nav>
+        {feedback && <p role="alert">{feedback}</p>}
+        {tree ? (
+          <>
+            {error && (
+              <p role="alert">
+                {error}，目录未更新。<button onClick={load}>重试</button>
+              </p>
+            )}
+            <Catalog devices={rows ?? []} channels={channels} sync={sync} />
+          </>
+        ) : (
+          <div className="panel">
+            <div className="row">
+              <Search size={16} />
+              <Input
+                aria-label="搜索设备"
+                ref={input}
+                value={q}
+                onChange={(e) => search(e.target.value)}
+                placeholder="搜索设备名称或编号"
+              />
+              <kbd>Ctrl K</kbd>
+            </div>
+            {error && (
+              <p role="alert">
+                {error}，设备状态未更新。<button onClick={load}>重试</button>
+              </p>
+            )}
+            {(!error || rows) && (
+              <div className="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>设备名称</th>
+                      <th>国标编号</th>
+                      <th>登记时间</th>
+                      <th>接入状态</th>
+                      <th>目录同步</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {!rows
+                      ? [1, 2, 3].map((i) => (
+                          <tr key={i}>
+                            {[1, 2, 3, 4, 5, 6].map((j) => (
+                              <td key={j}>
+                                <div className="skeleton" />
+                              </td>
+                            ))}
+                          </tr>
+                        ))
+                      : results?.map((d) => (
+                          <tr key={d.id}>
+                            <td>
+                              <Cctv size={16} />
+                              {d.name}
                             </td>
-                          ))}
-                        </tr>
-                      ))
-                    : results?.map((d) => (
-                        <tr key={d.id}>
-                          <td>
-                            <Cctv size={16} />
-                            {d.name}
-                          </td>
-                          <td>{d.id}</td>
-                          <td>
-                            {new Date(
-                              d.created.replace(" ", "T") + "Z",
-                            ).toLocaleString("zh-CN", { hour12: false })}
-                          </td>
-                          <td>
-                            <Status status={d.status} />
-                          </td>
-                        </tr>
-                      ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {!error && results?.length === 0 && (
-            <div className="empty">
-              <Server />
-              {rows?.length ? "未找到匹配设备" : "暂无设备档案"}
-              {!rows?.length && (
-                <span>
-                  先登记设备，再在 data/sip.json 中配置接入密码并重启服务。
-                </span>
-              )}
-              <Button
-                variant="outline"
-                onClick={rows?.length ? () => search("") : open}
-              >
-                {rows?.length ? "清空搜索" : "登记第一台设备"}
-              </Button>
-            </div>
-          )}
-          <footer>共 {results?.length ?? "—"} 台设备</footer>
-        </div>
+                            <td>{d.id}</td>
+                            <td>
+                              {new Date(
+                                d.created.replace(" ", "T") + "Z",
+                              ).toLocaleString("zh-CN", { hour12: false })}
+                            </td>
+                            <td>
+                              <Status status={d.status} /> {d.transport}
+                            </td>
+                            <td>{phases[d.sync]}</td>
+                            <td>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={
+                                  d.status !== "online" ||
+                                  ["queued", "syncing"].includes(d.sync)
+                                }
+                                onClick={() => sync(d.id)}
+                              >
+                                同步目录
+                              </Button>
+                            </td>
+                          </tr>
+                        ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {!error && results?.length === 0 && (
+              <div className="empty">
+                <Server />
+                {rows?.length ? "未找到匹配设备" : "暂无设备档案"}
+                {!rows?.length && (
+                  <span>
+                    先登记设备，再在 data/sip.json 中配置接入密码并重启服务。
+                  </span>
+                )}
+                <Button
+                  variant="outline"
+                  onClick={rows?.length ? () => search("") : open}
+                >
+                  {rows?.length ? "清空搜索" : "登记第一台设备"}
+                </Button>
+              </div>
+            )}
+            <footer>共 {results?.length ?? "—"} 台设备</footer>
+          </div>
+        )}
         <dialog ref={modal} aria-label="添加设备">
           <form
             onSubmit={async (e) => {

@@ -184,9 +184,32 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     let state = a.presence.read().await;
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|(id, name, created)| json!({ "id":id,"name":name,"created":created,"status":state.status(&id) }))
+            .map(|(id, name, created)| json!({ "id":id,"name":name,"created":created,"status":state.status(&id),"transport":state.transport(&id),"sync":state.sync_status(&id) }))
             .collect(),
     )))
+}
+async fn channels(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    use sqlx::Row;
+    authorize(&a, &h, "device:list", "*").await?;
+    let rows=sqlx::query("SELECT channel_id,device_id,code,name,parent,status,updated FROM channels ORDER BY device_id,code")
+        .fetch_all(&a.db).await.map_err(internal)?;
+    Ok(Json(Value::Array(rows.into_iter().map(|row|{
+        let field=|k:&str|row.get::<String,_>(k);
+        json!({"id":field("channel_id"),"device":field("device_id"),"code":field("code"),"name":field("name"),"parent":field("parent"),"status":field("status"),"updated":field("updated")})
+    }).collect())))
+}
+async fn sync_catalog(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Code, Code> {
+    authorize(&a, &h, "device:list", "*").await?;
+    authorize(&a, &h, "device:add", &id).await?;
+    if a.presence.write().await.request_sync(&id) {
+        Ok(Code::ACCEPTED)
+    } else {
+        Err(Code::CONFLICT)
+    }
 }
 #[derive(Deserialize)]
 struct Device {
@@ -218,6 +241,8 @@ fn router(a: App) -> Router {
         .route("/api/v1/me", get(me))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
+        .route("/api/v1/channels", get(channels))
+        .route("/api/v1/devices/{id}/catalog", post(sync_catalog))
         .route("/api/v1/devices", get(devices).post(add))
         .layer(middleware::from_fn(
             |req: axum::extract::Request, next: middleware::Next| async move {

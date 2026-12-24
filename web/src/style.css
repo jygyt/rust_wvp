@@ -373,3 +373,106 @@ dialog::backdrop {
   text-align: center;
   font-size: 13px;
 }
+.tabs {
+  display: flex;
+  gap: 24px;
+  border-bottom: 1px solid var(--border);
+  margin-top: 16px;
+}
+.tabs button {
+  padding: 8px 4px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+}
+.tabs button[aria-pressed="true"] {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.tabs ~ .panel {
+  margin-top: 16px;
+}
+.catalog {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  overflow: hidden;
+}
+.catalog aside {
+  border-right: 1px solid var(--border);
+  padding: 8px;
+  max-height: 68vh;
+  overflow: auto;
+}
+.catalog aside button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 8px;
+  gap: 8px;
+  text-align: left;
+  border-radius: 4px;
+}
+.catalog aside button[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.catalog aside button:hover {
+  background: var(--bg);
+}
+.catalog aside button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--blue) 6%, transparent);
+  color: var(--blue);
+  box-shadow: inset 2px 0 var(--blue);
+}
+.catalog aside span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.catalog aside svg {
+  flex-shrink: 0;
+}
+.catalog aside b {
+  margin-left: auto;
+  font:
+    12px "IBM Plex Mono",
+    monospace;
+}
+.catalog aside .leaf {
+  padding-left: 32px;
+}
+.catalog section > .row {
+  flex-wrap: wrap;
+}
+.catalog section input {
+  flex: 1;
+  min-width: 140px;
+}
+.catalog section .row span,
+.catalog footer button:first-child {
+  margin-left: auto;
+}
+.catalog footer.row {
+  font-variant-numeric: tabular-nums;
+  justify-content: start;
+  flex-wrap: wrap;
+}
+.catalog .scroll {
+  max-height: 60vh;
+}
+.catalog th {
+  position: sticky;
+  top: 0;
+}
+@media (max-width: 850px) {
+  .catalog {
+    grid-template-columns: 100%;
+  }
+  .catalog aside {
+    max-height: 192px;
+    border-bottom: 1px solid var(--border);
+    border-right: none;
+  }
+  .catalog aside button,
+  .tabs button {
+    min-height: 44px;
+  }
+}

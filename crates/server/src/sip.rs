@@ -1,4 +1,6 @@
-//! Direct GB/T 28181 endpoints over UDP. A single task owns registration transactions.
+//! Direct GB/T 28181 endpoints. One event loop owns SIP transactions.
+mod catalog;
+mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
 use serde::Deserialize;
 use sqlx::SqlitePool;
@@ -10,6 +12,8 @@ use tokio::{net::UdpSocket, sync::RwLock, time::Instant};
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddrV4,
+    #[serde(default)]
+    tcp: bool,
     platform_id: String,
     realm: String,
     passwords: HashMap<String, String>,
@@ -36,7 +40,7 @@ impl Config {
     }
 }
 struct Registration {
-    peer: std::net::SocketAddr,
+    peer: Peer,
     expires: Instant,
     seen: Instant,
     last_message: Option<(String, u32)>,
@@ -48,9 +52,25 @@ impl Registration {
 }
 #[derive(Default)]
 pub struct Presence {
+    sync: HashMap<String, &'static str>,
     devices: HashMap<String, Option<Registration>>,
 }
 impl Presence {
+    pub fn sync_status(&self, id: &str) -> &'static str {
+        self.sync.get(id).copied().unwrap_or("idle")
+    }
+    pub fn request_sync(&mut self, id: &str) -> bool {
+        if self.status(id) != "online" {
+            return false;
+        }
+        if self.sync_status(id) != "syncing" {
+            self.sync.insert(id.into(), "queued");
+        }
+        true
+    }
+    pub fn transport(&self, id: &str) -> Option<&'static str> {
+        self.devices.get(id)?.as_ref().map(|r| r.peer.protocol())
+    }
     pub fn status(&self, id: &str) -> &'static str {
         match self.devices.get(id) {
             None => "unconfigured",
@@ -71,12 +91,33 @@ pub async fn start(db: SqlitePool, presence: Shared) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("Invalid data/sip.json"))?;
     cfg.validate()?;
     let socket = UdpSocket::bind(cfg.listen).await?;
+    let tcp = if cfg.tcp {
+        Some(tokio::net::TcpListener::bind(cfg.listen).await?)
+    } else {
+        None
+    };
     println!("SIP UDP {}", socket.local_addr()?);
+    if let Some(listener) = &tcp {
+        println!("SIP TCP {}", listener.local_addr()?);
+    }
     let server = Registrar::new(cfg, db, presence).await;
-    tokio::spawn(server.run(socket));
+    tokio::spawn(server.run(socket, tcp));
     Ok(())
 }
-type Peer = std::net::SocketAddr;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Peer {
+    addr: std::net::SocketAddr,
+    connection: Option<u64>,
+}
+impl Peer {
+    fn protocol(self) -> &'static str {
+        if self.connection.is_some() {
+            "TCP"
+        } else {
+            "UDP"
+        }
+    }
+}
 struct Challenge {
     nonce: String,
     until: Instant,
@@ -92,6 +133,7 @@ struct Registrar {
     cfg: Config,
     db: SqlitePool,
     presence: Shared,
+    catalogs: HashMap<String, catalog::Batch>,
     challenges: HashMap<String, Challenge>,
     replies: HashMap<String, Cached>,
 }
@@ -102,30 +144,16 @@ impl Registrar {
             cfg,
             db,
             presence,
+            catalogs: HashMap::new(),
             challenges: HashMap::new(),
             replies: HashMap::new(),
         }
     }
-    async fn run(mut self, socket: UdpSocket) {
-        let mut buf = [0u8; 16385];
-        loop {
-            let (n, peer) = match socket.recv_from(&mut buf).await {
-                Ok(p) => p,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            if n > 16384 {
-                continue;
-            }
-            if let Some(reply) = self.process(&buf[..n], peer).await {
-                let _ = socket.send_to(reply.as_bytes(), peer).await;
-            }
-        }
-    }
     async fn process(&mut self, packet: &[u8], peer: Peer) -> Option<String> {
         let req = Request::parse(packet)?;
+        if !req.headers["via"].starts_with(&format!("SIP/2.0/{} ", peer.protocol())) {
+            return None;
+        }
         let id = req.id;
         let now = Instant::now();
         let reply = |code, fields: &str| req.response(peer, code, fields);
@@ -140,7 +168,11 @@ impl Registrar {
             if reg.peer != peer || !reg.online(now) {
                 return Some(reply("403 Forbidden", ""));
             }
-            if !keepalive(req.body, id) {
+            if !keepalive(&req.body, id) {
+                drop(state);
+                if let Some(code) = self.receive_catalog(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
                 return Some(reply("400 Bad Request", ""));
             }
             let seq = (req.headers["call-id"].to_owned(), req.seq);
@@ -213,7 +245,19 @@ impl Registrar {
         };
         let response = if valid {
             self.challenges.remove(id);
-            self.presence.write().await.devices.insert(
+            let mut state = self.presence.write().await;
+            let changed = state
+                .devices
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_none_or(|r| r.peer != peer || !r.online(now));
+            if changed || ttl == 0 {
+                self.catalogs.remove(id);
+                state
+                    .sync
+                    .insert(id.to_owned(), if ttl == 0 { "idle" } else { "queued" });
+            }
+            state.devices.insert(
                 id.to_owned(),
                 Some(Registration {
                     peer,
@@ -272,12 +316,20 @@ struct Request<'a> {
     uri: &'a str,
     id: &'a str,
     headers: HashMap<String, &'a str>,
-    body: &'a str,
+    body: std::borrow::Cow<'a, str>,
     seq: u32,
 }
 impl<'a> Request<'a> {
     fn parse(packet: &'a [u8]) -> Option<Self> {
-        let (head, body) = std::str::from_utf8(packet).ok()?.split_once("\r\n\r\n")?;
+        let offset = packet.windows(4).position(|b| b == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&packet[..offset]).ok()?;
+        let raw = &packet[offset + 4..];
+        let body = match std::str::from_utf8(raw) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => {
+                encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw)?
+            }
+        };
         let mut lines = head.split("\r\n");
         let (method, uri) = lines.next()?.strip_suffix(" SIP/2.0")?.split_once(' ')?;
         if !matches!(method, "REGISTER" | "MESSAGE") {
@@ -298,8 +350,8 @@ impl<'a> Request<'a> {
                 return None;
             }
         }
-        if headers.get("content-length")?.parse::<usize>().ok()? != body.len()
-            || !headers.get("via")?.starts_with("SIP/2.0/UDP ")
+        if headers.get("content-length")?.parse::<usize>().ok()? != raw.len()
+            || headers.get("via")?.is_empty()
             || headers.get("call-id")?.is_empty()
         {
             return None;
@@ -329,9 +381,9 @@ impl<'a> Request<'a> {
             .filter(|v| *v != "rport" && !v.starts_with("rport=") && !v.starts_with("received="))
             .collect::<Vec<_>>()
             .join(";");
-        via.push_str(&format!(";received={}", peer.ip()));
+        via.push_str(&format!(";received={}", peer.addr.ip()));
         if h["via"].contains(";rport") {
-            via.push_str(&format!(";rport={}", peer.port()))
+            via.push_str(&format!(";rport={}", peer.addr.port()))
         }
         let tag = if h["to"].contains(";tag=") {
             ""
