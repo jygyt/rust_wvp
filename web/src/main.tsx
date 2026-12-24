@@ -1,3 +1,4 @@
+import { Live } from "./live";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -392,7 +393,9 @@ function MediaCheck() {
   );
 }
 function Devices() {
-  const [tree, view] = useState(false),
+  const [tab, view] = useState("devices"),
+    [initial, choose] = useState<Channel | null>(null),
+    tree = tab !== "devices",
     [channels, setChannels] = useState<Channel[]>([]),
     [feedback, notice] = useState("");
   async function sync(id: string) {
@@ -438,7 +441,9 @@ function Devices() {
       ) {
         e.preventDefault();
         if (tree)
-          document.querySelector<HTMLInputElement>(".catalog input")?.focus();
+          document
+            .querySelector<HTMLInputElement>(".catalog input,.live input")
+            ?.focus();
         else input.current?.focus();
       }
     }
@@ -481,7 +486,7 @@ function Devices() {
       </header>
       <main className="devices">
         <div className="row">
-          <h1>国标设备</h1>
+          <h1>{tab === "live" ? "实时监控" : "国标设备"}</h1>
           <div className="flex flex-wrap gap-2 justify-end">
             <MediaCheck />
             <Button onClick={open}>
@@ -498,11 +503,23 @@ function Devices() {
           {updated && ` · 上次更新 ${updated}`}
         </p>
         <nav className="tabs" aria-label="设备视图">
-          <button aria-pressed={!tree} onClick={() => view(false)}>
+          <button aria-pressed={!tree} onClick={() => view("devices")}>
             设备列表
           </button>
-          <button aria-pressed={tree} onClick={() => view(true)}>
+          <button
+            aria-pressed={tab === "catalog"}
+            onClick={() => view("catalog")}
+          >
             通道目录
+          </button>
+          <button
+            aria-pressed={tab === "live"}
+            onClick={() => {
+              choose(null);
+              view("live");
+            }}
+          >
+            实时监控
           </button>
         </nav>
         {feedback && <p role="alert">{feedback}</p>}
@@ -513,7 +530,23 @@ function Devices() {
                 {error}，目录未更新。<button onClick={load}>重试</button>
               </p>
             )}
-            <Catalog devices={rows ?? []} channels={channels} sync={sync} />
+            {tab === "live" ? (
+              <Live
+                devices={rows ?? []}
+                channels={channels}
+                initial={initial}
+              />
+            ) : (
+              <Catalog
+                devices={rows ?? []}
+                channels={channels}
+                sync={sync}
+                play={(channel) => {
+                  choose(channel);
+                  view("live");
+                }}
+              />
+            )}
           </>
         ) : (
           <div className="panel">

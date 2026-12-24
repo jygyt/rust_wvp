@@ -185,7 +185,7 @@ impl Registrar {
         let mut expired = Vec::new();
         {
             let mut state = self.presence.write().await;
-            let Presence { devices, sync } = &mut *state;
+            let Presence { devices, sync, .. } = &mut *state;
             for (id, status) in sync.iter_mut() {
                 let reg = devices
                     .get(id)

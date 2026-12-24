@@ -1,6 +1,6 @@
 # Rust WVP 实施方案
 
-目标为数百路规模的视频接入与管理平台。当前开发版支持管理员初始化、登录、退出、SQLite 会话持久化、国标设备登记与搜索，以及可选的 SIP UDP/TCP 注册、心跳、注销、Catalog 目录同步及通道查询。尚未实现视频播放、多用户管理或 PostgreSQL 运行模式。
+目标为数百路规模的视频接入与管理平台。当前开发版支持管理员初始化、登录、退出、SQLite 会话持久化、国标设备登记与搜索，以及可选的 SIP UDP/TCP 注册、心跳、注销、Catalog 目录同步、通道查询和 WS-FLV 实时预览。尚未实现多用户管理或 PostgreSQL 运行模式。
 
 - [架构、容量和实施路线](docs/architecture.md)
 - [功能对照和验收清单](docs/parity.md)
@@ -73,3 +73,13 @@ cargo run --locked
 从项目根目录执行 `cargo run --locked -- --check-zlm`，或登录后打开「国标设备 → 媒体节点」。每次检测重新读取配置，通过 POST 表单调用 getServerConfig，不跟随重定向，也不使用系统代理。HTTP 会明文传送密钥和配置，只有显式设置 allow_plain_http 为 true 才会发送。优先使用证书有效的 HTTPS。
 
 POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响应仅包含状态、服务地址和媒体节点编号。检测成功只代表控制接口可达且鉴权通过，不代表设备能向 RTP 端口发流或浏览器可播放。不会修改 Hook 或其他节点配置。
+
+## 实时监控开发版
+
+先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264 的桌面浏览器为基线，静音播放。
+
+- 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体使用 UDP RTP/PS。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
+- 点击预览会在配置的节点申请动态端口，使用本次生成的独立流名。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应 UDP 端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，浏览器直连 ZLM 的 /rtp/{stream}.live.flv。此版本不修改节点配置或 Hook。
+- POST /api/v1/live-sessions 接收 channel_id，返回 lease。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，同通道复用源流，最后一个租约释放后宽限 10 秒再拆流。首次升级会为内置管理员添加 live:play。
+- 限制：仅在可信隔离网联调。管理端校验点播与续租权限，播放地址尚未接入 ZLM 单用户票据和踢流。知道地址的其他客户端可能在源流存续期间访问视频，不能依赖当前版本实现逐连接撤权。开启其他系统的 on_play 鉴权也可能导致预览被拒绝。服务异常退出后尚无对话恢复，RTP 回收失败需核查节点。
+- 验证：cargo test --locked live::tests 在回环地址模拟 SIP 和 ZLM 管理接口，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC、双浏览器观看与最后一路关闭后的端口回收。

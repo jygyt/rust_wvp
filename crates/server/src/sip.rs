@@ -1,5 +1,7 @@
 //! Direct GB/T 28181 endpoints. One event loop owns SIP transactions.
 mod catalog;
+mod dialog;
+pub use dialog::Dialog;
 mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
 use serde::Deserialize;
@@ -50,12 +52,26 @@ impl Registration {
         now < self.expires && now.duration_since(self.seen) < Duration::from_secs(180)
     }
 }
+type Signaling = (
+    tokio::sync::mpsc::Sender<(Peer, String)>,
+    String,
+    String,
+    String,
+);
 #[derive(Default)]
 pub struct Presence {
+    sender: Option<Signaling>,
+    routes: HashMap<String, dialog::Route>,
     sync: HashMap<String, &'static str>,
     devices: HashMap<String, Option<Registration>>,
 }
 impl Presence {
+    pub fn ssrc_domain(&self, device: &str) -> Option<String> {
+        if self.status(device) != "online" {
+            return None;
+        }
+        self.sender.as_ref()?.2.get(3..8).map(str::to_owned)
+    }
     pub fn sync_status(&self, id: &str) -> &'static str {
         self.sync.get(id).copied().unwrap_or("idle")
     }
@@ -414,4 +430,4 @@ fn keepalive(body: &str, id: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

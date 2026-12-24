@@ -100,6 +100,13 @@ impl Registrar {
         let (events, mut incoming) = mpsc::channel(128);
         let mut outputs = HashMap::new();
         let mut serial = 0u64;
+        let (sender, mut outbox) = mpsc::channel(512);
+        self.presence.write().await.sender = Some((
+            sender,
+            self.cfg.platform_id.clone(),
+            self.cfg.realm.clone(),
+            self.cfg.listen.to_string(),
+        ));
         loop {
             let event = tokio::select! {
                 _=tick.tick()=>{
@@ -121,11 +128,17 @@ impl Registrar {
                     tokio::spawn(connection(stream,peer,events.clone(),rx));
                     continue
                 }
+                Some((peer,packet))=outbox.recv()=>{send(&socket,&outputs,peer,packet).await;continue}
                 Some(event)=incoming.recv()=>event
             };
             match event {
                 Event::Packet(peer, packet) => {
-                    if let Some(reply) = self.process(&packet, peer).await {
+                    let reply = if packet.starts_with(b"SIP/2.0 ") || packet.starts_with(b"BYE ") {
+                        self.presence.read().await.route(peer, &packet)
+                    } else {
+                        self.process(&packet, peer).await
+                    };
+                    if let Some(reply) = reply {
                         send(&socket, &outputs, peer, reply).await;
                     }
                 }

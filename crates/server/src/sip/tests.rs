@@ -333,3 +333,21 @@ async fn partial_preserves_old_channels() {
         1
     );
 }
+
+pub(crate) async fn camera() -> (Shared, UdpSocket, tokio::task::JoinHandle<()>) {
+    let (service, _, state) = fixture().await;
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ipc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    ipc.connect(server.local_addr().unwrap()).await.unwrap();
+    let task = tokio::spawn(service.run(server, None));
+    let challenge = exchange(&ipc, &register(1, 3600, ""), 401).await;
+    exchange(&ipc, &register(2, 3600, &sign(&challenge, PW)), 200).await;
+    let mut buf = [0; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let sn = query_sn(std::str::from_utf8(&buf[..n]).unwrap());
+    exchange(&ipc, &catalog(sn, 1, A, "IPC"), 200).await;
+    (state, ipc, task)
+}

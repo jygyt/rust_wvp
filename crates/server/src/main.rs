@@ -1,3 +1,4 @@
+mod live;
 mod sip;
 mod store;
 mod zlm;
@@ -23,6 +24,7 @@ struct App {
     db: SqlitePool,
     auth: SaTokenState,
     presence: sip::Shared,
+    live: live::Pool,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
@@ -38,10 +40,24 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         .timeout(86400)
         .token_style(TokenStyle::Random64)
         .build();
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM admins)")
+        .fetch_one(&db)
+        .await?
+    {
+        let actions: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT action FROM grants WHERE account='admin'")
+                .fetch_all(&db)
+                .await?;
+        auth.manager
+            .set_permissions("admin", actions)
+            .await
+            .map_err(|_| sqlx::Error::Protocol("Permission initialization failed".into()))?;
+    }
     Ok(App {
         db,
         auth,
         presence: Default::default(),
+        live: Default::default(),
     })
 }
 fn token(h: &HeaderMap) -> Result<TokenValue, Code> {
@@ -117,7 +133,7 @@ async fn login(
             .execute(&mut *tx)
             .await
             .map_err(|_| Code::CONFLICT)?;
-        sqlx::query("INSERT INTO grants VALUES('admin','administrator','device:list','*'),('admin','administrator','device:add','*')").execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("INSERT INTO grants VALUES('admin','administrator','device:list','*'),('admin','administrator','device:add','*'),('admin','administrator','live:play','*')").execute(&mut *tx).await.map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     }
     let actions: Vec<String> =
@@ -146,6 +162,7 @@ async fn logout(
     State(a): State<App>,
     h: HeaderMap,
 ) -> Result<[(header::HeaderName, &'static str); 1], Code> {
+    a.live.logout(token(&h)?.as_str()).await;
     a.auth.manager.logout(&token(&h)?).await.map_err(internal)?;
     Ok([(
         header::SET_COOKIE,
@@ -245,6 +262,9 @@ async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Healt
 fn router(a: App) -> Router {
     Router::new()
         .route("/api/v1/me", get(me))
+        .route("/api/v1/live-sessions", post(live::start))
+        .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
+        .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
         .route("/api/v1/media/check", post(check_zlm))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))

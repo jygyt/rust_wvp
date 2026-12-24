@@ -1,0 +1,205 @@
+.live-tools,
+.layouts,
+.live-body,
+.tile-name,
+.live aside button,
+.live-hint button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.live-tools {
+  padding: 8px 12px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+}
+.live-tools > button,
+.layouts button {
+  height: 36px;
+  min-width: 36px;
+  display: grid;
+  place-content: center;
+  border-radius: 4px;
+}
+.live-tools > button:last-child {
+  display: flex;
+}
+.layouts {
+  margin-left: auto;
+  gap: 4px;
+}
+.layouts button {
+  font-variant-numeric: tabular-nums;
+}
+.live-tools button[aria-pressed="true"] {
+  background: var(--blue);
+  color: var(--on);
+}
+.live-body {
+  align-items: stretch;
+  height: max(320px, calc(100dvh - 268px));
+  gap: 0;
+}
+.live aside {
+  width: 224px;
+  flex-shrink: 0;
+  overflow: auto;
+  padding: 8px;
+}
+.live aside label {
+  margin: 0 0 12px;
+  display: block;
+  position: relative;
+}
+.live aside label svg {
+  position: absolute;
+  left: 12px;
+  top: 10px;
+}
+.live aside input {
+  margin: 0;
+  padding-left: 36px;
+}
+.live aside button {
+  width: 100%;
+  text-align: left;
+  padding: 8px;
+  border-radius: 4px;
+}
+.live aside button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.live aside button:not(:disabled):hover {
+  background: var(--bg);
+  color: var(--blue);
+}
+.live aside span,
+.tile-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.live aside small {
+  display: block;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.wall {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px;
+  background: #050a12;
+  color: #e4edff;
+}
+.wall section {
+  background: #111b29;
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  outline-offset: -2px;
+}
+.wall section[data-active="true"] {
+  outline: 2px solid #609eff;
+}
+.wall section:focus-visible {
+  outline: 2px solid white;
+}
+.wall video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #050a12;
+}
+.live-hint {
+  position: absolute;
+  inset: 32px 4px 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  color: #afc0d6;
+  gap: 8px;
+  text-align: center;
+  font-size: 13px;
+  overflow: auto;
+}
+.live-hint button {
+  color: #b8d5ff;
+  padding: 4px;
+}
+.tile-name {
+  position: absolute;
+  inset: 0 0 auto;
+  padding: 4px 8px;
+  font-size: 12px;
+  min-height: 32px;
+  background: linear-gradient(#040b16dc, transparent);
+  gap: 4px;
+}
+.tile-name b {
+  font:
+    12px "IBM Plex Mono",
+    monospace;
+  color: #aabbd0;
+}
+.tile-name button {
+  padding: 6px;
+}
+.tile-name button:hover {
+  background: #263b58;
+}
+@media (max-width: 850px) {
+  .live-body {
+    flex-direction: column;
+    height: auto;
+  }
+  .live aside {
+    width: 100%;
+    max-height: 184px;
+  }
+  .wall {
+    flex: none;
+    height: 55vh;
+    min-height: 340px;
+  }
+  .live-tools {
+    gap: 4px;
+    padding: 8px;
+  }
+  .live-tools span {
+    display: none;
+  }
+  .live-tools button {
+    min-height: 44px;
+  }
+  .wall section:fullscreen {
+    width: 100vw;
+    height: 100vh;
+  }
+  .live-hint {
+    font-size: 12px;
+  }
+}
+@media (min-width: 851px) {
+  .devices:has(.live) {
+    max-width: none;
+    padding: 16px 3%;
+  }
+  .devices:has(.live) > .tabs {
+    margin-top: 8px;
+  }
+  .devices .live.panel {
+    margin-top: 12px;
+  }
+}
+.wall section:has(video) .tile-name {
+  background: rgba(4, 11, 22, 0.75);
+}
+.wall section:focus-visible {
+  outline-offset: -3px;
+}

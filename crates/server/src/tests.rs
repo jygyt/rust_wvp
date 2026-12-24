@@ -20,6 +20,12 @@ async fn lifecycle() {
     let a = init(&url).await.unwrap();
     assert_eq!(call(&a, "devices", "", None).await.status(), 401);
     assert_eq!(call(&a, "channels", "", None).await.status(), 401);
+    assert_eq!(
+        call(&a, "live-sessions", "", Some(json!({"channel_id":"none"})))
+            .await
+            .status(),
+        401
+    );
     let login = json!({"password":"Test-only-credential","setup":true});
     let r = call(&a, "login", "", Some(login.clone())).await;
     assert_eq!(r.status(), 204);
@@ -34,6 +40,12 @@ async fn lifecycle() {
     assert_eq!(
         call(&a, "devices", c, Some(device.clone())).await.status(),
         201
+    );
+    assert_eq!(
+        call(&a, "live-sessions", c, Some(json!({"channel_id":"none"})))
+            .await
+            .status(),
+        404
     );
     let sync = "devices/34020000001320000001/catalog";
     assert_eq!(call(&a, sync, c, Some(json!({}))).await.status(), 409);

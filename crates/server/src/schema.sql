@@ -13,3 +13,10 @@ CREATE TABLE IF NOT EXISTS channels(
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(device_id,code)
 );
+CREATE TABLE IF NOT EXISTS applied_changes(name TEXT PRIMARY KEY);
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO grants(account,role,action,scope)
+SELECT 'admin','administrator','live:play','*' WHERE EXISTS(SELECT 1 FROM admins)
+AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='live-v1');
+INSERT OR IGNORE INTO applied_changes VALUES('live-v1');
+COMMIT;

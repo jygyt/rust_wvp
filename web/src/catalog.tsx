@@ -30,7 +30,9 @@ export function Catalog({
   devices,
   channels,
   sync,
+  play,
 }: {
+  play: (c: Channel) => void;
   devices: Source[];
   channels: Channel[];
   sync: (id: string) => Promise<void>;
@@ -143,6 +145,7 @@ export function Catalog({
                 <th>所属设备</th>
                 <th>目录状态</th>
                 <th>上次同步</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -167,6 +170,18 @@ export function Catalog({
                       {new Date(
                         c.updated.replace(" ", "T") + "Z",
                       ).toLocaleString("zh-CN", { hour12: false })}
+                    </td>
+                    <td>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={
+                          source?.status !== "online" || c.status === "OFF"
+                        }
+                        onClick={() => play(c)}
+                      >
+                        预览
+                      </Button>
                     </td>
                   </tr>
                 );

@@ -1,4 +1,4 @@
-//! Read-only media server probe. Never forward ZLM configuration or errors to the browser.
+//! Media server control. Never forward ZLM configuration or errors to the browser.
 use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
@@ -10,6 +10,8 @@ struct Config {
     secret: String,
     #[serde(default)]
     allow_plain_http: bool,
+    #[serde(default)]
+    rtp_ip: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Serialize)]
@@ -112,6 +114,111 @@ async fn probe(cfg: Config) -> Health {
     result
 }
 
+pub struct Media {
+    base: Url,
+    client: Client,
+    secret: String,
+    pub ip: std::net::Ipv4Addr,
+}
+impl Media {
+    pub async fn load() -> Option<Self> {
+        let cfg: Config =
+            serde_json::from_slice(&tokio::fs::read("data/zlm.json").await.ok()?).ok()?;
+        Self::new(cfg)
+    }
+    fn new(cfg: Config) -> Option<Self> {
+        let base = Url::parse(&cfg.url).ok()?;
+        if !(base.scheme() == "https" || (base.scheme() == "http" && cfg.allow_plain_http))
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || base.path() != "/"
+            || cfg.secret.trim().is_empty()
+        {
+            return None;
+        }
+        let ip = cfg.rtp_ip.or_else(|| base.host_str()?.parse().ok())?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(4))
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()
+            .ok()?;
+        Some(Self {
+            base,
+            client,
+            ip,
+            secret: cfg.secret,
+        })
+    }
+    #[cfg(test)]
+    pub fn local(address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        Self::new(Config {
+            url: format!("http://{address}"),
+            secret: "test".into(),
+            allow_plain_http: true,
+            rtp_ip: None,
+        })
+        .unwrap()
+    }
+    async fn call(&self, method: &str, args: &[(&str, &str)]) -> Option<serde_json::Value> {
+        let mut params = args.to_vec();
+        params.push(("secret", &self.secret));
+        let url = self.base.join(&format!("index/api/{method}")).ok()?;
+        let res = self.client.post(url).form(&params).send().await.ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let json: serde_json::Value = res.json().await.ok()?;
+        (json["code"] == 0).then_some(json)
+    }
+    pub async fn open(&self, stream: &str, ssrc: &str) -> Option<u16> {
+        let json = self
+            .call(
+                "openRtpServer",
+                &[
+                    ("port", "0"),
+                    ("tcp_mode", "0"),
+                    ("stream_id", stream),
+                    ("ssrc", ssrc),
+                ],
+            )
+            .await?;
+        u16::try_from(json["port"].as_u64()?)
+            .ok()
+            .filter(|p| *p > 0)
+    }
+    pub async fn online(&self, stream: &str) -> Option<bool> {
+        self.call(
+            "isMediaOnline",
+            &[
+                ("schema", "rtmp"),
+                ("app", "rtp"),
+                ("vhost", "__defaultVhost__"),
+                ("stream", stream),
+            ],
+        )
+        .await?["online"]
+            .as_bool()
+    }
+    pub async fn close(&self, stream: &str) -> bool {
+        self.call("closeRtpServer", &[("stream_id", stream)])
+            .await
+            .is_some()
+    }
+    pub fn playback(&self, stream: &str) -> String {
+        let mut url = self.base.clone();
+        let _ = url.set_scheme(if self.base.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        });
+        url.set_path(&format!("rtp/{stream}.live.flv"));
+        url.to_string()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +241,7 @@ mod tests {
             url: format!("http://{addr}"),
             secret: secret.into(),
             allow_plain_http: allow,
+            rtp_ip: None,
         };
         assert_eq!(
             probe(cfg("example&secret", false)).await.status,
