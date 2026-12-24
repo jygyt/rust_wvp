@@ -302,6 +302,95 @@ function Access({ setup }: { setup: boolean }) {
     </main>
   );
 }
+const mediaStatuses = {
+  online: "在线 · 鉴权成功",
+  denied: "鉴权失败，请核对节点密钥",
+  http_blocked: "未启用 HTTP 明文传输",
+  invalid: "本地配置无效",
+  unconfigured: "尚未配置 data/zlm.json",
+  timeout: "请求超时",
+  unreachable: "无法连接媒体服务",
+  http_error: "媒体服务返回异常 HTTP 状态",
+  unexpected: "响应与 ZLM 接口不匹配",
+};
+type MediaHealth = {
+  status: keyof typeof mediaStatuses;
+  endpoint: string | null;
+  node_id: string | null;
+};
+function MediaCheck() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [health, set] = useState<MediaHealth>(),
+    [busy, wait] = useState(false),
+    [error, fail] = useState(""),
+    [time, stamp] = useState("");
+  async function check() {
+    if (busy) return;
+    wait(true);
+    fail("");
+    set(undefined);
+    try {
+      set(await api<MediaHealth>("media/check", {}));
+    } catch (e) {
+      fail((e as Error).message);
+    } finally {
+      stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      wait(false);
+    }
+  }
+  return (
+    <>
+      <Button
+        variant="outline"
+        onClick={() => {
+          dialog.current?.showModal();
+          void check();
+        }}
+      >
+        <Server />
+        媒体节点
+      </Button>
+      <dialog ref={dialog} aria-labelledby="media-title">
+        <div className="row">
+          <h1 id="media-title">ZLMediaKit 节点</h1>
+          <button aria-label="关闭" onClick={() => dialog.current?.close()}>
+            <X />
+          </button>
+        </div>
+        <div role="status" className="my-6">
+          {busy
+            ? "正在验证媒体服务…"
+            : error ||
+              (health && (
+                <>
+                  <div
+                    className={
+                      "presence " +
+                      (health.status === "online" ? "online" : "offline")
+                    }
+                  >
+                    {health.status === "online" ? (
+                      <CircleCheck size={16} />
+                    ) : (
+                      <CircleOff size={16} />
+                    )}
+                    {mediaStatuses[health.status]}
+                  </div>
+                  <p>服务地址　{health.endpoint || "—"}</p>
+                  <p>节点编号　{health.node_id || "—"}</p>
+                </>
+              ))}
+        </div>
+        <div className="row">
+          <small>{busy ? "" : time + " 检测"}</small>
+          <Button disabled={busy} onClick={check}>
+            重新检测
+          </Button>
+        </div>
+      </dialog>
+    </>
+  );
+}
 function Devices() {
   const [tree, view] = useState(false),
     [channels, setChannels] = useState<Channel[]>([]),
@@ -393,10 +482,13 @@ function Devices() {
       <main className="devices">
         <div className="row">
           <h1>国标设备</h1>
-          <Button onClick={open}>
-            <Plus />
-            添加设备
-          </Button>
+          <div className="flex flex-wrap gap-2 justify-end">
+            <MediaCheck />
+            <Button onClick={open}>
+              <Plus />
+              添加设备
+            </Button>
+          </div>
         </div>
         <p>
           GB/T 28181 ·{" "}

@@ -1,5 +1,6 @@
 mod sip;
 mod store;
+mod zlm;
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
@@ -236,9 +237,15 @@ async fn add(State(a): State<App>, h: HeaderMap, Json(d): Json<Device>) -> Resul
         Ok(Code::CREATED)
     }
 }
+async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Health>, Code> {
+    authorize(&a, &h, "device:list", "*").await?;
+    authorize(&a, &h, "device:add", "*").await?;
+    Ok(Json(zlm::check().await))
+}
 fn router(a: App) -> Router {
     Router::new()
         .route("/api/v1/me", get(me))
+        .route("/api/v1/media/check", post(check_zlm))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/channels", get(channels))
@@ -265,6 +272,14 @@ fn router(a: App) -> Router {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--check-zlm") {
+        let health = zlm::check().await;
+        println!("{}", serde_json::to_string(&health)?);
+        if health.status != "online" {
+            return Err("ZLM check did not pass".into());
+        }
+        return Ok(());
+    }
     std::fs::create_dir_all("data")?;
     let app = init("sqlite://data/wvp.db?mode=rwc").await?;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
