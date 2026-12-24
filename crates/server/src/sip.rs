@@ -1,0 +1,365 @@
+//! Direct GB/T 28181 endpoints over UDP. A single task owns registration transactions.
+use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
+use serde::Deserialize;
+use sqlx::SqlitePool;
+use std::{collections::HashMap, net::SocketAddrV4, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::{net::UdpSocket, sync::RwLock, time::Instant};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    listen: SocketAddrV4,
+    platform_id: String,
+    realm: String,
+    passwords: HashMap<String, String>,
+}
+fn digits(v: &str, n: usize) -> bool {
+    v.len() == n && v.bytes().all(|b| b.is_ascii_digit())
+}
+impl Config {
+    fn validate(&self) -> std::io::Result<()> {
+        if !digits(&self.platform_id, 20)
+            || !digits(&self.realm, 10)
+            || self.listen.port() == 0
+            || self.passwords.is_empty()
+            || self
+                .passwords
+                .iter()
+                .any(|(k, p)| !digits(k, 20) || p.trim().is_empty())
+        {
+            return Err(std::io::Error::other(
+                "Invalid SIP platform_id, realm, port or device credentials",
+            ));
+        }
+        Ok(())
+    }
+}
+struct Registration {
+    peer: std::net::SocketAddr,
+    expires: Instant,
+    seen: Instant,
+    last_message: Option<(String, u32)>,
+}
+impl Registration {
+    fn online(&self, now: Instant) -> bool {
+        now < self.expires && now.duration_since(self.seen) < Duration::from_secs(180)
+    }
+}
+#[derive(Default)]
+pub struct Presence {
+    devices: HashMap<String, Option<Registration>>,
+}
+impl Presence {
+    pub fn status(&self, id: &str) -> &'static str {
+        match self.devices.get(id) {
+            None => "unconfigured",
+            Some(None) => "pending",
+            Some(Some(r)) if r.online(Instant::now()) => "online",
+            _ => "offline",
+        }
+    }
+}
+pub type Shared = Arc<RwLock<Presence>>;
+pub async fn start(db: SqlitePool, presence: Shared) -> std::io::Result<()> {
+    let bytes = match std::fs::read("data/sip.json") {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let cfg: Config = serde_json::from_slice(&bytes)
+        .map_err(|_| std::io::Error::other("Invalid data/sip.json"))?;
+    cfg.validate()?;
+    let socket = UdpSocket::bind(cfg.listen).await?;
+    println!("SIP UDP {}", socket.local_addr()?);
+    let server = Registrar::new(cfg, db, presence).await;
+    tokio::spawn(server.run(socket));
+    Ok(())
+}
+type Peer = std::net::SocketAddr;
+struct Challenge {
+    nonce: String,
+    until: Instant,
+    peer: Peer,
+}
+struct Cached {
+    packet: Vec<u8>,
+    peer: Peer,
+    until: Instant,
+    reply: String,
+}
+struct Registrar {
+    cfg: Config,
+    db: SqlitePool,
+    presence: Shared,
+    challenges: HashMap<String, Challenge>,
+    replies: HashMap<String, Cached>,
+}
+impl Registrar {
+    async fn new(cfg: Config, db: SqlitePool, presence: Shared) -> Self {
+        presence.write().await.devices = cfg.passwords.keys().map(|k| (k.clone(), None)).collect();
+        Self {
+            cfg,
+            db,
+            presence,
+            challenges: HashMap::new(),
+            replies: HashMap::new(),
+        }
+    }
+    async fn run(mut self, socket: UdpSocket) {
+        let mut buf = [0u8; 16385];
+        loop {
+            let (n, peer) = match socket.recv_from(&mut buf).await {
+                Ok(p) => p,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            if n > 16384 {
+                continue;
+            }
+            if let Some(reply) = self.process(&buf[..n], peer).await {
+                let _ = socket.send_to(reply.as_bytes(), peer).await;
+            }
+        }
+    }
+    async fn process(&mut self, packet: &[u8], peer: Peer) -> Option<String> {
+        let req = Request::parse(packet)?;
+        let id = req.id;
+        let now = Instant::now();
+        let reply = |code, fields: &str| req.response(peer, code, fields);
+        if req.uri.split_once('@')?.0 != format!("sip:{}", self.cfg.platform_id) {
+            return Some(reply("404 Not Found", ""));
+        }
+        if req.method == "MESSAGE" {
+            let mut state = self.presence.write().await;
+            let Some(Some(reg)) = state.devices.get_mut(id) else {
+                return Some(reply("403 Forbidden", ""));
+            };
+            if reg.peer != peer || !reg.online(now) {
+                return Some(reply("403 Forbidden", ""));
+            }
+            if !keepalive(req.body, id) {
+                return Some(reply("400 Bad Request", ""));
+            }
+            let seq = (req.headers["call-id"].to_owned(), req.seq);
+            if !reg
+                .last_message
+                .as_ref()
+                .is_some_and(|(c, s)| c == &seq.0 && *s >= seq.1)
+            {
+                reg.seen = now;
+                reg.last_message = Some(seq);
+            }
+            return Some(reply("200 OK", ""));
+        }
+        let Some(password) = self.cfg.passwords.get(id) else {
+            return Some(reply("403 Forbidden", ""));
+        };
+        if let Some(last) = self.replies.get(id)
+            && last.peer == peer
+            && last.until > now
+            && last.packet == packet
+        {
+            return Some(last.reply.clone());
+        }
+        let known: bool =
+            match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+                .bind(id)
+                .fetch_one(&self.db)
+                .await
+            {
+                Ok(b) => b,
+                Err(_) => return Some(reply("503 Service Unavailable", "")),
+            };
+        if !known {
+            return Some(reply("403 Forbidden", ""));
+        }
+        let contact = *req.headers.get("contact")?;
+        let expires = contact
+            .split(';')
+            .find_map(|s| s.trim().strip_prefix("expires="))
+            .or(req.headers.get("expires").copied())
+            .unwrap_or("3600");
+        let Ok(ttl) = expires.parse::<u32>() else {
+            return Some(reply("400 Bad Request", ""));
+        };
+        let ttl = ttl.min(3600);
+        if (contact != "*" || ttl != 0) && sip_user(contact) != Some(id) {
+            return Some(reply("400 Bad Request", ""));
+        }
+        let auth = req
+            .headers
+            .get("authorization")
+            .and_then(|s| AuthorizationHeader::parse(s).ok());
+        let valid = match (auth, self.challenges.get(id)) {
+            (Some(mut a), Some(c))
+                if c.until > now
+                    && c.peer == peer
+                    && a.nonce == c.nonce
+                    && a.realm == self.cfg.realm
+                    && a.username == id
+                    && a.uri == req.uri
+                    && a.algorithm.to_string() == "MD5"
+                    && a.qop.is_none()
+                    && !a.userhash =>
+            {
+                let expected = a.response.clone();
+                a.digest(&context(id, password, req.uri));
+                bool::from(expected.as_bytes().ct_eq(a.response.as_bytes()))
+            }
+            _ => false,
+        };
+        let response = if valid {
+            self.challenges.remove(id);
+            self.presence.write().await.devices.insert(
+                id.to_owned(),
+                Some(Registration {
+                    peer,
+                    expires: now + Duration::from_secs(ttl.into()),
+                    seen: now,
+                    last_message: None,
+                }),
+            );
+            let mut fields = format!("Expires: {ttl}\r\n");
+            if ttl > 0 {
+                fields.push_str(&format!(
+                    "Contact: {};expires={ttl}\r\n",
+                    contact.split(";expires=").next()?
+                ))
+            }
+            reply("200 OK", &fields)
+        } else {
+            let nonce = format!("{:032x}", rand::random::<u128>());
+            let fields = format!(
+                "WWW-Authenticate: Digest realm=\"{}\", nonce=\"{nonce}\", algorithm=MD5\r\n",
+                self.cfg.realm
+            );
+            self.challenges.insert(
+                id.to_owned(),
+                Challenge {
+                    nonce,
+                    until: now + Duration::from_secs(60),
+                    peer,
+                },
+            );
+            reply("401 Unauthorized", &fields)
+        };
+        self.replies.insert(
+            id.to_owned(),
+            Cached {
+                packet: packet.to_vec(),
+                peer,
+                until: now + Duration::from_secs(32),
+                reply: response.clone(),
+            },
+        );
+        Some(response)
+    }
+}
+fn context<'a>(id: &'a str, password: &'a str, uri: &'a str) -> AuthContext<'a> {
+    let mut ctx = AuthContext::new(id, password, uri);
+    ctx.method = HttpMethod("REGISTER".into());
+    ctx
+}
+fn sip_user(field: &str) -> Option<&str> {
+    let uri = field.split_once('<').map_or(field, |(_, s)| s);
+    Some(uri.strip_prefix("sip:")?.split_once('@')?.0)
+}
+struct Request<'a> {
+    method: &'a str,
+    uri: &'a str,
+    id: &'a str,
+    headers: HashMap<String, &'a str>,
+    body: &'a str,
+    seq: u32,
+}
+impl<'a> Request<'a> {
+    fn parse(packet: &'a [u8]) -> Option<Self> {
+        let (head, body) = std::str::from_utf8(packet).ok()?.split_once("\r\n\r\n")?;
+        let mut lines = head.split("\r\n");
+        let (method, uri) = lines.next()?.strip_suffix(" SIP/2.0")?.split_once(' ')?;
+        if !matches!(method, "REGISTER" | "MESSAGE") {
+            return None;
+        }
+        // Preserve the exact request URI for Digest and the original header values for replies.
+        rsip::Request::try_from(packet).ok()?;
+        let mut headers = HashMap::new();
+        for line in lines {
+            if line.contains(['\r', '\n', '\0']) {
+                return None;
+            }
+            let (name, v) = line.split_once(':')?;
+            if headers
+                .insert(name.trim().to_ascii_lowercase(), v.trim())
+                .is_some()
+            {
+                return None;
+            }
+        }
+        if headers.get("content-length")?.parse::<usize>().ok()? != body.len()
+            || !headers.get("via")?.starts_with("SIP/2.0/UDP ")
+            || headers.get("call-id")?.is_empty()
+        {
+            return None;
+        }
+        let (seq, m) = headers.get("cseq")?.split_once(' ')?;
+        let id = sip_user(headers.get("from")?)?;
+        if !digits(id, 20)
+            || method != m.trim()
+            || (method == "REGISTER" && sip_user(headers.get("to")?)? != id)
+        {
+            return None;
+        }
+        headers.get("to")?;
+        Some(Self {
+            method,
+            uri,
+            id,
+            headers,
+            body,
+            seq: seq.parse().ok()?,
+        })
+    }
+    fn response(&self, peer: Peer, code: &str, fields: &str) -> String {
+        let h = &self.headers;
+        let mut via = h["via"]
+            .split(';')
+            .filter(|v| *v != "rport" && !v.starts_with("rport=") && !v.starts_with("received="))
+            .collect::<Vec<_>>()
+            .join(";");
+        via.push_str(&format!(";received={}", peer.ip()));
+        if h["via"].contains(";rport") {
+            via.push_str(&format!(";rport={}", peer.port()))
+        }
+        let tag = if h["to"].contains(";tag=") {
+            ""
+        } else {
+            ";tag=wvp"
+        };
+        format!(
+            "SIP/2.0 {code}\r\nVia: {via}\r\nFrom: {}\r\nTo: {}{tag}\r\nCall-ID: {}\r\nCSeq: {}\r\n{fields}Content-Length: 0\r\n\r\n",
+            h["from"], h["to"], h["call-id"], h["cseq"]
+        )
+    }
+}
+fn keepalive(body: &str, id: &str) -> bool {
+    let Ok(xml) = roxmltree::Document::parse(body) else {
+        return false;
+    };
+    let root = xml.root_element();
+    let field = |name: &str| {
+        root.children()
+            .find(|n| n.has_tag_name(name))
+            .and_then(|n| n.text())
+            .map(str::trim)
+    };
+    root.has_tag_name("Notify")
+        && field("CmdType") == Some("Keepalive")
+        && field("DeviceID") == Some(id)
+        && field("Status") == Some("OK")
+}
+
+#[cfg(test)]
+mod tests;

@@ -350,3 +350,26 @@ dialog::backdrop {
     transition: none !important;
   }
 }
+.presence {
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.presence svg {
+  color: currentColor;
+  margin: 0;
+}
+.presence.online {
+  color: #166534;
+}
+[data-theme="dark"] .presence.online {
+  color: #86d9a5;
+}
+.presence.offline {
+  color: var(--danger);
+}
+.empty span {
+  text-align: center;
+  font-size: 13px;
+}

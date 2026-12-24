@@ -1,3 +1,4 @@
+mod sip;
 mod store;
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
@@ -20,6 +21,7 @@ use std::sync::Arc;
 struct App {
     db: SqlitePool,
     auth: SaTokenState,
+    presence: sip::Shared,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
@@ -35,7 +37,11 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         .timeout(86400)
         .token_style(TokenStyle::Random64)
         .build();
-    Ok(App { db, auth })
+    Ok(App {
+        db,
+        auth,
+        presence: Default::default(),
+    })
 }
 fn token(h: &HeaderMap) -> Result<TokenValue, Code> {
     h.get(header::COOKIE)
@@ -175,9 +181,10 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
             .fetch_all(&a.db)
             .await
             .map_err(internal)?;
+    let state = a.presence.read().await;
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|(id, name, created)| json!({ "id":id,"name":name,"created":created }))
+            .map(|(id, name, created)| json!({ "id":id,"name":name,"created":created,"status":state.status(&id) }))
             .collect(),
     )))
 }
@@ -236,6 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all("data")?;
     let app = init("sqlite://data/wvp.db?mode=rwc").await?;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
+    sip::start(app.db.clone(), app.presence.clone()).await?;
     println!("http://127.0.0.1:18080");
     axum::serve(socket, router(app)).await?;
     Ok(())

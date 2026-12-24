@@ -13,6 +13,10 @@ import {
   LogOut,
   Search,
   Cctv,
+  CircleCheck,
+  CircleOff,
+  Clock3,
+  Settings2,
   X,
   Server,
   UserRound,
@@ -24,7 +28,27 @@ import "@fontsource/ibm-plex-sans/latin-500.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./style.css";
 type Me = { user: string | null; setup: boolean };
-type Device = { id: string; name: string; created: string };
+const statuses = {
+  online: [CircleCheck, "在线"],
+  offline: [CircleOff, "离线"],
+  pending: [Clock3, "等待注册"],
+  unconfigured: [Settings2, "未配置"],
+} as const;
+type Device = {
+  id: string;
+  name: string;
+  created: string;
+  status: keyof typeof statuses;
+};
+function Status({ status }: { status: Device["status"] }) {
+  const [Icon, label] = statuses[status] ?? statuses.unconfigured;
+  return (
+    <span className={"presence " + status}>
+      <Icon size={15} />
+      {label}
+    </span>
+  );
+}
 async function api<T>(path: string, data?: unknown): Promise<T> {
   const res = await fetch(
     "/api/v1/" + path,
@@ -280,11 +304,19 @@ function Devices() {
     [issue, warn] = useState("");
   const modal = useRef<HTMLDialogElement>(null),
     input = useRef<HTMLInputElement>(null);
-  function load() {
-    fail("");
-    api<Device[]>("devices")
-      .then(set)
-      .catch((e) => fail(e.message));
+  const [updated, stamp] = useState("");
+  const request = useRef(0);
+  async function load() {
+    const seq = ++request.current;
+    try {
+      const data = await api<Device[]>("devices");
+      if (seq !== request.current) return;
+      set(data);
+      fail("");
+      stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+    } catch (e) {
+      if (seq === request.current) fail((e as Error).message);
+    }
   }
   useEffect(() => {
     load();
@@ -299,7 +331,17 @@ function Devices() {
       }
     }
     window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
+    function refresh() {
+      if (!document.hidden) void load();
+    }
+    const timer = setInterval(refresh, 10000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      ++request.current;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("keydown", key);
+    };
   }, []);
   const results = rows?.filter((d) =>
     (d.id + d.name).toLowerCase().includes(q.toLowerCase().trim()),
@@ -334,7 +376,11 @@ function Devices() {
           </Button>
         </div>
         <p>
-          管理 GB/T 28181 设备档案。当前版本仅支持本地登记，尚未启用 SIP 注册。
+          SIP / UDP ·{" "}
+          {rows
+            ? `${rows.filter((d) => d.status === "online").length} / ${rows.length} 台在线`
+            : "—"}{" "}
+          {updated && ` · 上次更新 ${updated}`}
         </p>
         <div className="panel">
           <div className="row">
@@ -348,11 +394,12 @@ function Devices() {
             />
             <kbd>Ctrl K</kbd>
           </div>
-          {error ? (
+          {error && (
             <p role="alert">
-              {error} <button onClick={load}>重试</button>
+              {error}，设备状态未更新。<button onClick={load}>重试</button>
             </p>
-          ) : (
+          )}
+          {(!error || rows) && (
             <div className="scroll">
               <table>
                 <thead>
@@ -386,7 +433,9 @@ function Devices() {
                               d.created.replace(" ", "T") + "Z",
                             ).toLocaleString("zh-CN", { hour12: false })}
                           </td>
-                          <td>待接入</td>
+                          <td>
+                            <Status status={d.status} />
+                          </td>
                         </tr>
                       ))}
                 </tbody>
@@ -397,6 +446,11 @@ function Devices() {
             <div className="empty">
               <Server />
               {rows?.length ? "未找到匹配设备" : "暂无设备档案"}
+              {!rows?.length && (
+                <span>
+                  先登记设备，再在 data/sip.json 中配置接入密码并重启服务。
+                </span>
+              )}
               <Button
                 variant="outline"
                 onClick={rows?.length ? () => search("") : open}
