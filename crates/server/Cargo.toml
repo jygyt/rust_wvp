@@ -1,0 +1,19 @@
+[package]
+name = "wvp-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sa-token-plugin-axum = {version="=0.2.1",default-features=false,features=["axum-08"]}
+sa-token-adapter = "=0.2.1"
+sqlx = {version="0.8",default-features=false,features=["runtime-tokio","sqlite"]}
+async-trait = "0.1"
+tower-http = {version="0.6",features=["fs"]}
+argon2 = "0.5"
+[dev-dependencies]
+tempfile = "3"
+tower = {version="0.5",features=["util"]}

@@ -1,0 +1,486 @@
+import { useEffect, useState, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Scan,
+  Video,
+  Sun,
+  Moon,
+  Monitor,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  Plus,
+  LogOut,
+  Search,
+  Cctv,
+  X,
+  Server,
+  UserRound,
+  LockKeyhole,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import "@fontsource/ibm-plex-sans/latin-500.css";
+import "@fontsource/ibm-plex-mono/latin-400.css";
+import "./style.css";
+type Me = { user: string | null; setup: boolean };
+type Device = { id: string; name: string; created: string };
+async function api<T>(path: string, data?: unknown): Promise<T> {
+  const res = await fetch(
+    "/api/v1/" + path,
+    data
+      ? {
+          method: "POST",
+          headers: { "X-WVP": "1", "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        }
+      : {},
+  );
+  if (!res.ok) {
+    if (res.status === 401 && path !== "login") location.reload();
+    throw Error(
+      (
+        {
+          400: "请检查输入格式",
+          401: "管理员密码不正确",
+          403: "没有操作权限",
+          409:
+            path === "devices"
+              ? "此国标编号已存在"
+              : "管理员状态已改变，请刷新页面",
+        } as Record<number, string>
+      )[res.status] || "服务暂时不可用",
+    );
+  }
+  const text = await res.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+function Brand() {
+  return (
+    <div className="brand">
+      <span>
+        <Scan size={32} />
+        <Video size={16} fill="currentColor" />
+      </span>
+      WVP <i />
+      视频管理平台
+    </div>
+  );
+}
+function Theme() {
+  const [theme, set] = useState(localStorage.theme || "system");
+  useEffect(() => {
+    const query = matchMedia("(prefers-color-scheme: dark)");
+    function apply() {
+      document.documentElement.dataset.theme =
+        theme === "system" ? (query.matches ? "dark" : "light") : theme;
+    }
+    apply();
+    localStorage.theme = theme;
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, [theme]);
+  return (
+    <div className="themes">
+      {[Monitor, Sun, Moon].map((Icon, i) => {
+        const value = ["system", "light", "dark"][i];
+        const name = ["跟随系统", "浅色", "深色"][i];
+        return (
+          <button
+            key={value}
+            title={name}
+            aria-label={name}
+            aria-pressed={theme === value}
+            onClick={() => set(value)}
+          >
+            <Icon size={16} />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+function Blueprint() {
+  return (
+    <svg className="plan" viewBox="0 0 600 440" aria-hidden="true">
+      <defs>
+        <pattern id="grid" width="64" height="36" patternUnits="userSpaceOnUse">
+          <path
+            d="M0 0L64 36M64 0L0 36"
+            stroke="#91c3ff"
+            strokeOpacity=".19"
+            fill="none"
+          />
+        </pattern>
+        <linearGradient id="beam" x2="0" y2="1">
+          <stop stopColor="#76e9ff" stopOpacity=".6" />
+          <stop offset="1" stopColor="#439dff" stopOpacity=".04" />
+        </linearGradient>
+      </defs>
+      <rect y="36" width="600" height="404" fill="url(#grid)" />
+      {[
+        [92, 194, 58],
+        [173, 143, 81],
+        [277, 107, 43],
+        [404, 145, 96],
+        [497, 204, 62],
+        [139, 288, 34],
+        [384, 252, 52],
+        [484, 310, 28],
+        [250, 367, 24],
+      ].map(([x, y, h], i) => (
+        <g
+          key={x}
+          transform={"translate(" + x + " " + y + ")"}
+          stroke="#78afff"
+          strokeWidth=".9"
+          strokeLinejoin="round"
+        >
+          <path d={"M-41 0v" + h + "l41 23 41 -23v-" + h} fill="#123c87" />
+          <path d={"M0 23v" + h + "l41 -23v-" + h} fill="#0b285c" />
+          <path d="M-41 0L0 -23 41 0 0 23Z" fill="#2456a6" />
+          {Array.from({ length: Math.floor(h / 11) }, (_, k) => (
+            <path
+              key={k}
+              d={"M-34 " + (10 + k * 11) + "l28 16m12 0l28 -16"}
+              strokeOpacity=".56"
+              strokeDasharray="5 3"
+            />
+          ))}
+          {[1, 4, 5].includes(i) && (
+            <>
+              <path d="M0 0V-40" strokeDasharray="2 2" stroke="#70faff" />
+              <circle
+                cy="-40"
+                r="9"
+                fill="#59faff"
+                fillOpacity=".15"
+                stroke="#59faff"
+              />
+              <circle cy="-40" r="3" fill="white" />
+            </>
+          )}
+        </g>
+      ))}
+      <ellipse
+        cx="294"
+        cy="301"
+        rx="84"
+        ry="43"
+        stroke="#62daff"
+        strokeDasharray="5 5"
+        fill="#24aef9"
+        fillOpacity=".14"
+      />
+      <path d="M290 174L210 301Q294 390 378 301L311 174" fill="url(#beam)" />
+      <g transform="translate(300 144)" stroke="#bbecff" strokeWidth="2">
+        <path d="M-54 -12v25a54 27 0 0 0 108 0v-25" fill="#3276ce" />
+        <ellipse cy="-12" rx="54" ry="26" fill="#7dbbff" />
+        <path d="M-40 27a40 40 0 0 0 80 0q-40 21 -80 0" fill="#092356" />
+        <circle cx="12" cy="51" r="10" fill="#1563c2" />
+        <circle cx="12" cy="51" r="4" fill="#84fcff" />
+      </g>
+    </svg>
+  );
+}
+function Access({ setup }: { setup: boolean }) {
+  const [show, toggle] = useState(false),
+    [error, fail] = useState(""),
+    [busy, setBusy] = useState(false);
+  return (
+    <main className="access">
+      <section className="art">
+        <Brand />
+        <Blueprint />
+        <footer>
+          WVP / VIDEO MANAGEMENT PLATFORM <span>01</span>
+        </footer>
+      </section>
+      <section className="entry">
+        <header>
+          <Brand />
+          <Theme />
+        </header>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const data = new FormData(e.currentTarget);
+            if (setup && data.get("password") !== data.get("repeat"))
+              return fail("两次密码输入不一致");
+            setBusy(true);
+            try {
+              await api("login", { password: data.get("password"), setup });
+              location.reload();
+            } catch (err) {
+              fail((err as Error).message);
+              setBusy(false);
+            }
+          }}
+        >
+          <h1>{setup ? "初始化管理平台" : "登录管理平台"}</h1>
+          <p>
+            {setup
+              ? "首次使用，请为本机管理员设置密码。"
+              : "使用管理员账户访问视频管理平台。"}
+          </p>
+          <label>
+            管理员账户
+            <div>
+              <UserRound />
+              <Input value="admin" readOnly />
+            </div>
+          </label>
+          {(setup ? ["password", "repeat"] : ["password"]).map((name, i) => (
+            <label key={name}>
+              {i ? "确认密码" : setup ? "设置密码" : "密码"}
+              <div>
+                <LockKeyhole />
+                <Input
+                  name={name}
+                  type={show ? "text" : "password"}
+                  minLength={12}
+                  maxLength={128}
+                  required
+                  autoComplete={setup ? "new-password" : "current-password"}
+                  placeholder={
+                    i
+                      ? "再次输入密码"
+                      : setup
+                        ? "至少 12 个字符"
+                        : "输入管理员密码"
+                  }
+                />
+                {!i && (
+                  <button
+                    aria-label={show ? "隐藏密码" : "显示密码"}
+                    type="button"
+                    onClick={() => toggle(!show)}
+                  >
+                    {show ? <EyeOff /> : <Eye />}
+                  </button>
+                )}
+              </div>
+            </label>
+          ))}
+          {error && <p role="alert">{error}</p>}
+          <Button disabled={busy} className="w-full mt-6 h-11">
+            {busy ? "请稍候…" : setup ? "创建管理员" : "登录"}
+            <ArrowRight />
+          </Button>
+        </form>
+        <footer>WVP Rust · v0.1.0</footer>
+      </section>
+    </main>
+  );
+}
+function Devices() {
+  const [rows, set] = useState<Device[]>(),
+    [q, search] = useState(""),
+    [error, fail] = useState(""),
+    [issue, warn] = useState("");
+  const modal = useRef<HTMLDialogElement>(null),
+    input = useRef<HTMLInputElement>(null);
+  function load() {
+    fail("");
+    api<Device[]>("devices")
+      .then(set)
+      .catch((e) => fail(e.message));
+  }
+  useEffect(() => {
+    load();
+    function key(e: KeyboardEvent) {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === "k" &&
+        !modal.current?.open
+      ) {
+        e.preventDefault();
+        input.current?.focus();
+      }
+    }
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  const results = rows?.filter((d) =>
+    (d.id + d.name).toLowerCase().includes(q.toLowerCase().trim()),
+  );
+  function open() {
+    warn("");
+    modal.current?.showModal();
+  }
+  return (
+    <>
+      <header className="bar">
+        <Brand />
+        <Theme />
+        <Button
+          variant="ghost"
+          onClick={() =>
+            api("logout", {})
+              .then(() => location.reload())
+              .catch((e) => fail(e.message))
+          }
+        >
+          admin
+          <LogOut />
+        </Button>
+      </header>
+      <main className="devices">
+        <div className="row">
+          <h1>国标设备</h1>
+          <Button onClick={open}>
+            <Plus />
+            添加设备
+          </Button>
+        </div>
+        <p>
+          管理 GB/T 28181 设备档案。当前版本仅支持本地登记，尚未启用 SIP 注册。
+        </p>
+        <div className="panel">
+          <div className="row">
+            <Search size={16} />
+            <Input
+              aria-label="搜索设备"
+              ref={input}
+              value={q}
+              onChange={(e) => search(e.target.value)}
+              placeholder="搜索设备名称或编号"
+            />
+            <kbd>Ctrl K</kbd>
+          </div>
+          {error ? (
+            <p role="alert">
+              {error} <button onClick={load}>重试</button>
+            </p>
+          ) : (
+            <div className="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设备名称</th>
+                    <th>国标编号</th>
+                    <th>登记时间</th>
+                    <th>接入状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {!rows
+                    ? [1, 2, 3].map((i) => (
+                        <tr key={i}>
+                          {[1, 2, 3, 4].map((j) => (
+                            <td key={j}>
+                              <div className="skeleton" />
+                            </td>
+                          ))}
+                        </tr>
+                      ))
+                    : results?.map((d) => (
+                        <tr key={d.id}>
+                          <td>
+                            <Cctv size={16} />
+                            {d.name}
+                          </td>
+                          <td>{d.id}</td>
+                          <td>
+                            {new Date(
+                              d.created.replace(" ", "T") + "Z",
+                            ).toLocaleString("zh-CN", { hour12: false })}
+                          </td>
+                          <td>待接入</td>
+                        </tr>
+                      ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {!error && results?.length === 0 && (
+            <div className="empty">
+              <Server />
+              {rows?.length ? "未找到匹配设备" : "暂无设备档案"}
+              <Button
+                variant="outline"
+                onClick={rows?.length ? () => search("") : open}
+              >
+                {rows?.length ? "清空搜索" : "登记第一台设备"}
+              </Button>
+            </div>
+          )}
+          <footer>共 {results?.length ?? "—"} 台设备</footer>
+        </div>
+        <dialog ref={modal} aria-label="添加设备">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const form = e.currentTarget;
+              try {
+                await api("devices", Object.fromEntries(new FormData(form)));
+                modal.current?.close();
+                form.reset();
+                load();
+              } catch (err) {
+                warn((err as Error).message);
+              }
+            }}
+          >
+            <div className="row">
+              <h1>添加设备</h1>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => modal.current?.close()}
+              >
+                <X />
+              </button>
+            </div>
+            <label>
+              设备名称
+              <Input
+                name="name"
+                required
+                maxLength={80}
+                placeholder="例如，北门入口"
+              />
+            </label>
+            <label>
+              国标编号
+              <Input
+                name="id"
+                inputMode="numeric"
+                pattern="[0-9]{20}"
+                required
+                maxLength={20}
+                placeholder="20 位数字"
+              />
+            </label>
+            {issue && <p role="alert">{issue}</p>}
+            <Button className="mt-6 w-full">保存设备</Button>
+          </form>
+        </dialog>
+      </main>
+    </>
+  );
+}
+function App() {
+  const [me, set] = useState<Me>(),
+    [error, fail] = useState(false);
+  useEffect(() => {
+    api<Me>("me")
+      .then(set)
+      .catch(() => fail(true));
+  }, []);
+  if (error)
+    return (
+      <div className="empty">
+        无法连接管理服务
+        <Button onClick={() => location.reload()}>重新连接</Button>
+      </div>
+    );
+  return !me ? (
+    <div className="empty">正在读取平台配置…</div>
+  ) : me.user ? (
+    <Devices />
+  ) : (
+    <Access setup={me.setup} />
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);
