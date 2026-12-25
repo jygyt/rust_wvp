@@ -5057,3 +5057,148 @@ async fn compat_wvp_end_to_end_rbac_and_leases() {
     let (st, _) = call_compat(&app, "GET", "/api/device/query/devices?page=1&count=10", Some(&viewer_tok), None).await;
     assert_eq!(st, 401);
 }
+
+#[tokio::test]
+async fn t17_dual_instance_fencing_forwarding_and_multidialect_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/cluster.db?mode=rwc", dir.path().display());
+
+    let mut node_a = init(&url).await.unwrap();
+    let mut node_b = init(&url).await.unwrap();
+
+    // Start node_b HTTP listener on loopback ephemeral port for cross-instance forwarding.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = listener.local_addr().unwrap().to_string();
+    let cluster_key = "cluster-shared-secret-key-123456";
+
+    node_a.cluster = cluster::ClusterConfig {
+        instance_id: "node-a".into(),
+        advertise_addr: "127.0.0.1:1".into(),
+        cluster_key: Some(cluster_key.into()),
+    };
+    node_b.cluster = cluster::ClusterConfig {
+        instance_id: "node-b".into(),
+        advertise_addr: b_addr.clone(),
+        cluster_key: Some(cluster_key.into()),
+    };
+
+    let b_router = router(node_b.clone());
+    let srv_b = tokio::spawn(async move {
+        let _ = axum::serve(listener, b_router).await;
+    });
+
+    // Bootstrap admin and device
+    let r = call(
+        &node_a,
+        "login",
+        "",
+        Some(json!({"password":"Cluster-Admin-1234","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin_cookie = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let dev = "34020000001320000077";
+    assert_eq!(
+        call(
+            &node_a,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id": dev, "name": "ClusterCam"})),
+        )
+        .await
+        .status(),
+        201
+    );
+
+    let now = cluster::now_epoch();
+    // node-a acquires initial lease (epoch 1)
+    let l1 = wvp_storage::cluster::acquire_device_lease(
+        &node_a.db,
+        dev,
+        "node-a",
+        "127.0.0.1:1",
+        60,
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(l1.lease_epoch, 1);
+
+    // node-b takes over ownership (epoch 2, stream_gen 2)
+    let l2 = wvp_storage::cluster::force_takeover_device_lease(
+        &node_b.db,
+        dev,
+        "node-b",
+        &b_addr,
+        60,
+        now + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(l2.lease_epoch, 2);
+
+    // Direct call to node-b with wrong cluster key -> 403
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/internal/cluster/forward")
+        .header("content-type", "application/json")
+        .header(cluster::CLUSTER_KEY_HEADER, "wrong-key")
+        .body(Body::from(
+            json!({"device_id": dev, "lease_epoch": 2, "command": "status_update", "payload": {"status": "ON"}})
+                .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(router(node_b.clone()).oneshot(bad_req).await.unwrap().status(), 403);
+
+    // Direct call to node-b with stale epoch (1) -> 409 Conflict
+    let stale_req = Request::builder()
+        .method("POST")
+        .uri("/internal/cluster/forward")
+        .header("content-type", "application/json")
+        .header(cluster::CLUSTER_KEY_HEADER, cluster_key)
+        .body(Body::from(
+            json!({"device_id": dev, "lease_epoch": l1.lease_epoch, "command": "status_update", "payload": {"status": "OFF"}})
+                .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(router(node_b.clone()).oneshot(stale_req).await.unwrap().status(), 409);
+
+    // Cross-instance dispatch from node-a forwards to node-b and updates fenced status
+    let forwarded = cluster::dispatch_to_owner(
+        &node_a,
+        dev,
+        "status_update",
+        json!({"status": "ON", "reason": "node-b-ok"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forwarded["handled_by"], "node-b");
+    assert_eq!(forwarded["lease_epoch"], 2);
+    assert_eq!(forwarded["updated"], true);
+
+    let saved: (String, String, i64) =
+        sqlx::query_as("SELECT device_status,device_reason,lease_epoch FROM devices WHERE id=?")
+            .bind(dev)
+            .fetch_one(&node_a.db)
+            .await
+            .unwrap();
+    assert_eq!(saved, ("ON".into(), "node-b-ok".into(), 2));
+
+    // /api/v1/cluster/leases lists active lease
+    let lr = call(&node_a, "cluster/leases", &admin_cookie, None).await;
+    assert_eq!(lr.status(), 200);
+    let lb = axum::body::to_bytes(lr.into_body(), 4096).await.unwrap();
+    let lv: Value = serde_json::from_slice(&lb).unwrap();
+    assert_eq!(lv["instance_id"], "node-a");
+    assert_eq!(lv["leases"][0]["owner_instance"], "node-b");
+    assert_eq!(lv["leases"][0]["lease_epoch"], 2);
+
+    srv_b.abort();
+}

@@ -1,7 +1,10 @@
 //! Multi-backend persistence layer (SQLite + PostgreSQL):
 //! schema migrations, `SaStorage` implementations, abstract `Repository`, and startup guard.
+pub mod cluster;
 pub mod conformance;
+pub mod dialects;
 pub mod pg;
+pub mod redis;
 pub mod repo;
 
 pub use pg::{PgStore, SCHEMA_PG_SQL, init_postgres_schema};
@@ -69,11 +72,14 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("devices", "status_updated", "TEXT"),
         ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
         ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        ("devices", "lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
         ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
         ("active_dialogs", "session_kind", "TEXT NOT NULL DEFAULT 'live'"),
         ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+        ("active_dialogs", "lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
+        ("active_dialogs", "stream_gen", "INTEGER NOT NULL DEFAULT 0"),
         ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
         ("cloud_records", "archive_status", "TEXT NOT NULL DEFAULT 'local'"),
     ] {

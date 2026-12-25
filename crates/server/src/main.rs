@@ -3,6 +3,7 @@ mod audit;
 mod auth;
 mod cascade;
 mod cloud_record;
+mod cluster;
 mod compat;
 mod hook;
 mod jt808_gw;
@@ -46,6 +47,7 @@ struct App {
     jt808: jt808_gw::Jt808Pool,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
+    cluster: cluster::ClusterConfig,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
     transcoder: Arc<dyn transcode::TranscodeWorker>,
@@ -105,6 +107,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         jt808: Default::default(),
         talk: Default::default(),
         metrics,
+        cluster: cluster::ClusterConfig::from_env(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
     };
@@ -989,6 +992,8 @@ fn router(a: App) -> Router {
             post(media_pool::apply_config),
         )
         .route("/api/v1/media/resolve", get(media_pool::resolve_route))
+        .route("/api/v1/cluster/leases", get(cluster::list_leases))
+        .route("/api/v1/cluster/dispatch", post(cluster::dispatch_route))
         .route(
             "/api/v1/cascade/platforms",
             get(cascade::list_platforms).post(cascade::create_platform),
@@ -1106,6 +1111,7 @@ fn router(a: App) -> Router {
         .route("/hooks/zlm/on_stream_none_reader", post(hook::none_reader))
         .route("/hooks/zlm/on_publish", post(hook::publish))
         .route("/hooks/zlm/on_record_mp4", post(hook::record_mp4))
+        .route("/internal/cluster/forward", post(cluster::forward_handler))
         .with_state(a.clone())
         .merge(compat::router(a))
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))

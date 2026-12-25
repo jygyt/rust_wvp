@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS devices(
   status_updated TEXT,
   source_type TEXT NOT NULL DEFAULT 'gb28181',
   network_zone TEXT NOT NULL DEFAULT 'lan',
+  lease_epoch INTEGER NOT NULL DEFAULT 0,
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS grants(account TEXT,role TEXT,action TEXT,scope TEXT,PRIMARY KEY(account,role,action,scope));
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS active_dialogs(
   established INTEGER NOT NULL DEFAULT 0,
   session_kind TEXT NOT NULL DEFAULT 'live',
   zlm_node TEXT NOT NULL DEFAULT '',
+  lease_epoch INTEGER NOT NULL DEFAULT 0,
+  stream_gen INTEGER NOT NULL DEFAULT 0,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS applied_changes(name TEXT PRIMARY KEY);
@@ -396,5 +399,14 @@ CREATE TABLE IF NOT EXISTS jt808_terminals(
   last_lng REAL,
   last_lat REAL,
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS device_leases(
+  device_id TEXT PRIMARY KEY,
+  owner_instance TEXT NOT NULL,
+  owner_addr TEXT NOT NULL DEFAULT '',
+  lease_epoch INTEGER NOT NULL DEFAULT 1,
+  stream_gen INTEGER NOT NULL DEFAULT 1,
+  expires_at INTEGER NOT NULL,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

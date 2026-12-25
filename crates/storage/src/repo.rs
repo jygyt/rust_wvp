@@ -51,7 +51,13 @@ pub fn parse_storage_config(
 
     let valid_scheme = database_url.starts_with("sqlite:")
         || database_url.starts_with("postgres://")
-        || database_url.starts_with("postgresql://");
+        || database_url.starts_with("postgresql://")
+        || database_url.starts_with("mysql://")
+        || database_url.starts_with("mariadb://")
+        || database_url.starts_with("kingbase://")
+        || database_url.starts_with("kingbase8://")
+        || database_url.starts_with("dm://")
+        || database_url.starts_with("dm8://");
     if !valid_scheme {
         return Err(format!("Unsupported database URL scheme: {database_url}"));
     }
