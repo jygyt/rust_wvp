@@ -130,7 +130,7 @@
   - 前端：录像回放页增加倒放控制，设备运维抽屉增加存储卡状态、固件升级与设备录像/报警参数面板。
   - 验收：回环模拟负倍速 `INFO`、升级通知与配置回读测试全通过。
 
-- [ ] **T20 ONVIF 全栈协议发现与控制适配器（B02）**
+- [x] **T20 ONVIF 全栈协议发现与控制适配器（B02）**（`3a2d77a`）
   - 后端：`crates/adapters/onvif` 纯 Rust 实现 WS-Discovery UDP 组播探测、WS-Security PasswordDigest 认证及 ONVIF SOAP 客户端（Device 信息/校时/重启/复位、Media/Media2 Profile 与 RTSP 取流接入 ZLM、PTZ 连续/绝对/相对移动与预置位、Imaging 聚焦/光圈、Recording/Replay 回放），映射为统一 `channel_id` 并支持转国标级联。
   - 前端：设备页新增「ONVIF 发现与接入」弹窗，一键扫描局域网摄像机并录入凭据接入。
   - 验收：本地模拟 WS-Discovery 响应器与 ONVIF SOAP 服务端完成发现、取流、PTZ、聚焦、校时与级联测试全通过。
