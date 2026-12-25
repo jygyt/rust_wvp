@@ -90,7 +90,7 @@ async fn resolve_channel(db: &SqlitePool, channel_id: &str) -> Result<(String, S
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)
 }
-async fn pulse(state: &Shared, device: &str, channel: &str, command: &str) -> Result<(), Code> {
+pub async fn pulse(state: &Shared, device: &str, channel: &str, command: &str) -> Result<(), Code> {
     let mut s = state.write().await;
     let peer = s
         .devices

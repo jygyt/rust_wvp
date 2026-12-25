@@ -151,6 +151,47 @@ pub struct QueryInput {
     timeout_ms: Option<u64>,
 }
 
+pub(crate) async fn query_records_internal(
+    a: &App,
+    channel_id: &str,
+    start_time: &str,
+    end_time: &str,
+    timeout_ms: Option<u64>,
+) -> Result<Value, Code> {
+    let (device_id, code): (String, String) =
+        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+            .bind(channel_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
+    let (sn, rx) =
+        sip::record::begin_query(&a.presence, &device_id, &code, start_time, end_time).await?;
+    let wait = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
+    match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(res)) => Ok(json!({
+            "sn": sn,
+            "items": res.items,
+            "complete": res.complete,
+            "partial": res.partial,
+            "total": res.total,
+        })),
+        _ => {
+            a.presence
+                .write()
+                .await
+                .record_queries_cleanup(&device_id, sn);
+            Ok(json!({
+                "sn": sn,
+                "items": [],
+                "complete": false,
+                "partial": false,
+                "total": 0,
+            }))
+        }
+    }
+}
+
 pub async fn query_records(
     State(a): State<App>,
     h: HeaderMap,
@@ -158,36 +199,9 @@ pub async fn query_records(
     Json(p): Json<QueryInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", &channel_id).await?;
-    let (device_id, code): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
-            .bind(&channel_id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?
-            .ok_or(Code::NOT_FOUND)?;
-    let (sn, rx) =
-        sip::record::begin_query(&a.presence, &device_id, &code, &p.start_time, &p.end_time)
-            .await?;
-    let wait = Duration::from_millis(p.timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
-    match tokio::time::timeout(wait, rx).await {
-        Ok(Ok(res)) => Ok(Json(json!({
-            "sn": sn,
-            "items": res.items,
-            "complete": res.complete,
-            "partial": res.partial,
-            "total": res.total,
-        }))),
-        _ => {
-            a.presence.write().await.record_queries_cleanup(&device_id, sn);
-            Ok(Json(json!({
-                "sn": sn,
-                "items": [],
-                "complete": false,
-                "partial": false,
-                "total": 0,
-            })))
-        }
-    }
+    query_records_internal(&a, &channel_id, &p.start_time, &p.end_time, p.timeout_ms)
+        .await
+        .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -196,22 +210,22 @@ pub struct PlaybackStart {
     end_time: String,
 }
 
-pub async fn playback_start(
-    State(a): State<App>,
-    h: HeaderMap,
-    Path(channel_id): Path<String>,
-    Json(p): Json<PlaybackStart>,
-) -> Result<Json<Value>, Code> {
-    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
-    let owner = token(&h)?;
-    let start_epoch = sip::record::iso_to_epoch(&p.start_time).ok_or(Code::BAD_REQUEST)?;
-    let end_epoch = sip::record::iso_to_epoch(&p.end_time).ok_or(Code::BAD_REQUEST)?;
+pub(crate) async fn playback_start_internal(
+    a: &App,
+    actor: &str,
+    owner: &str,
+    channel_id: &str,
+    start_time: &str,
+    end_time: &str,
+) -> Result<Value, Code> {
+    let start_epoch = sip::record::iso_to_epoch(start_time).ok_or(Code::BAD_REQUEST)?;
+    let end_epoch = sip::record::iso_to_epoch(end_time).ok_or(Code::BAD_REQUEST)?;
     if end_epoch <= start_epoch {
         return Err(Code::BAD_REQUEST);
     }
     let (device_id, code): (String, String) =
         sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
-            .bind(&channel_id)
+            .bind(channel_id)
             .fetch_optional(&a.db)
             .await
             .map_err(internal)?
@@ -246,8 +260,8 @@ pub async fn playback_start(
     a.record.0.lock().await.playbacks.insert(
         lease.clone(),
         PlaybackSession {
-            channel_id: channel_id.clone(),
-            owner: owner.as_str().to_owned(),
+            channel_id: channel_id.to_owned(),
+            owner: owner.to_owned(),
             stream: stream.clone(),
             ssrc: ssrc.clone(),
             phase: "starting",
@@ -267,7 +281,7 @@ pub async fn playback_start(
     let lease_c = lease.clone();
     let stream_c = stream.clone();
     let ssrc_c = ssrc.clone();
-    let ch_c = channel_id.clone();
+    let ch_c = channel_id.to_owned();
 
     tokio::spawn(async move {
         let Some(mut dialog) = sip::Dialog::create(&presence, &device_id, &code, &stream_c).await
@@ -391,20 +405,40 @@ pub async fn playback_start(
 
     audit::record(
         &a.db,
-        &actor,
+        actor,
         "record.playback.start",
-        &channel_id,
-        &format!("stream={stream} range={}..{}", p.start_time, p.end_time),
+        channel_id,
+        &format!("stream={stream} range={start_time}..{end_time}"),
     )
     .await;
 
-    Ok(Json(json!({
+    Ok(json!({
         "lease": lease,
         "stream": stream,
         "ssrc": ssrc,
         "start_epoch": start_epoch,
         "end_epoch": end_epoch,
-    })))
+    }))
+}
+
+pub async fn playback_start(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<PlaybackStart>,
+) -> Result<Json<Value>, Code> {
+    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let owner = token(&h)?;
+    playback_start_internal(
+        &a,
+        &actor,
+        owner.as_str(),
+        &channel_id,
+        &p.start_time,
+        &p.end_time,
+    )
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -505,6 +539,27 @@ pub async fn playback_control(
     Ok(Code::ACCEPTED)
 }
 
+pub(crate) async fn playback_stop_internal(
+    a: &App,
+    caller: &str,
+    owner: &str,
+    channel_id: &str,
+    lease: &str,
+) {
+    let target = {
+        let inner = a.record.0.lock().await;
+        inner
+            .playbacks
+            .get(lease)
+            .filter(|s| s.channel_id == channel_id && s.owner == owner)
+            .map(|s| s.cmd_tx.clone())
+    };
+    if let Some(tx) = target {
+        let _ = tx.send(SessionCmd::Stop).await;
+        audit::record(&a.db, caller, "record.playback.stop", channel_id, "").await;
+    }
+}
+
 pub async fn playback_stop(
     State(a): State<App>,
     h: HeaderMap,
@@ -513,18 +568,7 @@ pub async fn playback_stop(
 ) -> Result<Code, Code> {
     let caller = auth::account(&a, &h).await?;
     let owner = token(&h)?;
-    let target = {
-        let inner = a.record.0.lock().await;
-        inner
-            .playbacks
-            .get(&p.lease)
-            .filter(|s| s.channel_id == channel_id && s.owner == owner.as_str())
-            .map(|s| s.cmd_tx.clone())
-    };
-    if let Some(tx) = target {
-        let _ = tx.send(SessionCmd::Stop).await;
-        audit::record(&a.db, &caller, "record.playback.stop", &channel_id, "").await;
-    }
+    playback_stop_internal(&a, &caller, owner.as_str(), &channel_id, &p.lease).await;
     Ok(Code::NO_CONTENT)
 }
 
@@ -541,21 +585,23 @@ fn default_dl_speed() -> u8 {
     4
 }
 
-pub async fn download_start(
-    State(a): State<App>,
-    h: HeaderMap,
-    Path(channel_id): Path<String>,
-    Json(p): Json<DownloadStartInput>,
-) -> Result<(Code, Json<Value>), Code> {
-    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
-    let start_epoch = sip::record::iso_to_epoch(&p.start_time).ok_or(Code::BAD_REQUEST)?;
-    let end_epoch = sip::record::iso_to_epoch(&p.end_time).ok_or(Code::BAD_REQUEST)?;
-    if end_epoch <= start_epoch || !(1..=8).contains(&p.speed) {
+pub(crate) async fn download_start_internal(
+    a: &App,
+    actor: &str,
+    channel_id: &str,
+    start_time: &str,
+    end_time: &str,
+    speed: u8,
+    file_size: i64,
+) -> Result<Value, Code> {
+    let start_epoch = sip::record::iso_to_epoch(start_time).ok_or(Code::BAD_REQUEST)?;
+    let end_epoch = sip::record::iso_to_epoch(end_time).ok_or(Code::BAD_REQUEST)?;
+    if end_epoch <= start_epoch || !(1..=8).contains(&speed) {
         return Err(Code::BAD_REQUEST);
     }
     let (device_id, code): (String, String) =
         sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
-            .bind(&channel_id)
+            .bind(channel_id)
             .fetch_optional(&a.db)
             .await
             .map_err(internal)?
@@ -579,15 +625,15 @@ pub async fn download_start(
         "INSERT INTO download_tasks(id,channel_id,device_id,stream_id,ssrc,start_time,end_time,speed,status,progress,file_size,created_by) VALUES(?,?,?,?,?,?,?,?,'downloading',0,?,?)",
     )
     .bind(&task_id)
-    .bind(&channel_id)
+    .bind(channel_id)
     .bind(&device_id)
     .bind(&stream)
     .bind(&ssrc)
-    .bind(&p.start_time)
-    .bind(&p.end_time)
-    .bind(i64::from(p.speed))
-    .bind(p.file_size.max(0))
-    .bind(&actor)
+    .bind(start_time)
+    .bind(end_time)
+    .bind(i64::from(speed))
+    .bind(file_size.max(0))
+    .bind(actor)
     .execute(&a.db)
     .await
     .map_err(internal)?;
@@ -604,8 +650,7 @@ pub async fn download_start(
     let tid = task_id.clone();
     let st = stream.clone();
     let ssrc_c = ssrc.clone();
-    let speed = p.speed;
-    let ch_c = channel_id.clone();
+    let ch_c = channel_id.to_owned();
     tokio::spawn(async move {
         let Some(mut dialog) = sip::Dialog::create(&presence, &device_id, &code, &st).await else {
             let _ = sqlx::query(
@@ -695,24 +740,41 @@ pub async fn download_start(
 
     audit::record(
         &a.db,
-        &actor,
+        actor,
         "record.download.start",
-        &channel_id,
-        &format!("task={task_id} speed={}x", p.speed),
+        channel_id,
+        &format!("task={task_id} speed={speed}x"),
     )
     .await;
 
-    Ok((
-        Code::CREATED,
-        Json(json!({
-            "id": task_id,
-            "channel_id": channel_id,
-            "stream": stream,
-            "ssrc": ssrc,
-            "speed": p.speed,
-            "status": "downloading",
-        })),
-    ))
+    Ok(json!({
+        "id": task_id,
+        "channel_id": channel_id,
+        "stream": stream,
+        "ssrc": ssrc,
+        "speed": speed,
+        "status": "downloading",
+    }))
+}
+
+pub async fn download_start(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<DownloadStartInput>,
+) -> Result<(Code, Json<Value>), Code> {
+    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let res = download_start_internal(
+        &a,
+        &actor,
+        &channel_id,
+        &p.start_time,
+        &p.end_time,
+        p.speed,
+        p.file_size,
+    )
+    .await?;
+    Ok((Code::CREATED, Json(res)))
 }
 
 pub async fn download_list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {

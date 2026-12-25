@@ -3181,6 +3181,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wvp-compat-wvp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "wvp-core"
 version = "0.1.0"
 dependencies = [
@@ -3229,6 +3241,7 @@ dependencies = [
  "tracing",
  "wvp-adapter-jt808",
  "wvp-cascade",
+ "wvp-compat-wvp",
  "wvp-core",
  "wvp-media",
  "wvp-sip",

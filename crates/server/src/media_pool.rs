@@ -81,7 +81,7 @@ fn valid_optional_ipv4(raw: &str) -> bool {
     s.is_empty() || s.parse::<Ipv4Addr>().is_ok()
 }
 
-fn mask_secret(s: &str) -> String {
+pub(crate) fn mask_secret(s: &str) -> String {
     if s.len() <= 6 {
         "****".into()
     } else {
@@ -90,7 +90,7 @@ fn mask_secret(s: &str) -> String {
 }
 
 #[derive(Clone)]
-struct NodeRow {
+pub(crate) struct NodeRow {
     id: String,
     name: String,
     url: String,
@@ -122,7 +122,7 @@ struct NodeRow {
 }
 
 #[derive(Clone)]
-struct RouteRow {
+pub(crate) struct RouteRow {
     zone: String,
     sdp_ip: String,
     play_base_url: String,
@@ -173,7 +173,7 @@ fn map_node(r: sqlx::sqlite::SqliteRow) -> NodeRow {
     }
 }
 
-async fn load_all_nodes(db: &SqlitePool) -> Result<Vec<NodeRow>, sqlx::Error> {
+pub(crate) async fn load_all_nodes(db: &SqlitePool) -> Result<Vec<NodeRow>, sqlx::Error> {
     let rows = sqlx::query("SELECT * FROM media_nodes ORDER BY created ASC, rowid ASC")
         .fetch_all(db)
         .await?;
@@ -188,7 +188,7 @@ async fn load_node(db: &SqlitePool, id: &str) -> Result<Option<NodeRow>, sqlx::E
     Ok(row.map(map_node))
 }
 
-async fn load_routes(db: &SqlitePool, node_id: &str) -> Vec<RouteRow> {
+pub(crate) async fn load_routes(db: &SqlitePool, node_id: &str) -> Vec<RouteRow> {
     sqlx::query(
         "SELECT zone,sdp_ip,play_base_url,webrtc_ice_ip,cascade_ip FROM network_routes WHERE node_id=? ORDER BY zone",
     )
@@ -600,8 +600,7 @@ impl MediaPool {
     }
 }
 
-pub async fn list_nodes(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    auth::has_any_role_with_action(&a, &h, "device:list").await?;
+pub(crate) async fn list_nodes_json(a: &App) -> Result<Vec<Value>, Code> {
     let nodes = load_all_nodes(&a.db).await.map_err(internal)?;
     let mut out = Vec::with_capacity(nodes.len());
     for n in nodes {
@@ -648,7 +647,12 @@ pub async fn list_nodes(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
             })).collect::<Vec<_>>(),
         }));
     }
-    Ok(Json(Value::Array(out)))
+    Ok(out)
+}
+
+pub async fn list_nodes(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    Ok(Json(Value::Array(list_nodes_json(&a).await?)))
 }
 
 #[derive(Deserialize)]

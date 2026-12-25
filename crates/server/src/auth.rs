@@ -146,12 +146,14 @@ async fn sync_and_reconcile_user(a: &App, username: &str) -> Result<(), Code> {
     Ok(())
 }
 
-pub async fn account(a: &App, h: &HeaderMap) -> Result<String, Code> {
-    let t = token(h)?;
+pub async fn account_with_token(
+    a: &App,
+    t: &sa_token_plugin_axum::TokenValue,
+) -> Result<String, Code> {
     let info = a
         .auth
         .manager
-        .load_and_touch(&t)
+        .load_and_touch(t)
         .await
         .map_err(|_| Code::UNAUTHORIZED)?;
     let username = info.login_id.to_string();
@@ -168,12 +170,17 @@ pub async fn account(a: &App, h: &HeaderMap) -> Result<String, Code> {
     }
 }
 
-pub async fn has_any_role_with_action(
+pub async fn account(a: &App, h: &HeaderMap) -> Result<String, Code> {
+    let t = token(h)?;
+    account_with_token(a, &t).await
+}
+
+pub async fn has_any_role_with_action_with_token(
     a: &App,
-    h: &HeaderMap,
+    t: &sa_token_plugin_axum::TokenValue,
     action: &str,
 ) -> Result<String, Code> {
-    let user = account(a, h).await?;
+    let user = account_with_token(a, t).await?;
     let allowed = a
         .auth
         .manager
@@ -198,8 +205,22 @@ pub async fn has_any_role_with_action(
     }
 }
 
-pub async fn authorize(a: &App, h: &HeaderMap, action: &str, scope: &str) -> Result<String, Code> {
-    let user = account(a, h).await?;
+pub async fn has_any_role_with_action(
+    a: &App,
+    h: &HeaderMap,
+    action: &str,
+) -> Result<String, Code> {
+    let t = token(h)?;
+    has_any_role_with_action_with_token(a, &t, action).await
+}
+
+pub async fn authorize_with_token(
+    a: &App,
+    t: &sa_token_plugin_axum::TokenValue,
+    action: &str,
+    scope: &str,
+) -> Result<String, Code> {
+    let user = account_with_token(a, t).await?;
     let allowed = a
         .auth
         .manager
@@ -241,6 +262,45 @@ pub async fn authorize(a: &App, h: &HeaderMap, action: &str, scope: &str) -> Res
     } else {
         Err(Code::FORBIDDEN)
     }
+}
+
+pub async fn authorize(a: &App, h: &HeaderMap, action: &str, scope: &str) -> Result<String, Code> {
+    let t = token(h)?;
+    authorize_with_token(a, &t, action, scope).await
+}
+
+pub async fn login_issue_token(
+    a: &App,
+    username: &str,
+    password: &str,
+) -> Result<(String, Vec<String>, Vec<String>), Code> {
+    let username = username.trim();
+    if !valid_username(username) {
+        return Err(Code::BAD_REQUEST);
+    }
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
+            .bind(username)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?;
+    let Some((saved, disabled)) = row else {
+        return Err(Code::UNAUTHORIZED);
+    };
+    verify_password(password.to_owned(), saved).await?;
+    if disabled != 0 {
+        return Err(Code::FORBIDDEN);
+    }
+    let actions = user_actions(&a.db, username).await.map_err(internal)?;
+    let roles = user_roles(&a.db, username).await.map_err(internal)?;
+    a.auth
+        .manager
+        .set_permissions(username, actions.clone())
+        .await
+        .map_err(internal)?;
+    let t = a.auth.manager.login(username).await.map_err(internal)?;
+    crate::audit::record(&a.db, username, "auth.login", username, "compat-token").await;
+    Ok((t.as_str().to_owned(), roles, actions))
 }
 
 pub async fn me(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {

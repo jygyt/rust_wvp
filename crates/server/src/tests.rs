@@ -4752,3 +4752,308 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
 
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn compat_wvp_end_to_end_rbac_and_leases() {
+    use axum::body::to_bytes;
+
+    async fn call_compat(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        access_tok: Option<&str>,
+        body: Option<Value>,
+    ) -> (axum::http::StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = access_tok {
+            req = req.header("access-token", t);
+        }
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req
+            .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, v)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/compat.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+    let app = router(a.clone());
+
+    // Bootstrap admin & test fixtures via /api/v1
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-Password-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin_cookie = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let dev1 = "34020000001320000011";
+    let ch1_code = "34020000001320000101";
+    let ch2_code = "34020000001320000102";
+    assert_eq!(
+        call(&a, "devices", &admin_cookie, Some(json!({"id": dev1, "name": "NVR-A"})))
+            .await
+            .status(),
+        201
+    );
+    let r1 = call(
+        &a,
+        "channels",
+        &admin_cookie,
+        Some(json!({"device_id": dev1, "code": ch1_code, "name": "门口", "status": "ON"})),
+    )
+    .await;
+    assert_eq!(r1.status(), 201);
+    let b1 = to_bytes(r1.into_body(), 4096).await.unwrap();
+    let ch1_id = serde_json::from_slice::<Value>(&b1).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r2 = call(
+        &a,
+        "channels",
+        &admin_cookie,
+        Some(json!({"device_id": dev1, "code": ch2_code, "name": "机房", "status": "OFF"})),
+    )
+    .await;
+    assert_eq!(r2.status(), 201);
+    let b2 = to_bytes(r2.into_body(), 4096).await.unwrap();
+    let ch2_id = serde_json::from_slice::<Value>(&b2).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed proxy, push, cascade platform, and media node (all secrets must stay masked!)
+    assert_eq!(
+        call(
+            &a,
+            "streams/proxies",
+            &admin_cookie,
+            Some(json!({"name": "门口代理", "url": "rtsp://admin:supersecret@127.0.0.1:8554/live", "enabled": false})),
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        call(
+            &a,
+            "streams/push",
+            &admin_cookie,
+            Some(json!({"name": "车载推流", "stream_name": "compat_cam1"})),
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms",
+            &admin_cookie,
+            Some(json!({
+                "id": "plat-c1",
+                "name": "省厅平台",
+                "server_id": "34020000002000000099",
+                "server_domain": "3402000000",
+                "server_ip": "127.0.0.1",
+                "server_port": 5068,
+                "local_id": "34020000002000000001",
+                "local_domain": "3402000000",
+                "password": "cascade-secret-xyz",
+                "enabled": false
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        call(
+            &a,
+            "media/nodes",
+            &admin_cookie,
+            Some(json!({
+                "id": "zlm-c1",
+                "name": "主媒体节点",
+                "url": "http://127.0.0.1:8080",
+                "secret": "zlm-secret-xyz-999",
+                "allow_plain_http": true,
+                "rtp_ip": "127.0.0.1",
+                "enabled": false
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+
+    // Create a restricted role allowing ONLY ch1 (device:list + live:play)
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "compat_viewer",
+                "description": "仅看ch1",
+                "actions": ["device:list", "live:play"],
+                "scopes": [ch1_id]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin_cookie,
+            Some(json!({
+                "username": "viewer1",
+                "password": "Viewer-Password-123",
+                "roles": ["compat_viewer"]
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+
+    // Unauthenticated legacy request -> 401 WVP envelope
+    let (st, body) = call_compat(&app, "GET", "/api/device/query/devices?page=1&count=10", None, None).await;
+    assert_eq!(st, 401);
+    assert_eq!(body["code"], 401);
+
+    // Login via legacy POST without X-WVP CSRF header or Host:127.0.0.1:18080
+    let (st, body) = call_compat(
+        &app,
+        "POST",
+        "/api/user/login",
+        None,
+        Some(json!({"username":"viewer1","password":"Viewer-Password-123"})),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["code"], 0);
+    let viewer_tok = body["data"]["accessToken"].as_str().unwrap().to_owned();
+
+    // Restricted user sees ONLY ch1 in paginated channel list
+    let (st, body) = call_compat(
+        &app,
+        "GET",
+        &format!("/api/device/query/devices/{dev1}/channels?page=1&count=10"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["total"], 1);
+    assert_eq!(body["data"]["list"][0]["channelId"], ch1_code);
+
+    // Restricted user trying to play ch2 -> 403 WVP envelope (same-role scope enforced!)
+    let (st, body) = call_compat(
+        &app,
+        "GET",
+        &format!("/api/play/start/{dev1}/{ch2_code}"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(body["code"], 403);
+    let _ = ch2_id;
+
+    // Seed an active stream on ch1 with another viewer (admin) and verify compat play/stop only drops compat viewer
+    let mock_media = zlm::Media::from_config(
+        "http://127.0.0.1:1",
+        "sec",
+        true,
+        Some(std::net::Ipv4Addr::LOCALHOST),
+        zlm::RtpMode::Udp,
+        false,
+    )
+    .unwrap();
+    let (_admin_lease, _stream) = a
+        .live
+        .seed_ready_for_test(&ch1_id, "admin-cookie-owner", "admin", mock_media)
+        .await;
+    let (st, body) = call_compat(
+        &app,
+        "GET",
+        &format!("/api/play/start/{dev1}/{ch1_code}"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["status"], true);
+    assert!(body["data"]["ws_flv"].as_str().unwrap().contains("token="));
+
+    // Stop via legacy route releases only compat viewer's lease, keeping admin's viewer alive
+    let (st, _) = call_compat(
+        &app,
+        "GET",
+        &format!("/api/play/stop/{dev1}/{ch1_code}"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(a.live.count_viewers_by_owner("admin-cookie-owner").await, 1);
+    assert_eq!(a.live.count_viewers_by_owner(&viewer_tok).await, 0);
+
+    // Admin compat token checks proxy/push/platform/media secret redaction
+    let (st, body) = call_compat(
+        &app,
+        "GET",
+        "/api/user/login?username=admin&password=Admin-Password-123",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let admin_tok = body["data"]["accessToken"].as_str().unwrap().to_owned();
+
+    let (st, proxies) = call_compat(&app, "GET", "/api/proxy/list?page=1&count=15", Some(&admin_tok), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(proxies["data"]["total"], 1);
+    assert!(!proxies.to_string().contains("supersecret"));
+
+    let (st, pushes) = call_compat(&app, "GET", "/api/push/list?page=1&count=15", Some(&admin_tok), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(pushes["data"]["total"], 1);
+
+    let (st, plats) = call_compat(&app, "GET", "/api/platform/query/15/1", Some(&admin_tok), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(plats["data"]["total"], 1);
+    assert!(!plats.to_string().contains("cascade-secret-xyz"));
+
+    let (st, nodes) = call_compat(&app, "GET", "/api/server/media_server/list", Some(&admin_tok), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(nodes["data"].as_array().unwrap().len(), 1);
+    assert!(!nodes.to_string().contains("zlm-secret-xyz-999"));
+
+    // Logout revokes token immediately
+    let (st, _) = call_compat(&app, "POST", "/api/user/logout", Some(&viewer_tok), None).await;
+    assert_eq!(st, 200);
+    let (st, _) = call_compat(&app, "GET", "/api/device/query/devices?page=1&count=10", Some(&viewer_tok), None).await;
+    assert_eq!(st, 401);
+}

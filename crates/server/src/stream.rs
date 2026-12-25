@@ -79,7 +79,7 @@ fn valid_stream_name(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn mask_key(key: &str) -> String {
+pub fn mask_key(key: &str) -> String {
     if key.len() <= 8 {
         "****".into()
     } else {

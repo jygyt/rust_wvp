@@ -3,6 +3,7 @@ mod audit;
 mod auth;
 mod cascade;
 mod cloud_record;
+mod compat;
 mod hook;
 mod jt808_gw;
 mod live;
@@ -1105,7 +1106,8 @@ fn router(a: App) -> Router {
         .route("/hooks/zlm/on_stream_none_reader", post(hook::none_reader))
         .route("/hooks/zlm/on_publish", post(hook::publish))
         .route("/hooks/zlm/on_record_mp4", post(hook::record_mp4))
-        .with_state(a)
+        .with_state(a.clone())
+        .merge(compat::router(a))
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))
 }
 #[tokio::main]
