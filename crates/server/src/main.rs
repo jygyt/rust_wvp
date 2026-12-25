@@ -177,7 +177,23 @@ async fn logout(
         ),
     )])
 }
-async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+#[derive(Deserialize, Default)]
+struct ListPageQuery {
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    zone: String,
+}
+
+async fn devices(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Query(pq): axum::extract::Query<ListPageQuery>,
+) -> Result<Json<Value>, Code> {
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
@@ -188,40 +204,219 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     .await
     .map_err(internal)?;
     let state = a.presence.read().await;
-    Ok(Json(Value::Array(
-        rows.into_iter()
-            .map(|r| {
-                let id: String = r.get("id");
-                json!({
-                    "id": id,
-                    "name": r.get::<String, _>("name"),
-                    "created": r.get::<String, _>("created"),
-                    "status": state.status(&id),
-                    "transport": state.transport(&id),
-                    "sync": state.sync_status(&id),
-                    "subscribed": state.is_subscribed(&id),
-                    "alarm_subscribed": state.is_alarm_subscribed(&id),
-                    "position_subscribed": state.is_position_subscribed(&id),
-                    "manufacturer": r.get::<String, _>("manufacturer"),
-                    "model": r.get::<String, _>("model"),
-                    "firmware": r.get::<String, _>("firmware"),
-                    "max_channels": r.get::<i64, _>("max_channels"),
-                    "device_status": r.get::<String, _>("device_status"),
-                    "device_reason": r.get::<String, _>("device_reason"),
-                    "rtp_mode": r.get::<String, _>("rtp_mode"),
-                    "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
-                    "network_zone": r.get::<String, _>("network_zone"),
-                    "gb_version": r.get::<String, _>("gb_version"),
-                    "gb35114_enabled": r.get::<i64, _>("gb35114_enabled") != 0,
-                    "sgcc_b_enabled": r.get::<i64, _>("sgcc_b_enabled") != 0,
-                    "info_updated": r.get::<Option<String>, _>("info_updated"),
-                    "status_updated": r.get::<Option<String>, _>("status_updated"),
-                })
-            })
-            .collect(),
-    )))
+    let kw = pq.q.trim().to_ascii_lowercase();
+    let zone_f = pq.zone.trim().to_ascii_lowercase();
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let id: String = r.get("id");
+            let name: String = r.get("name");
+            let zone: String = r.get("network_zone");
+            if !kw.is_empty()
+                && !id.to_ascii_lowercase().contains(&kw)
+                && !name.to_ascii_lowercase().contains(&kw)
+            {
+                return None;
+            }
+            if !zone_f.is_empty() && zone.to_ascii_lowercase() != zone_f {
+                return None;
+            }
+            Some(json!({
+                "id": id,
+                "name": name,
+                "created": r.get::<String, _>("created"),
+                "status": state.status(&id),
+                "transport": state.transport(&id),
+                "sync": state.sync_status(&id),
+                "subscribed": state.is_subscribed(&id),
+                "alarm_subscribed": state.is_alarm_subscribed(&id),
+                "position_subscribed": state.is_position_subscribed(&id),
+                "manufacturer": r.get::<String, _>("manufacturer"),
+                "model": r.get::<String, _>("model"),
+                "firmware": r.get::<String, _>("firmware"),
+                "max_channels": r.get::<i64, _>("max_channels"),
+                "device_status": r.get::<String, _>("device_status"),
+                "device_reason": r.get::<String, _>("device_reason"),
+                "rtp_mode": r.get::<String, _>("rtp_mode"),
+                "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
+                "network_zone": zone,
+                "gb_version": r.get::<String, _>("gb_version"),
+                "gb35114_enabled": r.get::<i64, _>("gb35114_enabled") != 0,
+                "sgcc_b_enabled": r.get::<i64, _>("sgcc_b_enabled") != 0,
+                "info_updated": r.get::<Option<String>, _>("info_updated"),
+                "status_updated": r.get::<Option<String>, _>("status_updated"),
+            }))
+        })
+        .collect();
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = items.len();
+        let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = items.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        })));
+    }
+    Ok(Json(Value::Array(items)))
 }
-async fn channels(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+
+#[derive(Deserialize)]
+struct BatchDeviceConfigInput {
+    device_ids: Vec<String>,
+    #[serde(default)]
+    network_zone: Option<String>,
+    #[serde(default)]
+    rtp_mode: Option<String>,
+    #[serde(default)]
+    gb35114_enabled: Option<bool>,
+    #[serde(default)]
+    sgcc_b_enabled: Option<bool>,
+}
+
+async fn batch_device_config(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<BatchDeviceConfigInput>,
+) -> Result<Json<Value>, Code> {
+    if p.device_ids.is_empty() || p.device_ids.len() > 200 {
+        return Err(Code::BAD_REQUEST);
+    }
+    if let Some(ref z) = p.network_zone
+        && !matches!(z.as_str(), "lan" | "wan" | "vpn" | "gatekeeper")
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    if let Some(ref m) = p.rtp_mode
+        && !matches!(m.as_str(), "" | "udp" | "tcp_passive" | "tcp_active")
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    let mut actor = String::new();
+    for did in &p.device_ids {
+        actor = authorize(&a, &h, "device:add", did).await?;
+    }
+    let mut tx = a.db.begin().await.map_err(internal)?;
+    let mut updated = 0usize;
+    for did in &p.device_ids {
+        if let Some(ref z) = p.network_zone {
+            let r = sqlx::query("UPDATE devices SET network_zone=? WHERE id=?")
+                .bind(z)
+                .bind(did)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            if r.rows_affected() > 0 {
+                updated += 1;
+            }
+        }
+        if let Some(ref m) = p.rtp_mode {
+            let r = sqlx::query("UPDATE devices SET rtp_mode=? WHERE id=?")
+                .bind(m)
+                .bind(did)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            if r.rows_affected() > 0 && p.network_zone.is_none() {
+                updated += 1;
+            }
+        }
+        if let Some(gb) = p.gb35114_enabled {
+            sqlx::query("UPDATE devices SET gb35114_enabled=? WHERE id=?")
+                .bind(i64::from(gb))
+                .bind(did)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+        }
+        if let Some(sg) = p.sgcc_b_enabled {
+            sqlx::query("UPDATE devices SET sgcc_b_enabled=? WHERE id=?")
+                .bind(i64::from(sg))
+                .bind(did)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+        }
+    }
+    tx.commit().await.map_err(internal)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "device.batch_config",
+        &format!("count={}", p.device_ids.len()),
+        &format!(
+            "zone={:?} rtp_mode={:?} gb35114={:?} sgcc_b={:?}",
+            p.network_zone, p.rtp_mode, p.gb35114_enabled, p.sgcc_b_enabled
+        ),
+    )
+    .await;
+    Ok(Json(json!({"updated": updated.max(p.device_ids.len())})))
+}
+
+fn csv_cell(s: &str) -> String {
+    if s.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+async fn export_devices_csv(
+    State(a): State<App>,
+    h: HeaderMap,
+) -> Result<axum::response::Response, Code> {
+    use sqlx::Row;
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let rows = sqlx::query(
+        "SELECT d.id,d.name,d.manufacturer,d.model,d.network_zone,d.rtp_mode,d.gb_version,d.gb35114_enabled,d.created FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+    )
+    .bind(&user)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let state = a.presence.read().await;
+    let mut out = String::from("\u{FEFF}id,name,status,manufacturer,model,network_zone,rtp_mode,gb_version,gb35114,created\r\n");
+    for r in rows {
+        let id: String = r.get("id");
+        let cols = [
+            csv_cell(&id),
+            csv_cell(&r.get::<String, _>("name")),
+            csv_cell(state.status(&id)),
+            csv_cell(&r.get::<String, _>("manufacturer")),
+            csv_cell(&r.get::<String, _>("model")),
+            csv_cell(&r.get::<String, _>("network_zone")),
+            csv_cell(&r.get::<String, _>("rtp_mode")),
+            csv_cell(&r.get::<String, _>("gb_version")),
+            if r.get::<i64, _>("gb35114_enabled") != 0 {
+                "true".into()
+            } else {
+                "false".into()
+            },
+            csv_cell(&r.get::<String, _>("created")),
+        ];
+        out.push_str(&cols.join(","));
+        out.push_str("\r\n");
+    }
+    axum::http::Response::builder()
+        .status(Code::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"wvp-devices.csv\"",
+        )
+        .body(axum::body::Body::from(out))
+        .map_err(internal)
+}
+
+async fn channels(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Query(pq): axum::extract::Query<ListPageQuery>,
+) -> Result<Json<Value>, Code> {
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
@@ -231,21 +426,48 @@ async fn channels(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
-    Ok(Json(Value::Array(rows.into_iter().map(|row|{
-        let field=|k:&str|row.get::<String,_>(k);
-        json!({
-            "id":field("channel_id"),
-            "device":field("device_id"),
-            "code":field("code"),
-            "name":field("name"),
-            "parent":field("parent"),
-            "civil_code":field("civil_code"),
-            "business_group":field("business_group"),
-            "source_type":field("source_type"),
-            "status":field("status"),
-            "updated":field("updated")
+    let kw = pq.q.trim().to_ascii_lowercase();
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let field = |k: &str| row.get::<String, _>(k);
+            let name = field("name");
+            let code = field("code");
+            if !kw.is_empty()
+                && !name.to_ascii_lowercase().contains(&kw)
+                && !code.to_ascii_lowercase().contains(&kw)
+            {
+                return None;
+            }
+            Some(json!({
+                "id": field("channel_id"),
+                "device": field("device_id"),
+                "code": code,
+                "name": name,
+                "parent": field("parent"),
+                "civil_code": field("civil_code"),
+                "business_group": field("business_group"),
+                "source_type": field("source_type"),
+                "status": field("status"),
+                "updated": field("updated")
+            }))
         })
-    }).collect())))
+        .collect();
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = items.len();
+        let page_size = pq.page_size.unwrap_or(50).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = items.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        })));
+    }
+    Ok(Json(Value::Array(items)))
 }
 #[derive(Deserialize)]
 struct TreeQuery {
@@ -1277,6 +1499,8 @@ fn router(a: App) -> Router {
         .route("/api/v1/devices/{id}/config", post(update_device_config))
         .route("/api/v1/devices/{id}/info", post(sync_info))
         .route("/api/v1/devices/{id}/subscribe", post(subscribe_catalog))
+        .route("/api/v1/devices/batch-config", post(batch_device_config))
+        .route("/api/v1/devices/export", get(export_devices_csv))
         .route("/api/v1/devices", get(devices).post(add))
         .layer(middleware::from_fn(
             move |req: axum::extract::Request, next: middleware::Next| {

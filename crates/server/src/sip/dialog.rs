@@ -466,23 +466,43 @@ impl Dialog {
     }
     pub async fn finish(mut self, established: bool, invited: bool) {
         let mut bye = established && !self.ended;
-        if bye {
-            self.send(self.request("BYE", "", "", false)).await;
-        }
+        let bye_pkt = if bye {
+            let pkt = self.request("BYE", "", "", false);
+            self.send(pkt.clone()).await;
+            Some(pkt)
+        } else {
+            None
+        };
         if invited && !self.ended {
             let end = Instant::now() + Duration::from_secs(if self.ack.is_some() { 2 } else { 22 });
-            while let Ok(Some(r)) = tokio::time::timeout_at(end, self.rx.recv()).await {
-                if r.method == "BYE" && (r.code == 0 || r.code >= 200) {
-                    break;
-                }
-                if r.method != "INVITE" || r.code < 200 {
-                    continue;
-                }
-                if let Some(ack) = &self.ack {
-                    self.send(ack.clone()).await;
-                } else if self.answer(r).await.established && !bye {
-                    self.send(self.request("BYE", "", "", false)).await;
-                    bye = true;
+            let mut retry_delay = Duration::from_millis(500);
+            let mut next_bye_retry = Instant::now() + retry_delay;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(end) => break,
+                    _ = tokio::time::sleep_until(next_bye_retry), if bye && self.peer.connection.is_none() => {
+                        if let Some(ref pkt) = bye_pkt {
+                            let _ = self.send(pkt.clone()).await;
+                        }
+                        retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
+                        next_bye_retry = Instant::now() + retry_delay;
+                    }
+                    msg = self.rx.recv() => {
+                        let Some(r) = msg else { break; };
+                        if r.method == "BYE" && (r.code == 0 || r.code >= 200) {
+                            break;
+                        }
+                        if r.method != "INVITE" || r.code < 200 {
+                            continue;
+                        }
+                        if let Some(ack) = &self.ack {
+                            self.send(ack.clone()).await;
+                        } else if self.answer(r).await.established && !bye {
+                            let pkt = self.request("BYE", "", "", false);
+                            self.send(pkt).await;
+                            bye = true;
+                        }
+                    }
                 }
             }
         }

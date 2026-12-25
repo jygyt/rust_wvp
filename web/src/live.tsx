@@ -502,12 +502,14 @@ export function Live({
   const [proto, setProto] = useState<PlayProtocol>(size === 1 ? "rtc" : "flv");
   const [profilePolicy, setProfilePolicy] = useState<ProfilePolicy>("auto");
   const [soundTile, setSoundTile] = useState<number | null>(null);
+  const [patrolSec, setPatrolSec] = useState(0);
   const [presetMsg, setPresetMsg] = useState("");
   const activeProfile: StreamProfile =
     profilePolicy === "auto" ? (size === 1 ? "main" : "sub") : profilePolicy;
   const [leases, bind] = useState<Record<number, string>>({});
   const current = views[focus];
   const serial = useRef(0);
+  const patrolOffset = useRef(0);
   const wallRef = useRef<HTMLDivElement>(null);
   const sources = new Map(devices.map((d) => [d.id, d]));
   const filtered = channels.filter((c) =>
@@ -515,6 +517,31 @@ export function Live({
       .toLowerCase()
       .includes(q.trim().toLowerCase()),
   );
+
+  useEffect(() => {
+    if (patrolSec <= 0) return;
+    const onlineList = channels.filter((c) => {
+      const d = sources.get(c.device);
+      const ext = ["proxy", "push", "jt808", "onvif", "vendor"].includes(
+        c.source_type ?? "",
+      );
+      return (ext || d?.status === "online") && c.status !== "OFF";
+    });
+    if (!onlineList.length) return;
+    const advance = () => {
+      const next: Record<number, View> = {};
+      const count = Math.min(size, onlineList.length);
+      for (let i = 0; i < count; i++) {
+        const ch = onlineList[(patrolOffset.current + i) % onlineList.length];
+        next[i] = { channel: ch, key: ++serial.current };
+      }
+      patrolOffset.current = (patrolOffset.current + count) % onlineList.length;
+      update(next);
+    };
+    advance();
+    const t = window.setInterval(advance, patrolSec * 1000);
+    return () => window.clearInterval(t);
+  }, [patrolSec, size, channels.length]);
 
   function play(i: number, channel: Channel) {
     const item = { channel, key: ++serial.current };
@@ -680,6 +707,17 @@ export function Live({
             </button>
           ))}
         </div>
+        <select
+          className="policy"
+          aria-label="自动轮巡周期"
+          value={patrolSec}
+          onChange={(e) => setPatrolSec(Number(e.target.value))}
+        >
+          <option value={0}>轮巡：关闭</option>
+          <option value={15}>轮巡：15 秒</option>
+          <option value={30}>轮巡：30 秒</option>
+          <option value={60}>轮巡：60 秒</option>
+        </select>
         <Button
           variant="outline"
           size="sm"

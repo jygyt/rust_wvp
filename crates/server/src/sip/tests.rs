@@ -893,3 +893,207 @@ async fn sip_digest_qop_auth_registration() {
     assert!(r_ok.starts_with("SIP/2.0 200 "), "{r_ok}");
     assert_eq!(state.read().await.status(ID), "online");
 }
+
+#[tokio::test]
+async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
+    use wvp_adapter_gb35114::gb35114::{
+        build_device_auth_proof, issue_device_cert, issue_root_ca,
+    };
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices(id,name,gb35114_enabled) VALUES(?,'GM-IPC',1)")
+        .bind(ID)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (ca, ca_kp) = issue_root_ca("CN=SIP-GM-CA", now - 60, 86400 * 365).unwrap();
+    let (srv, srv_kp) = issue_device_cert(
+        &ca,
+        &ca_kp.priv_hex,
+        "34020000002000000001",
+        "CN=SIP-GM-SRV",
+        false,
+        now - 60,
+        86400 * 30,
+    )
+    .unwrap();
+    let (dev, dev_kp) = issue_device_cert(
+        &ca,
+        &ca_kp.priv_hex,
+        ID,
+        "CN=SIP-GM-IPC",
+        false,
+        now - 60,
+        86400 * 30,
+    )
+    .unwrap();
+
+    for (id, role, dev_id, cert, priv_hex, is_ca) in [
+        ("c1", "root_ca", "ROOT-CA", &ca, &ca_kp.priv_hex, 1i64),
+        ("c2", "platform", "34020000002000000001", &srv, &srv_kp.priv_hex, 0i64),
+        ("c3", "device", ID, &dev, &dev_kp.priv_hex, 0i64),
+    ] {
+        sqlx::query(
+            "INSERT INTO gm_certificates(id,role,device_id,subject,issuer,serial,pub_hex,priv_hex,cert_json,is_ca,not_before,not_after,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(id)
+        .bind(role)
+        .bind(dev_id)
+        .bind(&cert.subject)
+        .bind(&cert.issuer)
+        .bind(&cert.serial)
+        .bind(&cert.pub_hex)
+        .bind(priv_hex)
+        .bind(serde_json::to_string(cert).unwrap())
+        .bind(is_ca)
+        .bind(cert.not_before)
+        .bind(cert.not_after)
+        .bind("active")
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let state = Shared::default();
+    let config = Config {
+        tcp: false,
+        auto_sync_info: false,
+        listen: "127.0.0.1:5060".parse().unwrap(),
+        platform_id: "34020000002000000001".into(),
+        realm: "3402000000".into(),
+        passwords: HashMap::from([(ID.into(), PW.into())]),
+    };
+    let mut service = Registrar::new(config, db, state.clone()).await;
+    let peer = Peer {
+        addr: "127.0.0.1:5061".parse().unwrap(),
+        connection: None,
+    };
+
+    // 1. Initial REGISTER receives Capability SM2 challenge (NOT Digest MD5)
+    let chal = service
+        .process(register(1, 3600, "").as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(chal.starts_with("SIP/2.0 401 "), "{chal}");
+    assert!(chal.contains("WWW-Authenticate: Capability algorithm=\"SM2\""), "{chal}");
+    let r1 = chal
+        .split("random1=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 2. Forged SM2 signature is rejected with 401
+    let bad_auth = format!(
+        "Authorization: Capability algorithm=\"SM2\", random1=\"{r1}\", random2=\"abcd\", sign1=\"{}\", serial=\"{}\"\r\n",
+        "0".repeat(128),
+        dev.serial
+    );
+    let r_bad = service
+        .process(register(2, 3600, &bad_auth).as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(r_bad.starts_with("SIP/2.0 401 "), "{r_bad}");
+
+    // 3. Valid SM2 mutual auth succeeds with 200 OK + X-GB35114-Sign2
+    let r1_fresh = r_bad
+        .split("random1=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+    let proof = build_device_auth_proof(
+        ID,
+        "34020000002000000001",
+        &r1_fresh,
+        &dev,
+        &dev_kp.priv_hex,
+    )
+    .unwrap();
+    let ok_auth = format!(
+        "Authorization: Capability algorithm=\"SM2\", random1=\"{}\", random2=\"{}\", sign1=\"{}\", serial=\"{}\"\r\n",
+        proof.random1, proof.random2, proof.sign1, dev.serial
+    );
+    let r_ok = service
+        .process(register(3, 3600, &ok_auth).as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(r_ok.starts_with("SIP/2.0 200 "), "{r_ok}");
+    assert!(r_ok.contains("X-GB35114-Sign2: "), "{r_ok}");
+    assert_eq!(state.read().await.status(ID), "online");
+}
+
+#[tokio::test]
+async fn udp_dialog_retransmits_bye_on_packet_loss() {
+    let state = Shared::default();
+    let peer = Peer {
+        addr: "127.0.0.1:5061".parse().unwrap(),
+        connection: None,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    {
+        let mut s = state.write().await;
+        s.sender = Some((
+            tx,
+            "34020000002000000001".into(),
+            "3402000000".into(),
+            "127.0.0.1:5060".into(),
+        ));
+        s.devices.insert(
+            ID.into(),
+            Some(Registration {
+                peer,
+                expires: Instant::now() + Duration::from_secs(600),
+                seen: Instant::now(),
+                last_message: None,
+            }),
+        );
+    }
+    let dlg = Dialog::create(&state, ID, ID, "bye-retry-call").await.unwrap();
+    let handle = tokio::spawn(dlg.finish(true, true));
+    // Drop first BYE packet without answering -> expect UDP retransmission within ~1s
+    let (_, first_bye) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first_bye.starts_with("BYE "), "{first_bye}");
+    let (_, second_bye) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_bye, second_bye);
+    // Reply 200 OK to the retransmitted BYE -> finish() exits immediately
+    let from_line = second_bye
+        .lines()
+        .find(|l| l.starts_with("From: "))
+        .unwrap();
+    let to_line = second_bye.lines().find(|l| l.starts_with("To: ")).unwrap();
+    let cseq_line = second_bye
+        .lines()
+        .find(|l| l.starts_with("CSeq: "))
+        .unwrap();
+    let ok_bye = format!(
+        "SIP/2.0 200 OK\r\n{from_line}\r\n{to_line};tag=cam\r\nCall-ID: bye-retry-call\r\n{cseq_line}\r\nContent-Length: 0\r\n\r\n"
+    );
+    state.read().await.route(peer, ok_bye.as_bytes());
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}

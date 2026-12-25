@@ -6861,3 +6861,113 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
         .unwrap();
     assert!(ct.starts_with("text/event-stream"), "{ct}");
 }
+
+#[tokio::test]
+async fn wave2_pagination_batch_config_rbac_and_csv_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/w2.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let lr = call(&a, "login", "", Some(json!({"password":"Wave2-Admin-12345","setup":true}))).await;
+    assert_eq!(lr.status(), 204);
+    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+
+    for (id, name) in [
+        ("34020000001320000101", "东门球机"),
+        ("34020000001320000102", "西门枪机"),
+        ("34020000001320000103", "北门枪机"),
+    ] {
+        assert_eq!(
+            call(&a, "devices", &admin, Some(json!({"id": id, "name": name})))
+                .await
+                .status(),
+            201
+        );
+    }
+
+    // 1. Server-side pagination returns { items, total, page, page_size }
+    let pg = call(&a, "devices?page=1&page_size=2", &admin, None).await;
+    assert_eq!(pg.status(), 200);
+    let pgv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pg.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pgv["total"], 3);
+    assert_eq!(pgv["items"].as_array().unwrap().len(), 2);
+
+    // 2. Batch config updates network_zone & rtp_mode atomically
+    let bc = call(
+        &a,
+        "devices/batch-config",
+        &admin,
+        Some(json!({
+            "device_ids": ["34020000001320000101", "34020000001320000102"],
+            "network_zone": "wan",
+            "rtp_mode": "tcp_passive"
+        })),
+    )
+    .await;
+    assert_eq!(bc.status(), 200);
+    let wan_pg = call(&a, "devices?page=1&page_size=10&zone=wan", &admin, None).await;
+    let wan_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(wan_pg.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wan_v["total"], 2);
+
+    // 3. Restricted user trying batch-config on out-of-scope device gets 403
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({
+                "name": "single_dev",
+                "description": "仅管一台",
+                "actions": ["device:list", "device:add"],
+                "scopes": ["device:34020000001320000101"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"op_w2","password":"OpW2-Password-123","roles":["single_dev"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let ol = call(&a, "login", "", Some(json!({"username":"op_w2","password":"OpW2-Password-123"}))).await;
+    let op = ol.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    assert_eq!(
+        call(
+            &a,
+            "devices/batch-config",
+            &op,
+            Some(json!({
+                "device_ids": ["34020000001320000101", "34020000001320000103"],
+                "network_zone": "vpn"
+            })),
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // 4. CSV export respects device:list scope & emits UTF-8 BOM CSV
+    let csv_r = call(&a, "devices/export", &op, None).await;
+    assert_eq!(csv_r.status(), 200);
+    let csv = String::from_utf8(
+        axum::body::to_bytes(csv_r.into_body(), 8192).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(csv.starts_with('\u{FEFF}'));
+    assert!(csv.contains("34020000001320000101"));
+    assert!(!csv.contains("34020000001320000103"));
+}

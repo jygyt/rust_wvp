@@ -496,18 +496,18 @@ impl Registrar {
         {
             return Some(last.reply.clone());
         }
-        let known: bool =
-            match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+        let dev_flags: Option<(i64,)> =
+            match sqlx::query_as("SELECT gb35114_enabled FROM devices WHERE id=?")
                 .bind(id)
-                .fetch_one(&self.db)
+                .fetch_optional(&self.db)
                 .await
             {
-                Ok(b) => b,
+                Ok(r) => r,
                 Err(_) => return Some(reply("503 Service Unavailable", "")),
             };
-        if !known {
+        let Some((gb35114_enabled,)) = dev_flags else {
             return Some(reply("403 Forbidden", ""));
-        }
+        };
         let contact = *req.headers.get("contact")?;
         let expires = contact
             .split(';')
@@ -521,30 +521,59 @@ impl Registrar {
         if (contact != "*" || ttl != 0) && sip_user(contact) != Some(id) {
             return Some(reply("400 Bad Request", ""));
         }
-        let auth = req
-            .headers
-            .get("authorization")
-            .and_then(|s| AuthorizationHeader::parse(s).ok());
-        let valid = match (auth, self.challenges.get(id)) {
-            (Some(mut a), Some(c))
-                if c.until > now
-                    && c.peer == peer
-                    && a.nonce == c.nonce
-                    && a.realm == self.cfg.realm
-                    && a.username == id
-                    && a.uri == req.uri
-                    && a.algorithm.to_string() == "MD5"
-                    && (a.qop.is_none()
-                        || (a.qop == Some(digest_auth::Qop::AUTH)
-                            && a.cnonce.is_some()
-                            && a.nc > 0))
-                    && !a.userhash =>
+        let mut gb35114_reply_headers = String::new();
+        let valid = if gb35114_enabled != 0 {
+            if let (Some(auth_raw), Some(c)) =
+                (req.headers.get("authorization").copied(), self.challenges.get(id))
+                && c.until > now
+                && c.peer == peer
             {
-                let expected = a.response.clone();
-                a.digest(&context(id, password, req.uri));
-                bool::from(expected.as_bytes().ct_eq(a.response.as_bytes()))
+                match verify_gb35114_register_auth(
+                    &self.db,
+                    &self.cfg.platform_id,
+                    id,
+                    auth_raw,
+                    &c.nonce,
+                )
+                .await
+                {
+                    Some((sign2, srv_serial)) => {
+                        gb35114_reply_headers = format!(
+                            "X-GB35114-Sign2: {sign2}\r\nX-GB35114-Server-Serial: {srv_serial}\r\n"
+                        );
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
             }
-            _ => false,
+        } else {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|s| AuthorizationHeader::parse(s).ok());
+            match (auth, self.challenges.get(id)) {
+                (Some(mut a), Some(c))
+                    if c.until > now
+                        && c.peer == peer
+                        && a.nonce == c.nonce
+                        && a.realm == self.cfg.realm
+                        && a.username == id
+                        && a.uri == req.uri
+                        && a.algorithm.to_string() == "MD5"
+                        && (a.qop.is_none()
+                            || (a.qop == Some(digest_auth::Qop::AUTH)
+                                && a.cnonce.is_some()
+                                && a.nc > 0))
+                        && !a.userhash =>
+                {
+                    let expected = a.response.clone();
+                    a.digest(&context(id, password, req.uri));
+                    bool::from(expected.as_bytes().ct_eq(a.response.as_bytes()))
+                }
+                _ => false,
+            }
         };
         let response = if valid {
             self.challenges.remove(id);
@@ -598,6 +627,9 @@ impl Registrar {
             if let Some(xv) = neg_ver.x_gb_ver_header() {
                 fields.push_str(&format!("X-GB-Ver: {xv}\r\n"));
             }
+            if !gb35114_reply_headers.is_empty() {
+                fields.push_str(&gb35114_reply_headers);
+            }
             if ttl > 0 {
                 fields.push_str(&format!(
                     "Contact: {};expires={ttl}\r\n",
@@ -607,10 +639,16 @@ impl Registrar {
             reply("200 OK", &fields)
         } else {
             let nonce = format!("{:032x}", rand::random::<u128>());
-            let fields = format!(
-                "WWW-Authenticate: Digest realm=\"{}\", nonce=\"{nonce}\", algorithm=MD5\r\n",
-                self.cfg.realm
-            );
+            let fields = if gb35114_enabled != 0 {
+                format!(
+                    "WWW-Authenticate: Capability algorithm=\"SM2\", random1=\"{nonce}\"\r\n"
+                )
+            } else {
+                format!(
+                    "WWW-Authenticate: Digest realm=\"{}\", nonce=\"{nonce}\", algorithm=MD5\r\n",
+                    self.cfg.realm
+                )
+            };
             self.challenges.insert(
                 id.to_owned(),
                 Challenge {
@@ -742,6 +780,101 @@ fn keepalive(body: &str, id: &str) -> bool {
         && field("CmdType") == Some("Keepalive")
         && field("DeviceID") == Some(id)
         && field("Status") == Some("OK")
+}
+
+fn parse_capability_params(auth_raw: &str) -> Option<HashMap<String, String>> {
+    let rest = auth_raw.trim().strip_prefix("Capability")?.trim();
+    let mut map = HashMap::new();
+    for part in rest.split(',') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').to_owned();
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    Some(map)
+}
+
+async fn verify_gb35114_register_auth(
+    db: &SqlitePool,
+    platform_id: &str,
+    device_id: &str,
+    auth_raw: &str,
+    expected_random1: &str,
+) -> Option<(String, String)> {
+    use wvp_adapter_gb35114::gb35114::{AuthProof, GmCert, verify_and_countersign};
+    let params = parse_capability_params(auth_raw)?;
+    if !params
+        .get("algorithm")
+        .is_some_and(|a| a.eq_ignore_ascii_case("SM2"))
+    {
+        return None;
+    }
+    let random1 = params.get("random1")?.clone();
+    let random2 = params.get("random2")?.clone();
+    let sign1 = params.get("sign1")?.clone();
+    let serial = params.get("serial").cloned().unwrap_or_default();
+
+    let (ca_json,): (String,) = sqlx::query_as(
+        "SELECT cert_json FROM gm_certificates WHERE role='root_ca' AND status='active' ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()??;
+    let (srv_json, srv_priv): (String, String) = sqlx::query_as(
+        "SELECT cert_json,priv_hex FROM gm_certificates WHERE role='platform' AND status='active' ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()??;
+    let (dev_json,): (String,) = if serial.is_empty() {
+        sqlx::query_as(
+            "SELECT cert_json FROM gm_certificates WHERE role='device' AND device_id=? AND status='active' ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(device_id)
+        .fetch_optional(db)
+        .await
+        .ok()??
+    } else {
+        sqlx::query_as(
+            "SELECT cert_json FROM gm_certificates WHERE role='device' AND device_id=? AND serial=? AND status='active' LIMIT 1",
+        )
+        .bind(device_id)
+        .bind(&serial)
+        .fetch_optional(db)
+        .await
+        .ok()??
+    };
+
+    let ca: GmCert = serde_json::from_str(&ca_json).ok()?;
+    let srv: GmCert = serde_json::from_str(&srv_json).ok()?;
+    let dev: GmCert = serde_json::from_str(&dev_json).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let proof = AuthProof {
+        device_id: device_id.to_owned(),
+        server_id: platform_id.to_owned(),
+        random1,
+        random2,
+        cert: dev,
+        sign1,
+    };
+    let reply = verify_and_countersign(
+        &ca,
+        platform_id,
+        &srv,
+        &srv_priv,
+        &proof,
+        expected_random1,
+        now,
+    )
+    .ok()?;
+    Some((reply.sign2, reply.server_cert.serial))
 }
 
 #[cfg(test)]

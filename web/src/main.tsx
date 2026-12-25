@@ -471,6 +471,10 @@ function Devices({
     [feedback, notice] = useState(""),
     [statusFilter, setStatusFilter] = useState("all"),
     [selectedDeviceIdx, setSelectedDeviceIdx] = useState(0),
+    [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set()),
+    [batchZone, setBatchZone] = useState("lan"),
+    [batchRtp, setBatchRtp] = useState("udp"),
+    [batchBusy, setBatchBusy] = useState(false),
     [copiedId, setCopiedId] = useState(""),
     [shareOpen, setShareOpen] = useState(false),
     [shareChannelId, setShareChannelId] = useState<string | undefined>(
@@ -622,6 +626,22 @@ function Devices({
       setTimeout(() => setCopiedId((v) => (v === id ? "" : v)), 1500);
     } catch {
       /* ignore */
+    }
+  }
+  async function runBatchConfig(payload: Record<string, unknown>) {
+    const ids = Array.from(selectedIds);
+    if (!ids.length) return;
+    setBatchBusy(true);
+    notice("");
+    try {
+      await api("devices/batch-config", { device_ids: ids, ...payload });
+      setSelectedIds(new Set());
+      notice(`已批量更新 ${ids.length} 台设备配置`);
+      await load();
+    } catch (e) {
+      notice((e as Error).message);
+    } finally {
+      setBatchBusy(false);
     }
   }
   function open() {
@@ -1044,7 +1064,67 @@ function Devices({
                 ))}
               </div>
               <kbd>Ctrl K · J/K · Enter</kbd>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  window.location.href = "/api/v1/devices/export";
+                }}
+              >
+                导出 CSV
+              </Button>
             </div>
+            {canAdd && selectedIds.size > 0 && (
+              <div className="filter-bar border-t">
+                <span className="text-sm font-medium">
+                  已选 {selectedIds.size} 台设备
+                </span>
+                <select
+                  className="policy"
+                  aria-label="批量目标网域"
+                  value={batchZone}
+                  onChange={(e) => setBatchZone(e.target.value)}
+                >
+                  <option value="lan">内网 (lan)</option>
+                  <option value="wan">公网 (wan)</option>
+                  <option value="vpn">专网 (vpn)</option>
+                  <option value="gatekeeper">网闸 (gatekeeper)</option>
+                </select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchConfig({ network_zone: batchZone })}
+                >
+                  批量设网域
+                </Button>
+                <select
+                  className="policy"
+                  aria-label="批量传输模式"
+                  value={batchRtp}
+                  onChange={(e) => setBatchRtp(e.target.value)}
+                >
+                  <option value="udp">UDP</option>
+                  <option value="tcp_passive">TCP 被动</option>
+                  <option value="tcp_active">TCP 主动</option>
+                </select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchConfig({ rtp_mode: batchRtp })}
+                >
+                  批量设传输
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  取消选择
+                </Button>
+              </div>
+            )}
             {error && (
               <p role="alert">
                 {error}，设备状态未更新。<button onClick={load}>重试</button>
@@ -1055,6 +1135,25 @@ function Devices({
                 <table>
                   <thead>
                     <tr>
+                      {canAdd && (
+                        <th style={{ width: 34 }}>
+                          <input
+                            type="checkbox"
+                            aria-label="全选当前设备"
+                            checked={
+                              Boolean(results?.length) &&
+                              results!.every((d) => selectedIds.has(d.id))
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked && results) {
+                                setSelectedIds(new Set(results.map((d) => d.id)));
+                              } else {
+                                setSelectedIds(new Set());
+                              }
+                            }}
+                          />
+                        </th>
+                      )}
                       <th>设备名称</th>
                       <th>国标编号</th>
                       <th>登记时间</th>
@@ -1067,11 +1166,13 @@ function Devices({
                     {!rows
                       ? [1, 2, 3].map((i) => (
                           <tr key={i}>
-                            {[1, 2, 3, 4, 5, 6].map((j) => (
-                              <td key={j}>
-                                <div className="skeleton" />
-                              </td>
-                            ))}
+                            {(canAdd ? [1, 2, 3, 4, 5, 6, 7] : [1, 2, 3, 4, 5, 6]).map(
+                              (j) => (
+                                <td key={j}>
+                                  <div className="skeleton" />
+                                </td>
+                              ),
+                            )}
                           </tr>
                         ))
                       : results?.map((d, idx) => (
@@ -1084,6 +1185,23 @@ function Devices({
                             }
                             onClick={() => setSelectedDeviceIdx(idx)}
                           >
+                            {canAdd && (
+                              <td onClick={(e) => e.stopPropagation()}>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`选择设备 ${d.name}`}
+                                  checked={selectedIds.has(d.id)}
+                                  onChange={(e) => {
+                                    setSelectedIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (e.target.checked) next.add(d.id);
+                                      else next.delete(d.id);
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              </td>
+                            )}
                             <td>
                               <Cctv size={16} />
                               {d.name}
