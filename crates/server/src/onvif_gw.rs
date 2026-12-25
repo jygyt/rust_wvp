@@ -604,6 +604,50 @@ pub async fn ptz_control(
     Ok(Json(result))
 }
 
+pub async fn ai_ptz_move(a: &App, channel_id: &str, dir: &str) -> Result<(), String> {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT d.xaddr,d.username,d.password,d.ptz_xaddr,p.profile_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
+    )
+    .bind(channel_id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((xaddr, user, pass, ptz_ep, token)) = row else {
+        return Err("onvif channel not found".into());
+    };
+    let (pan, tilt, zoom) = match dir.trim().to_ascii_lowercase().as_str() {
+        "left" => (-0.5f32, 0.0, 0.0),
+        "right" => (0.5, 0.0, 0.0),
+        "up" => (0.0, 0.5, 0.0),
+        "down" => (0.0, -0.5, 0.0),
+        "in" | "zoom_in" => (0.0, 0.0, 0.5),
+        "out" | "zoom_out" => (0.0, 0.0, -0.5),
+        "stop" => (0.0, 0.0, 0.0),
+        other => return Err(format!("unsupported direction: {other}")),
+    };
+    let client = OnvifClient::new(xaddr, user, pass);
+    if pan == 0.0 && tilt == 0.0 && zoom == 0.0 {
+        client.ptz_stop(&ptz_ep, &token).await
+    } else {
+        client.ptz_continuous_move(&ptz_ep, &token, pan, tilt, zoom).await
+    }
+}
+
+pub async fn ai_preset_goto(a: &App, channel_id: &str, preset: u8) -> Result<(), String> {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT d.xaddr,d.username,d.password,d.ptz_xaddr,p.profile_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
+    )
+    .bind(channel_id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((xaddr, user, pass, ptz_ep, token)) = row else {
+        return Err("onvif channel not found".into());
+    };
+    let client = OnvifClient::new(xaddr, user, pass);
+    client.ptz_goto_preset(&ptz_ep, &token, &preset.to_string()).await
+}
+
 #[derive(Deserialize)]
 pub struct ImagingInput {
     pub action: String,

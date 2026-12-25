@@ -53,6 +53,7 @@ struct App {
     onvif: onvif_gw::OnvifPool,
     vendor: vendor_gw::VendorPool,
     security: security::SecurityState,
+    login_limiter: auth::LoginLimiter,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
     cluster: cluster::ClusterConfig,
@@ -79,8 +80,22 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
     .bind(stream::VIRTUAL_PUSH_DEVICE)
     .execute(&db)
     .await?;
+    let storage: Arc<dyn sa_token_adapter::storage::SaStorage> =
+        if std::env::var("WVP_SESSION_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("redis"))
+            && let Ok(redis_url) = std::env::var("WVP_REDIS_URL")
+            && !redis_url.trim().is_empty()
+        {
+            match store::redis::RedisConfig::parse_url(redis_url.trim()) {
+                Ok(rcfg) => Arc::new(store::redis::RedisStore::new(rcfg)),
+                Err(_) => Arc::new(store::Store(db.clone())),
+            }
+        } else {
+            Arc::new(store::Store(db.clone()))
+        };
     let auth = SaTokenState::builder()
-        .storage(Arc::new(store::Store(db.clone())))
+        .storage(storage)
         .timeout(86400)
         .token_style(TokenStyle::Random64)
         .build();
@@ -116,6 +131,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         onvif: Default::default(),
         vendor: Default::default(),
         security: Default::default(),
+        login_limiter: Default::default(),
         talk: Default::default(),
         metrics,
         cluster: cluster::ClusterConfig::from_env(),
@@ -135,7 +151,7 @@ fn token(h: &HeaderMap) -> Result<TokenValue, Code> {
 async fn logout(
     State(a): State<App>,
     h: HeaderMap,
-) -> Result<[(header::HeaderName, &'static str); 1], Code> {
+) -> Result<[(header::HeaderName, String); 1], Code> {
     let actor = account(&a, &h).await.ok();
     let tok = token(&h)?;
     a.live.logout(tok.as_str()).await;
@@ -146,7 +162,10 @@ async fn logout(
     }
     Ok([(
         header::SET_COOKIE,
-        "wvp=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+        format!(
+            "wvp=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{}",
+            auth::cookie_secure_flag()
+        ),
     )])
 }
 async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
@@ -814,8 +833,37 @@ async fn prometheus_metrics(
         .body(axum::body::Body::from(body))
         .map_err(internal)
 }
+fn http_listen_addr() -> String {
+    std::env::var("WVP_HTTP_LISTEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:18080".into())
+}
+
+fn configured_allowed_hosts() -> Vec<String> {
+    if let Ok(raw) = std::env::var("WVP_ALLOWED_HOSTS") {
+        let items: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    let listen = http_listen_addr();
+    let mut hosts = vec!["127.0.0.1:18080".into(), "localhost:18080".into()];
+    if !hosts.contains(&listen) {
+        hosts.push(listen);
+    }
+    hosts
+}
+
 fn router(a: App) -> Router {
     let metrics_for_mw = a.metrics.clone();
+    let allowed_hosts = Arc::new(configured_allowed_hosts());
     Router::new()
         .route("/api/v1/me", get(auth::me))
         .route("/api/v1/overview", get(overview))
@@ -1219,12 +1267,17 @@ fn router(a: App) -> Router {
         .layer(middleware::from_fn(
             move |req: axum::extract::Request, next: middleware::Next| {
                 let metrics = metrics_for_mw.clone();
+                let hosts = allowed_hosts.clone();
                 async move {
                     let h = req.headers();
-                    if !matches!(
-                        h.get("host").and_then(|v| v.to_str().ok()),
-                        Some("127.0.0.1:18080" | "localhost:18080")
-                    ) || (req.method() == "POST" && !h.get("x-wvp").is_some_and(|v| v == "1"))
+                    let host_ok = hosts.iter().any(|x| x == "*")
+                        || h.get("host")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|hv| {
+                                hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(hv))
+                            });
+                    if !host_ok
+                        || (req.method() == "POST" && !h.get("x-wvp").is_some_and(|v| v == "1"))
                     {
                         return Err(Code::FORBIDDEN);
                     }
@@ -1310,7 +1363,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("JT/T 808 disabled: {e}");
         }
     }
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
+    let http_listen = http_listen_addr();
+    let socket = tokio::net::TcpListener::bind(&http_listen).await?;
     if let Err(e) = sip::start(app.db.clone(), app.presence.clone()).await {
         eprintln!("SIP disabled: {e}")
     }
@@ -1367,7 +1421,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    println!("http://127.0.0.1:18080");
+    println!("http://{http_listen}");
     axum::serve(socket, router(app)).await?;
     Ok(())
 }

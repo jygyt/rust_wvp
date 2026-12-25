@@ -6684,3 +6684,59 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn opt_legacy_password_upgrade_and_login_rate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/opt.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    // Seed migrated legacy user with MD5("123456") = e10adc3949ba59abbe56e057f20f883e
+    sqlx::query("INSERT INTO roles(name,description) VALUES('legacy_role','迁移')")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users(username,hash,disabled) VALUES('legacy_u','legacy_upgrade$md5:e10adc3949ba59abbe56e057f20f883e',0)")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_roles(username,role) VALUES('legacy_u','legacy_role')")
+        .execute(&a.db)
+        .await
+        .unwrap();
+
+    // 1. First login verifies legacy MD5 & transparently upgrades DB hash to Argon2
+    assert_eq!(
+        call(&a, "login", "", Some(json!({"username":"legacy_u","password":"wrong-password-1"})))
+            .await
+            .status(),
+        401
+    );
+    let ok1 = call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"}))).await;
+    assert_eq!(ok1.status(), 204);
+    let upgraded: String = sqlx::query_scalar("SELECT hash FROM users WHERE username='legacy_u'")
+        .fetch_one(&a.db)
+        .await
+        .unwrap();
+    assert!(upgraded.starts_with("$argon2"), "expected argon2 hash, got {upgraded}");
+
+    // 2. Subsequent login succeeds using the upgraded Argon2 hash
+    let ok2 = call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"}))).await;
+    assert_eq!(ok2.status(), 204);
+
+    // 3. Five consecutive failed logins trigger 429 rate limiting
+    for _ in 0..5 {
+        assert_eq!(
+            call(&a, "login", "", Some(json!({"username":"legacy_u","password":"bad-password-99"})))
+                .await
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"})))
+            .await
+            .status(),
+        429
+    );
+}

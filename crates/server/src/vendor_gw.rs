@@ -945,6 +945,37 @@ pub async fn ptz_control(
     Ok(Json(json!({"ok": true, "via": via})))
 }
 
+pub async fn ai_ptz_move(a: &App, channel_id: &str, cmd: &str) -> Result<String, String> {
+    let row: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT d.gateway_id,g.vendor,d.device_code,c.channel_no FROM vendor_channels c JOIN vendor_devices d ON d.id=c.vendor_device_id JOIN vendor_gateways g ON g.id=d.gateway_id WHERE c.channel_id=?",
+    )
+    .bind(channel_id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((gw_id, vendor, device_code, channel_no)) = row else {
+        return Err("vendor channel not found".into());
+    };
+    if vendor == "hikvision_isup"
+        && let Some((_, srv)) = a.vendor.isup_for(&gw_id).await
+        && srv
+            .send_ptz_control(&device_code, channel_no as u32, cmd)
+            .await
+            .is_ok()
+    {
+        return Ok("isup_tcp".into());
+    }
+    if let Some(sup) = a.vendor.supervisor_for(&gw_id).await {
+        sup.call(
+            "ptz",
+            json!({"device_code": device_code, "channel_no": channel_no, "cmd": cmd}),
+        )
+        .await?;
+        return Ok("worker_ipc".into());
+    }
+    Err("vendor gateway offline".into())
+}
+
 #[derive(Deserialize)]
 pub struct PlaybackInput {
     pub start_time: String,

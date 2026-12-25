@@ -820,3 +820,76 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
             .unwrap();
     assert_eq!(pos_count, 1);
 }
+
+#[tokio::test]
+async fn sip_digest_qop_auth_registration() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices(id,name) VALUES(?,'QOP-IPC')")
+        .bind(ID)
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = Shared::default();
+    let config = Config {
+        tcp: false,
+        auto_sync_info: false,
+        listen: "127.0.0.1:5060".parse().unwrap(),
+        platform_id: "34020000002000000001".into(),
+        realm: "3402000000".into(),
+        passwords: HashMap::from([(ID.into(), PW.into())]),
+    };
+    let mut service = Registrar::new(config, db, state.clone()).await;
+    let peer = Peer {
+        addr: "127.0.0.1:5061".parse().unwrap(),
+        connection: None,
+    };
+
+    let chal = service
+        .process(register(1, 3600, "").as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(chal.starts_with("SIP/2.0 401 "), "{chal}");
+    let raw_hdr = chal
+        .lines()
+        .find_map(|l| l.strip_prefix("WWW-Authenticate: "))
+        .unwrap();
+    let mut qop_prompt = digest_auth::parse(&format!("{raw_hdr}, qop=\"auth\"")).unwrap();
+    let mut ctx = context(ID, PW, URI);
+    ctx.set_custom_cnonce("c123456789abcdef");
+    let auth_ok = qop_prompt.respond(&ctx).unwrap();
+    assert!(auth_ok.qop.is_some());
+
+    // Tampered response rejected
+    let bad_hdr = format!(
+        "Authorization: {}\r\n",
+        auth_ok.to_string().replace(&auth_ok.response, "00000000000000000000000000000000")
+    );
+    let r_bad = service
+        .process(register(2, 3600, &bad_hdr).as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(r_bad.starts_with("SIP/2.0 401 "), "{r_bad}");
+
+    // Valid qop="auth" accepted with fresh challenge
+    let raw_hdr2 = r_bad
+        .lines()
+        .find_map(|l| l.strip_prefix("WWW-Authenticate: "))
+        .unwrap();
+    let mut qop_prompt2 = digest_auth::parse(&format!("{raw_hdr2}, qop=\"auth\"")).unwrap();
+    let auth_ok2 = qop_prompt2.respond(&ctx).unwrap();
+    let ok_hdr = format!("Authorization: {auth_ok2}\r\n");
+    let r_ok = service
+        .process(register(3, 3600, &ok_hdr).as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(r_ok.starts_with("SIP/2.0 200 "), "{r_ok}");
+    assert_eq!(state.read().await.status(ID), "online");
+}

@@ -752,18 +752,51 @@ pub async fn confirm_proposal(
             .flatten();
             match dev_info {
                 Some((did, code, st)) if st == "gb28181" => {
-                    crate::sip::ptz::pulse(&a.presence, &did, &code, &dir)
-                        .await
-                        .map(|()| json!({"moved": dir, "channel_id": ch_id}))
-                        .map_err(|c| format!("device offline or ptz rejected ({})", c.as_u16()))
+                    match wvp_sip::ptz::encode(&dir, 128) {
+                        Some(encoded) => crate::sip::ptz::pulse(&a.presence, &did, &code, &encoded)
+                            .await
+                            .map(|()| json!({"moved": dir, "channel_id": ch_id, "via": "gb28181"}))
+                            .map_err(|c| format!("device offline or ptz rejected ({})", c.as_u16())),
+                        None => Err(format!("unsupported ptz direction: {dir}")),
+                    }
                 }
-                Some((_, _, st)) => Ok(json!({"queued": true, "source_type": st, "direction": dir})),
+                Some((_, _, st)) if st == "onvif" => crate::onvif_gw::ai_ptz_move(&a, &ch_id, &dir)
+                    .await
+                    .map(|()| json!({"moved": dir, "channel_id": ch_id, "via": "onvif"})),
+                Some((_, _, st)) if st == "vendor" => {
+                    crate::vendor_gw::ai_ptz_move(&a, &ch_id, &dir)
+                        .await
+                        .map(|via| json!({"moved": dir, "channel_id": ch_id, "via": via}))
+                }
+                Some((_, _, st)) => Err(format!("ptz unsupported for source_type {st}")),
                 None => Err("channel not found".into()),
             }
         }
         "ptz_preset_goto" => {
-            let preset = params["preset"].as_u64().unwrap_or(1) as u8;
-            Ok(json!({"preset": preset, "channel_id": ch_id, "dispatched": true}))
+            let preset = params["preset"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
+            let dev_info: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT device_id,code,source_type FROM channels WHERE channel_id=?",
+            )
+            .bind(&ch_id)
+            .fetch_optional(&a.db)
+            .await
+            .ok()
+            .flatten();
+            match dev_info {
+                Some((did, code, st)) if st == "gb28181" => {
+                    crate::sip::ptz::call_preset(&a.presence, &did, &code, preset)
+                        .await
+                        .map(|()| json!({"preset": preset, "channel_id": ch_id, "via": "gb28181"}))
+                        .map_err(|c| format!("device offline or preset rejected ({})", c.as_u16()))
+                }
+                Some((_, _, st)) if st == "onvif" => {
+                    crate::onvif_gw::ai_preset_goto(&a, &ch_id, preset)
+                        .await
+                        .map(|()| json!({"preset": preset, "channel_id": ch_id, "via": "onvif"}))
+                }
+                Some((_, _, st)) => Err(format!("preset unsupported for source_type {st}")),
+                None => Err("channel not found".into()),
+            }
         }
         other => Err(format!("unsupported tool: {other}")),
     };

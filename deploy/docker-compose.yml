@@ -1,0 +1,81 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wvp}
+      POSTGRES_USER: ${POSTGRES_USER:-wvp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_password}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wvp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+
+  zlmediakit:
+    image: zlmediakit/zlmediakit:master
+    restart: unless-stopped
+    ports:
+      - "1935:1935"
+      - "8080:80"
+      - "8443:443"
+      - "554:554"
+      - "8000:8000/udp"
+      - "30000-30500:30000-30500/udp"
+      - "30000-30500:30000-30500/tcp"
+    volumes:
+      - zlm_records:/opt/media/bin/www/record
+
+  wvp-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      WVP_ENV: ${WVP_ENV:-production}
+      WVP_HTTP_LISTEN: 0.0.0.0:18080
+      WVP_ALLOWED_HOSTS: ${WVP_ALLOWED_HOSTS:-localhost:18080,127.0.0.1:18080}
+      WVP_COOKIE_SECURE: ${WVP_COOKIE_SECURE:-0}
+      WVP_DATABASE_URL: ${WVP_DATABASE_URL:-sqlite://data/wvp.db?mode=rwc}
+      WVP_SESSION_BACKEND: ${WVP_SESSION_BACKEND:-redis}
+      WVP_REDIS_URL: ${WVP_REDIS_URL:-redis://redis:6379/0}
+      WVP_HOOK_KEY: ${WVP_HOOK_KEY:-replace_with_at_least_32_char_random_hook_key_0000}
+      WVP_HOOK_NODE: ${WVP_HOOK_NODE:-default-zlm}
+      WVP_CLUSTER_KEY: ${WVP_CLUSTER_KEY:-replace_with_strong_cluster_key}
+    ports:
+      - "18080:18080"
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+    volumes:
+      - wvp_data:/app/data
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - wvp-server
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  pg_data:
+  redis_data:
+  zlm_records:
+  wvp_data:

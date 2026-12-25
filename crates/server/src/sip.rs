@@ -534,7 +534,10 @@ impl Registrar {
                     && a.username == id
                     && a.uri == req.uri
                     && a.algorithm.to_string() == "MD5"
-                    && a.qop.is_none()
+                    && (a.qop.is_none()
+                        || (a.qop == Some(digest_auth::Qop::AUTH)
+                            && a.cnonce.is_some()
+                            && a.nc > 0))
                     && !a.userhash =>
             {
                 let expected = a.response.clone();

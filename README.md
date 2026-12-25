@@ -1,6 +1,6 @@
 # Rust WVP 实施方案
 
-目标为数百路规模的视频接入与管理平台。当前开发版支持管理员初始化、多用户与角色范围管理（同角色动作+通道范围联检）、SQLite 会话持久化、国标设备登记与搜索，以及可选的 SIP UDP/TCP 注册、心跳、注销、Catalog 目录同步、通道查询、WebRTC / WS-FLV 主子码流实时预览、单路声音开关、逐连接撤权踢流、重启孤立流 `BYE` 回收和云台点动。尚未实现 PostgreSQL 运行模式或录像回放。
+目标为数百路规模的视频接入与管理平台。当前版本已完成 [长期开发台账](docs/long-term-task.md) 中 **T01–T24 全部功能闭环**（详见 [发布验收与差异报告](docs/release-parity-report.md)）：涵盖 Sa-Token 持久化会话与同角色通道范围联检、登录限速与旧库密码平滑升级、GB/T 28181-2016/2022 信令（UDP/TCP、Digest 无 qop 与 `qop="auth"`、Catalog、云台/预置位/巡航/对讲/录像回放与倒放）、云端录像与 S3/MinIO 归档、多 ZLM 节点池与多上级国标级联、JT/T 808/1078、ONVIF、海康 ISUP/EHome 与大华 SDK 隔离进程、纯 Rust GB 35114 国密与国网 B 接口、旧 WVP API 兼容层、AI 值守助手、五方言信创 DDL 与压测/迁移工具链。
 
 - [架构、容量和实施路线](docs/architecture.md)
 - [功能对照和验收清单](docs/parity.md)
@@ -24,7 +24,7 @@ cargo run --locked
 
 打开 [本地管理端](http://127.0.0.1:18080/)，首次访问为 admin 设置密码。没有预置密码。数据库位于 data/wvp.db，测试使用临时目录。前端修改后重新构建即可刷新。开发时也可以另开终端运行 pnpm --dir web dev。
 
-管理端只监听本机回环地址，管理员初始化面向受信任的单用户开发环境。请勿对外代理。尚未提供登录限速、生产 TLS 配置或密码找回。页面组件取自 Shadcn Admin，许可见 [LICENSE](web/LICENSE-shadcn-admin)。
+管理端默认监听 `127.0.0.1:18080`，生产部署可通过环境变量 `WVP_HTTP_LISTEN`、`WVP_ALLOWED_HOSTS`、`WVP_COOKIE_SECURE=1`、`WVP_SESSION_BACKEND=redis` / `WVP_REDIS_URL` 配置，并参考 [deploy/](deploy/docker-compose.yml)（含多阶段 `Dockerfile`、`docker-compose.yml`、Nginx HTTPS/WSS 代理与 `.env.example`）。登录内置单账户 60 秒 5 次失败限速（返回 `429`）。页面组件取自 Shadcn Admin，许可见 [LICENSE](web/LICENSE-shadcn-admin)。
 
 ## SIP UDP 与 TCP 联调
 
@@ -118,7 +118,7 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 - H.265 转码与回退策略抽象位于 `crates/server/src/transcode.rs`（`GET /api/v1/media/transcode-policy`），按「H.264 子码流 → 独立 FFmpeg 转码 Worker → 客户端软解」顺序决策。
 - POST /api/v1/live-sessions 接收 `channel_id` 与可选 `profile`（`"main"` 或 `"sub"`，默认 `"main"`），返回 `lease`；GET /api/v1/live-sessions 按调用者权限返回活跃源流与观看租约，POST /api/v1/live-sessions/{channel_id}/revoke 可按 viewer ID 单独断开指定观看者而不影响同通道其他观看者（对应顶部「活跃会话」弹窗）。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，最后一个租约释放后宽限 10 秒再拆流。
 - 活跃 SIP Dialog 关键元组持久化保存在 SQLite 的 `active_dialogs` 表中；控制服务异常退出并重启后，启动阶段（以及首次通过「SIP 设置」启动监听时）会自动扫描遗留的 `wvp_` 命名空间记录，向设备发送合法 `BYE`（UDP 支持短时重传）并调用 ZLM `closeRtpServer` 回收端口。
-- **限制**：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；对于无状态 `hls` 协议，`on_play` 执行 30 秒有限窗口 + 首次来源 IP 绑定鉴权，租约停止、过期或撤权后立即拒绝后续分片/播放列表请求。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。PostgreSQL 尚未实现。
+- **限制**：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；对于无状态 `hls` 协议，`on_play` 执行 30 秒有限窗口 + 首次来源 IP 绑定鉴权，租约停止、过期或撤权后立即拒绝后续分片/播放列表请求。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。
 
 ## 设备录像检索、回放与下载
 

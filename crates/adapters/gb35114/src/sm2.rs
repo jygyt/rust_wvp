@@ -116,7 +116,69 @@ fn sub_mod(a: U256, b: U256, m: U256) -> U256 {
     }
 }
 
+fn mul_wide(a: U256, b: U256) -> [u64; 8] {
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let sum = u128::from(a[i]) * u128::from(b[j])
+                + u128::from(prod[i + j])
+                + carry;
+            prod[i + j] = sum as u64;
+            carry = sum >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    prod
+}
+
+/// Fast generalized-Mersenne reduction modulo SM2 prime
+/// P = 2^256 - 2^224 - 2^96 + 2^64 - 1 (i.e. 2^256 ≡ 2^224 + 2^96 - 2^64 + 1 mod P).
+fn mul_mod_p(a: U256, b: U256) -> U256 {
+    let prod = mul_wide(a, b);
+    let mut t = [0i128; 16];
+    for i in 0..8 {
+        t[i * 2] = i128::from(prod[i] as u32);
+        t[i * 2 + 1] = i128::from((prod[i] >> 32) as u32);
+    }
+    for k in (8..16).rev() {
+        let w = t[k];
+        t[k] = 0;
+        let d = k - 8;
+        t[d] += w;
+        t[d + 2] -= w;
+        t[d + 3] += w;
+        t[d + 7] += w;
+    }
+    let normalize = |limbs: &mut [i128; 16]| -> i128 {
+        let mut carry = 0i128;
+        for slot in limbs.iter_mut().take(8) {
+            let v = *slot + carry;
+            *slot = v.rem_euclid(1i128 << 32);
+            carry = v.div_euclid(1i128 << 32);
+        }
+        carry
+    };
+    let mut carry = normalize(&mut t);
+    while carry != 0 {
+        let c = carry;
+        t[0] += c;
+        t[2] -= c;
+        t[3] += c;
+        t[7] += c;
+        carry = normalize(&mut t);
+    }
+    let mut res = ZERO;
+    for i in 0..4 {
+        res[i] = (t[i * 2] as u64) | ((t[i * 2 + 1] as u64) << 32);
+    }
+    reduce_once(res, P)
+}
+
 fn mul_mod(a: U256, b: U256, m: U256) -> U256 {
+    if m == P {
+        return mul_mod_p(a, b);
+    }
     let mut res = ZERO;
     let mut cur = a;
     for limb in b {

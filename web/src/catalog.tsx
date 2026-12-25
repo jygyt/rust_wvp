@@ -413,7 +413,14 @@ export function Catalog({
                           variant="outline"
                           disabled={
                             !canPlay ||
-                            source?.status !== "online" ||
+                            (![
+                              "proxy",
+                              "push",
+                              "jt808",
+                              "onvif",
+                              "vendor",
+                            ].includes(c.source_type ?? "") &&
+                              source?.status !== "online") ||
                             c.status === "OFF"
                           }
                           onClick={() => play(c)}

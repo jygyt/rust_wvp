@@ -1,26 +1,61 @@
+import { lazy, Suspense, useEffect, useState, useRef } from "react";
+import { createRoot } from "react-dom/client";
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
-import { AccessControl } from "./access-control";
-import { Overview } from "./overview";
-import { AuditLogs } from "./audit-logs";
-import { PublicShare } from "./public-share";
 import { ShareDialog } from "./shares";
 import { SipLogsDrawer } from "./sip-logs-drawer";
-import { Live } from "./live";
-import { Records } from "./records";
-import { Streams } from "./streams";
-import { Alarms } from "./alarms";
-import { OfflineMap } from "./map";
-import { MediaNodes } from "./media-nodes";
-import { Cascade } from "./cascade";
-import { Jt808Panel } from "./jt808";
-import { OnvifDiscoverDialog, OnvifPanel } from "./onvif-dialog";
-import { VendorSdkPanel } from "./vendor";
-import { SecurityPanel } from "./security";
-import { AiDrawer } from "./ai-drawer";
 import { Catalog, phases, type Channel } from "./catalog";
-import { useEffect, useState, useRef } from "react";
-import { createRoot } from "react-dom/client";
+
+const OnvifDiscoverDialog = lazy(() =>
+  import("./onvif-dialog").then((m) => ({ default: m.OnvifDiscoverDialog })),
+);
+
+const AccessControl = lazy(() =>
+  import("./access-control").then((m) => ({ default: m.AccessControl })),
+);
+const Overview = lazy(() =>
+  import("./overview").then((m) => ({ default: m.Overview })),
+);
+const AuditLogs = lazy(() =>
+  import("./audit-logs").then((m) => ({ default: m.AuditLogs })),
+);
+const PublicShare = lazy(() =>
+  import("./public-share").then((m) => ({ default: m.PublicShare })),
+);
+const Live = lazy(() => import("./live").then((m) => ({ default: m.Live })));
+const Records = lazy(() =>
+  import("./records").then((m) => ({ default: m.Records })),
+);
+const Streams = lazy(() =>
+  import("./streams").then((m) => ({ default: m.Streams })),
+);
+const Alarms = lazy(() =>
+  import("./alarms").then((m) => ({ default: m.Alarms })),
+);
+const OfflineMap = lazy(() =>
+  import("./map").then((m) => ({ default: m.OfflineMap })),
+);
+const MediaNodes = lazy(() =>
+  import("./media-nodes").then((m) => ({ default: m.MediaNodes })),
+);
+const Cascade = lazy(() =>
+  import("./cascade").then((m) => ({ default: m.Cascade })),
+);
+const Jt808Panel = lazy(() =>
+  import("./jt808").then((m) => ({ default: m.Jt808Panel })),
+);
+const OnvifPanel = lazy(() =>
+  import("./onvif-dialog").then((m) => ({ default: m.OnvifPanel })),
+);
+const VendorSdkPanel = lazy(() =>
+  import("./vendor").then((m) => ({ default: m.VendorSdkPanel })),
+);
+const SecurityPanel = lazy(() =>
+  import("./security").then((m) => ({ default: m.SecurityPanel })),
+);
+const AiDrawer = lazy(() =>
+  import("./ai-drawer").then((m) => ({ default: m.AiDrawer })),
+);
 import {
   Scan,
   Video,
@@ -702,6 +737,7 @@ function Devices({
           )}
         </nav>
         {feedback && <p role="alert">{feedback}</p>}
+        <Suspense fallback={<div className="empty">正在加载视图模块…</div>}>
         {tab === "overview" ? (
           <Overview
             canUsers={canUsers}
@@ -1059,14 +1095,18 @@ function Devices({
             )}
           </div>
         )}
-        <OnvifDiscoverDialog
-        open={onvifOpen}
-        onClose={() => setOnvifOpen(false)}
-        onEnrolled={() => {
-          setDeviceProto("onvif");
-          void load();
-        }}
-      />
+        <Suspense fallback={null}>
+          {onvifOpen && (
+            <OnvifDiscoverDialog
+              open={onvifOpen}
+              onClose={() => setOnvifOpen(false)}
+              onEnrolled={() => {
+                setDeviceProto("onvif");
+                void load();
+              }}
+            />
+          )}
+        </Suspense>
         <SipLogsDrawer
           device={diagDevice}
           canAdd={canAdd}
@@ -1079,6 +1119,7 @@ function Devices({
           onClose={() => setAiOpen(false)}
           onNavigate={(t) => view(t)}
         />
+        </Suspense>
         {canPlay && (
           <ShareDialog
             open={shareOpen}
@@ -1150,7 +1191,12 @@ function App() {
       .then(set)
       .catch(() => fail(true));
   }, [shareToken]);
-  if (shareToken) return <PublicShare token={shareToken} />;
+  if (shareToken)
+    return (
+      <Suspense fallback={<div className="empty">正在加载分享播放器…</div>}>
+        <PublicShare token={shareToken} />
+      </Suspense>
+    );
   if (error)
     return (
       <div className="empty">

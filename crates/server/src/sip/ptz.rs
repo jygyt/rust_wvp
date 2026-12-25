@@ -133,6 +133,16 @@ pub async fn pulse(state: &Shared, device: &str, channel: &str, command: &str) -
     });
     Ok(())
 }
+
+pub async fn call_preset(
+    state: &Shared,
+    device: &str,
+    channel: &str,
+    preset_id: u8,
+) -> Result<(), Code> {
+    let cmd = encode_preset("call", preset_id).ok_or(Code::BAD_REQUEST)?;
+    send_ptz_cmd(state, device, channel, &cmd).await
+}
 pub async fn control(
     State(a): State<App>,
     h: HeaderMap,

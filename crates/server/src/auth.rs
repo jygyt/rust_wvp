@@ -3,6 +3,9 @@ use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
 };
+use md5::{Digest as _, Md5};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use axum::{
     Json,
     extract::{Path, State},
@@ -11,7 +14,50 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+const LOGIN_RATE_LIMIT: usize = 5;
+const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default, Clone)]
+pub struct LoginLimiter(Arc<Mutex<HashMap<String, Vec<Instant>>>>);
+
+impl LoginLimiter {
+    pub async fn check(&self, username: &str) -> Result<(), Code> {
+        let now = Instant::now();
+        let mut map = self.0.lock().await;
+        let entry = map.entry(username.to_owned()).or_default();
+        entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
+        if entry.len() >= LOGIN_RATE_LIMIT {
+            return Err(Code::TOO_MANY_REQUESTS);
+        }
+        Ok(())
+    }
+
+    pub async fn record_failure(&self, username: &str) {
+        let now = Instant::now();
+        let mut map = self.0.lock().await;
+        let entry = map.entry(username.to_owned()).or_default();
+        entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
+        entry.push(now);
+    }
+
+    pub async fn clear(&self, username: &str) {
+        self.0.lock().await.remove(username);
+    }
+}
+
+pub fn cookie_secure_flag() -> &'static str {
+    let on = std::env::var("WVP_COOKIE_SECURE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if on { "; Secure" } else { "" }
+}
 
 pub const ACTIONS: &[&str] = &[
     "device:list",
@@ -54,18 +100,68 @@ async fn hash_password(password: String) -> Result<String, Code> {
     .map_err(internal)?
 }
 
-async fn verify_password(password: String, saved: String) -> Result<(), Code> {
-    if !(12..=128).contains(&password.len()) {
+async fn hash_password_unchecked_len(password: String) -> Result<String, Code> {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+            .map(|h| h.to_string())
+            .map_err(internal)
+    })
+    .await
+    .map_err(internal)?
+}
+
+async fn verify_password(password: String, saved: String) -> Result<bool, Code> {
+    if let Some(legacy) = saved.strip_prefix("legacy_upgrade$") {
+        if password.is_empty() || password.len() > 128 {
+            return Err(Code::BAD_REQUEST);
+        }
+        let ok = if let Some(expected) = legacy.strip_prefix("md5:") {
+            let mut h = Md5::new();
+            h.update(password.as_bytes());
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            bool::from(hex.as_bytes().ct_eq(expected.trim().to_ascii_lowercase().as_bytes()))
+        } else if let Some(expected) = legacy.strip_prefix("sha256:") {
+            let mut h = Sha256::new();
+            h.update(password.as_bytes());
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            bool::from(hex.as_bytes().ct_eq(expected.trim().to_ascii_lowercase().as_bytes()))
+        } else {
+            false
+        };
+        return if ok { Ok(true) } else { Err(Code::UNAUTHORIZED) };
+    }
+    if password.is_empty() || password.len() > 128 {
         return Err(Code::BAD_REQUEST);
     }
     tokio::task::spawn_blocking(move || {
         let parsed = PasswordHash::new(&saved).map_err(internal)?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
+            .map(|()| false)
             .map_err(|_| Code::UNAUTHORIZED)
     })
     .await
     .map_err(internal)?
+}
+
+async fn verify_and_upgrade_password(
+    db: &SqlitePool,
+    username: &str,
+    password: String,
+    saved: String,
+) -> Result<(), Code> {
+    let needs_upgrade = verify_password(password.clone(), saved).await?;
+    if needs_upgrade {
+        let new_hash = hash_password_unchecked_len(password).await?;
+        let _ = sqlx::query("UPDATE users SET hash=? WHERE username=?")
+            .bind(&new_hash)
+            .bind(username)
+            .execute(db)
+            .await;
+        crate::audit::record(db, username, "auth.password.upgraded", username, "legacy->argon2").await;
+    }
+    Ok(())
 }
 
 pub async fn sync_all_permissions(a: &App) -> Result<(), sqlx::Error> {
@@ -278,6 +374,7 @@ pub async fn login_issue_token(
     if !valid_username(username) {
         return Err(Code::BAD_REQUEST);
     }
+    a.login_limiter.check(username).await?;
     let row: Option<(String, i64)> =
         sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
             .bind(username)
@@ -285,12 +382,19 @@ pub async fn login_issue_token(
             .await
             .map_err(internal)?;
     let Some((saved, disabled)) = row else {
+        a.login_limiter.record_failure(username).await;
         return Err(Code::UNAUTHORIZED);
     };
-    verify_password(password.to_owned(), saved).await?;
+    if let Err(code) = verify_and_upgrade_password(&a.db, username, password.to_owned(), saved).await {
+        if code == Code::UNAUTHORIZED {
+            a.login_limiter.record_failure(username).await;
+        }
+        return Err(code);
+    }
     if disabled != 0 {
         return Err(Code::FORBIDDEN);
     }
+    a.login_limiter.clear(username).await;
     let actions = user_actions(&a.db, username).await.map_err(internal)?;
     let roles = user_roles(&a.db, username).await.map_err(internal)?;
     a.auth
@@ -396,6 +500,7 @@ pub async fn login(
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     } else {
+        a.login_limiter.check(&username).await?;
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
                 .bind(&username)
@@ -403,12 +508,19 @@ pub async fn login(
                 .await
                 .map_err(internal)?;
         let Some((saved, disabled)) = row else {
+            a.login_limiter.record_failure(&username).await;
             return Err(Code::UNAUTHORIZED);
         };
-        verify_password(p.password, saved).await?;
+        if let Err(code) = verify_and_upgrade_password(&a.db, &username, p.password, saved).await {
+            if code == Code::UNAUTHORIZED {
+                a.login_limiter.record_failure(&username).await;
+            }
+            return Err(code);
+        }
         if disabled != 0 {
             return Err(Code::FORBIDDEN);
         }
+        a.login_limiter.clear(&username).await;
     }
     let actions = user_actions(&a.db, &username).await.map_err(internal)?;
     a.auth
@@ -429,8 +541,9 @@ pub async fn login(
         [(
             header::SET_COOKIE,
             format!(
-                "wvp={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400",
-                t.as_str()
+                "wvp={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+                t.as_str(),
+                cookie_secure_flag()
             ),
         )],
         Code::NO_CONTENT,

@@ -3254,6 +3254,7 @@ dependencies = [
  "digest_auth",
  "encoding_rs",
  "hmac 0.12.1",
+ "md-5 0.10.6",
  "rand 0.8.8",
  "reqwest",
  "roxmltree",
