@@ -414,9 +414,10 @@ server {
         proxy_set_header Host \$http_host;
     }
 
-    # 严禁公网直接访问内部回调与集群转发接口
+    # 严禁公网直接访问内部回调、集群转发与 Prometheus 指标接口
     location /hooks/ { return 403; }
     location /internal/ { return 403; }
+    location = /metrics { return 403; }
 
     # ZLM WS-FLV / WS-TS / HLS / fMP4-HLS 播放反代
     location /rtp/ {
@@ -533,6 +534,9 @@ services:
       WVP_HOOK_NODE: ${WVP_HOOK_NODE:-default-zlm}
       WVP_CLUSTER_KEY: ${WVP_CLUSTER_KEY}
       WVP_FFMPEG_BIN: /usr/bin/ffmpeg
+      WVP_RECORD_ROOT: /app/records
+      WVP_ZLM_RECORD_PREFIX: /opt/media/bin/www/record
+      WVP_TZ_OFFSET_MIN: "480"
       WVP_VENDOR_WORKER_BIN: /usr/local/bin/wvp-vendor-worker
       TZ: Asia/Shanghai
     volumes:
@@ -630,9 +634,13 @@ curl -fsS http://<SERVER_IP>/healthz
 curl -fsS -o /dev/null -w "%{http_code}\n" http://<SERVER_IP>/         # 200
 curl -fsS -o /dev/null -w "%{http_code}\n" http://<SERVER_IP>/api/v1/me # 200
 
-# 5. 安全隔离校验（公网 /hooks/ 与 /internal/ 必须返回 403）
+# 5. 安全隔离校验（公网 /hooks/、/internal/ 与 /metrics 必须返回 403）
 curl -sS -o /dev/null -w "%{http_code}\n" -X POST http://<SERVER_IP>/hooks/zlm/on_stream_none_reader # 403
 curl -sS -o /dev/null -w "%{http_code}\n" http://<SERVER_IP>/internal/cluster/forward                # 403
+curl -sS -o /dev/null -w "%{http_code}\n" http://<SERVER_IP>/metrics                                 # 403
+
+# 5.1 核对 SQLite 已开启 WAL 并发模式
+python3 -c 'import sqlite3; c=sqlite3.connect("/home/rust_wvp/data/wvp.db"); print(c.execute("PRAGMA journal_mode").fetchone()[0])' # wal
 
 # 6. 回环 ZLM Hook 注入验证（必须返回 {"close":false,"code":0}）
 curl -fsS -X POST -H "Content-Type: application/json" \
