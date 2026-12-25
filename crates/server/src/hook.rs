@@ -235,7 +235,8 @@ pub async fn record_mp4(
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node).await?;
     if managed(&event.app, &event.vhost, &event.stream) {
-        a.cloud_record
+        let ok = a
+            .cloud_record
             .ingest_mp4(
                 &a.db,
                 &a.live,
@@ -249,6 +250,9 @@ pub async fn record_mp4(
                 },
             )
             .await;
+        if !ok {
+            a.metrics.record_write_error();
+        }
     }
     Ok(Json(json!({"code":0,"msg":"success"})))
 }

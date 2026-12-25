@@ -79,6 +79,7 @@ cargo run --locked
 - **一键下发基线与 Hook 配置**：`POST /api/v1/media/nodes/{id}/apply-config` 通过 `setServerConfig` 安全下发首帧等待（`wait_track_ready_ms`/`wait_add_track_ms`/`modify_stamp`）、RTP 端口段、WebRTC `externIP` 与 6 类 `/hooks/zlm/*` 回调基线并落审计日志；Hook 鉴权兼容通过共享 `WVP_HOOK_KEY` 识别任意已登记的启用节点。
 - **按网域动态路由与故障自动切换**：设备可配置所属网络域（`lan`/`wan`/`vpn`/`gatekeeper`），点播调度时按网络域亲和与加权负载率选择最低负载健康节点，并按 `network_routes` 覆写 SDP 收流 IP、浏览器播放基址（WS-FLV/HLS）及 WebRTC SDP Answer ICE 地址（支持 `GET /api/v1/media/resolve?zone=...` 试算）。探测到节点失联时自动清理该节点上的活跃会话与孤立 `active_dialogs`（下发 `BYE`），新点播自动避让故障节点切换至健康节点。
 - **多上级国标级联与网闸出口适配**：管理端新增「国标级联」页，后端 `cascade_platforms` 与 `cascade_channels` 表支持配置多台独立凭据的上级国标平台（UDP/TCP、401 Digest MD5 注册/续期/注销、Keepalive 心跳与掉线自动重连），并通过 `(platform_id, mapped_code)` 唯一约束为同一本地通道向不同上级分配独立 20 位映射编号（冲突返回 `409`）。支持响应上级 `Catalog`/`DeviceInfo`/`DeviceStatus`/`RecordInfo` 查询与 `SUBSCRIBE`，实时 `INVITE` 复用本地源流经 ZLM `startSendRtp` 推流（按 `pin` 引用保活，单上级 `BYE` 不影响本地观看与其他上级），回放 `INVITE` 建独立下级回放会话并透传 MANSRTSP SIP `INFO` 流控，同时支持上级 PTZ 与语音广播转发；开启网闸模式时自动分配固定端口段并改写 SIP/SDP 出口地址。
+- **Workspace 六模块拆分与 Prometheus 可观测性**：工程按无环依赖边界拆分为 `crates/core`（领域类型、H.265 回退抽象、`tracing` 自动脱敏订阅器与 Prometheus 指标注册表）、`crates/storage`（SQLite Schema/迁移、Sa-Token `Store` 与审计仓储）、`crates/sip`（SIP 脱敏、PTZCmd 编解码与时间工具）、`crates/media`（ZLM HTTP 客户端与 ICE 改写）、`crates/cascade`（级联报文分帧、SDP 解析与编号冲突检测）及 `crates/server`（Axum 服务与业务编排）。HTTP 中间件为所有 `/api/v1/*` 响应注入/透传 `x-request-id` 并记录脱敏 `tracing` 日志；`GET /metrics` 暴露 Prometheus `text/plain; version=0.0.4` 指标（设备在线率、SIP 事务成功率与累计耗时、RTP 端口余量、活跃源流/观看数、云端录像写入异常及级联/告警数）。
 
 ## ZLMediaKit 只读检测
 

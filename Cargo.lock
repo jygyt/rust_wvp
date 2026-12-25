@@ -347,9 +347,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-common"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bfb12502f3fc46cca1bb51ac28df9d618d813cdc3d2f25b9fe775a34af26bb3"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
  "typenum",
@@ -469,7 +469,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "const-oid 0.9.6",
- "crypto-common 0.1.6",
+ "crypto-common 0.1.7",
  "subtle",
 ]
 
@@ -756,9 +756,9 @@ dependencies = [
 
 [[package]]
 name = "generic-array"
-version = "0.14.9"
+version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bb6743198531e02858aeaea5398fcc883e71851fcbcb5a2f773e2fb6cb1edf2"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
@@ -2946,6 +2946,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "wvp-cascade"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.8",
+ "wvp-sip",
+]
+
+[[package]]
+name = "wvp-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "wvp-media"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wvp-core",
+]
+
+[[package]]
 name = "wvp-server"
 version = "0.1.0"
 dependencies = [
@@ -2968,6 +2997,30 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "tracing",
+ "wvp-cascade",
+ "wvp-core",
+ "wvp-media",
+ "wvp-sip",
+ "wvp-storage",
+]
+
+[[package]]
+name = "wvp-sip"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+]
+
+[[package]]
+name = "wvp-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "sa-token-adapter",
+ "serde_json",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

@@ -4,15 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+wvp-core = { path = "../core" }
+wvp-storage = { path = "../storage" }
+wvp-sip = { path = "../sip" }
+wvp-media = { path = "../media" }
+wvp-cascade = { path = "../cascade" }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sa-token-plugin-axum = {version="=0.2.1",default-features=false,features=["axum-08"]}
+sa-token-plugin-axum = { version = "=0.2.1", default-features = false, features = ["axum-08"] }
 sa-token-adapter = "=0.2.1"
-sqlx = {version="0.8",default-features=false,features=["runtime-tokio","sqlite"]}
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 async-trait = "0.1"
-tower-http = {version="0.6",features=["fs"]}
+tower-http = { version = "0.6", features = ["fs"] }
 argon2 = "0.5"
 rsip = "0.4"
 digest_auth = "0.4"
@@ -22,6 +27,8 @@ subtle = "2"
 encoding_rs = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tempfile = "3"
+tracing = "0.1"
+
 [dev-dependencies]
-tower = {version="0.5",features=["util"]}
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["test-util"] }

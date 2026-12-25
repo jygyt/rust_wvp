@@ -1,3 +1,4 @@
+//! Audit log HTTP route (SQLite storage helpers live in `wvp_storage`).
 use crate::{App, Code, auth, internal};
 use axum::{
     Json,
@@ -6,24 +7,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
-
-pub async fn record(db: &SqlitePool, actor: &str, action: &str, target: &str, detail: &str) {
-    let clean_detail: String = detail
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(240)
-        .collect();
-    let _ = sqlx::query(
-        "INSERT INTO audit_logs(actor,action,target,detail) VALUES(?,?,?,?)",
-    )
-    .bind(actor)
-    .bind(action)
-    .bind(target)
-    .bind(clean_detail)
-    .execute(db)
-    .await;
-}
+use sqlx::Row;
+pub use wvp_storage::{audit_recent as recent, audit_record as record};
 
 #[derive(Deserialize)]
 pub struct Filter {
@@ -75,28 +60,4 @@ pub async fn list(
             })
             .collect(),
     )))
-}
-
-pub async fn recent(db: &SqlitePool, limit: i64) -> Vec<Value> {
-    let Ok(rows) = sqlx::query(
-        "SELECT id,actor,action,target,detail,created FROM audit_logs ORDER BY id DESC LIMIT ?",
-    )
-    .bind(limit.clamp(1, 50))
-    .fetch_all(db)
-    .await
-    else {
-        return Vec::new();
-    };
-    rows.into_iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "actor": r.get::<String, _>("actor"),
-                "action": r.get::<String, _>("action"),
-                "target": r.get::<String, _>("target"),
-                "detail": r.get::<String, _>("detail"),
-                "created": r.get::<String, _>("created"),
-            })
-        })
-        .collect()
 }

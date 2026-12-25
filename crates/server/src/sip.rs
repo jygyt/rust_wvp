@@ -33,89 +33,7 @@ pub struct TraceEntry {
     pub raw: String,
 }
 
-fn redact_quoted_param(line: &str, key: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    let needle = format!("{key}=\"");
-    let mut out = String::with_capacity(line.len());
-    let mut cursor = 0;
-    while let Some(pos) = lower[cursor..].find(&needle) {
-        let start = cursor + pos + needle.len();
-        out.push_str(&line[cursor..start]);
-        if let Some(end_rel) = line[start..].find('"') {
-            out.push_str("[REDACTED]\"");
-            cursor = start + end_rel + 1;
-        } else {
-            out.push_str("[REDACTED]");
-            return out;
-        }
-    }
-    out.push_str(&line[cursor..]);
-    out
-}
-
-fn redact_xml_tag(body: &str, tag: &str) -> String {
-    let lower = body.to_ascii_lowercase();
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(body.len());
-    let mut cursor = 0;
-    while let Some(pos) = lower[cursor..].find(&open) {
-        let content_start = cursor + pos + open.len();
-        out.push_str(&body[cursor..content_start]);
-        if let Some(end_rel) = lower[content_start..].find(&close) {
-            out.push_str("[REDACTED]");
-            out.push_str(&body[content_start + end_rel..content_start + end_rel + close.len()]);
-            cursor = content_start + end_rel + close.len();
-        } else {
-            out.push_str("[REDACTED]");
-            return out;
-        }
-    }
-    out.push_str(&body[cursor..]);
-    out
-}
-
-pub fn sanitize_sip(raw: &str) -> String {
-    let (head, body) = match raw.split_once("\r\n\r\n") {
-        Some((h, b)) => (h, Some(b)),
-        None => match raw.split_once("\n\n") {
-            Some((h, b)) => (h, Some(b)),
-            None => (raw, None),
-        },
-    };
-    let mut clean_head = Vec::new();
-    for line in head.lines() {
-        if let Some((name, _)) = line.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
-            if matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie") {
-                clean_head.push(format!("{}: [REDACTED]", name.trim()));
-                continue;
-            }
-            if matches!(lower.as_str(), "www-authenticate" | "proxy-authenticate") {
-                let mut masked = redact_quoted_param(line, "nonce");
-                masked = redact_quoted_param(&masked, "opaque");
-                masked = redact_quoted_param(&masked, "response");
-                clean_head.push(masked);
-                continue;
-            }
-        }
-        clean_head.push(line.to_owned());
-    }
-    let mut joined = clean_head.join("\r\n");
-    if let Some(b) = body {
-        let mut clean_body = redact_xml_tag(b, "password");
-        clean_body = redact_xml_tag(&clean_body, "secret");
-        clean_body = redact_xml_tag(&clean_body, "token");
-        joined.push_str("\r\n\r\n");
-        joined.push_str(&clean_body);
-    }
-    if joined.chars().count() > 2048 {
-        let truncated: String = joined.chars().take(2048).collect();
-        format!("{truncated}\n...[truncated]")
-    } else {
-        joined
-    }
-}
+pub use wvp_sip::sanitize_sip;
 
 fn default_true() -> bool {
     true
@@ -188,6 +106,7 @@ pub struct Presence {
     position_subscribe_queue: HashMap<String, u32>,
     position_subscribed: HashMap<String, bool>,
     alarm_ctx: Option<(crate::alarm::AlarmPool, crate::live::Pool)>,
+    metrics: Option<wvp_core::obs::Metrics>,
     devices: HashMap<String, Option<Registration>>,
     traces: HashMap<String, VecDeque<TraceEntry>>,
 }
@@ -297,6 +216,9 @@ impl Presence {
         live: crate::live::Pool,
     ) {
         self.alarm_ctx = Some((alarms, live));
+    }
+    pub fn attach_metrics(&mut self, metrics: wvp_core::obs::Metrics) {
+        self.metrics = Some(metrics);
     }
     pub fn request_alarm_subscribe(&mut self, id: &str) -> bool {
         if self.status(id) != "online" {
@@ -466,6 +388,17 @@ impl Registrar {
         }
     }
     async fn process(&mut self, packet: &[u8], peer: Peer) -> Option<String> {
+        let started = Instant::now();
+        let out = self.process_inner(packet, peer).await;
+        if let Some(ref resp) = out
+            && let Some(m) = self.presence.read().await.metrics.clone()
+        {
+            let ok = resp.starts_with("SIP/2.0 2") || resp.starts_with("SIP/2.0 401");
+            m.record_sip_tx(ok, started.elapsed().as_millis() as u64);
+        }
+        out
+    }
+    async fn process_inner(&mut self, packet: &[u8], peer: Peer) -> Option<String> {
         let req = Request::parse(packet)?;
         if !req.headers["via"].starts_with(&format!("SIP/2.0/{} ", peer.protocol())) {
             return None;

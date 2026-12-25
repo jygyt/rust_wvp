@@ -2,25 +2,7 @@
 use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RtpMode {
-    #[default]
-    Udp,
-    TcpPassive,
-    TcpActive,
-}
-impl RtpMode {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "udp" => Some(Self::Udp),
-            "tcp_passive" => Some(Self::TcpPassive),
-            "tcp_active" => Some(Self::TcpActive),
-            _ => None,
-        }
-    }
-}
+pub use wvp_core::RtpMode;
 fn yes() -> bool {
     true
 }
@@ -248,7 +230,6 @@ impl Media {
         }
         self
     }
-    #[cfg(test)]
     pub fn local(address: std::net::SocketAddr) -> Self {
         assert!(address.ip().is_loopback());
         Self::new(Config {

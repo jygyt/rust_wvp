@@ -109,7 +109,7 @@ async fn sqlite_index() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("schema.sql"))
+    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
         .execute(&pool)
         .await
         .unwrap();
@@ -4015,4 +4015,93 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
     pump_tx.abort();
     pump_rx.abort();
     zlm_srv.abort();
+}
+
+#[tokio::test]
+async fn t12_prometheus_metrics_and_tracing_correlation_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t12.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    // Seed 2 devices (1 online via presence) + 1 media node with RTP headroom + 1 active live source.
+    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','东门'),('34020000001320000002','西门')")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media_nodes(id,name,url,secret,allow_plain_http,rtp_port_min,rtp_port_max,rtp_ports_used,enabled,status) VALUES('m1','节点1','http://127.0.0.1:8080','s1',1,30000,30100,10,1,'online')",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    a.presence.write().await.seed_udp_device_for_test(
+        "34020000001320000001",
+        "127.0.0.1:15060".parse().unwrap(),
+        "127.0.0.1:5060".parse().unwrap(),
+        "34020000002000000001",
+        "3402000000",
+        tx,
+    );
+
+    // Record SIP transaction metrics & record write error metric.
+    a.metrics.record_sip_tx(true, 18);
+    a.metrics.record_sip_tx(false, 42);
+    a.metrics.record_write_error();
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    // Correlation x-request-id header must be present on /api/v1 responses.
+    assert!(
+        login.headers().contains_key("x-request-id"),
+        "expected x-request-id correlation header"
+    );
+
+    // Scrape /metrics in Prometheus text exposition format.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .header("host", "127.0.0.1:18080")
+        .body(Body::empty())
+        .unwrap();
+    let res = router(a.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let body = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("wvp_devices_total 2"), "{body}");
+    assert!(body.contains("wvp_devices_online 1"), "{body}");
+    assert!(body.contains("wvp_device_online_ratio 0.5"), "{body}");
+    assert!(body.contains("wvp_sip_transactions_total 2"), "{body}");
+    assert!(body.contains("wvp_sip_transactions_success_total 1"), "{body}");
+    assert!(body.contains("wvp_sip_transaction_duration_ms_sum 60"), "{body}");
+    assert!(body.contains("wvp_rtp_ports_free 91"), "{body}");
+    assert!(body.contains("wvp_live_sources_active 0"), "{body}");
+    assert!(body.contains("wvp_live_viewers_active 0"), "{body}");
+    assert!(body.contains("wvp_record_write_errors_total 1"), "{body}");
+
+    // Sensitive redaction helper must scrub passwords, tokens, and RTSP credentials.
+    let scrubbed = wvp_core::obs::redact_sensitive(
+        "url=rtsp://admin:SuperSecret@10.0.0.1/cam token=abc123456 password=my_pw",
+    );
+    assert!(!scrubbed.contains("SuperSecret"), "{scrubbed}");
+    assert!(!scrubbed.contains("abc123456"), "{scrubbed}");
+    assert!(!scrubbed.contains("my_pw"), "{scrubbed}");
 }

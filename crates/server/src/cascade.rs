@@ -30,6 +30,12 @@ use tokio::{
     net::{TcpStream, UdpSocket},
     sync::{Mutex, mpsc},
 };
+use wvp_cascade::{
+    ParsedSip, RegisterEndpoint, build_message as build_cascade_message,
+    build_register as build_cascade_register, decode_sip_bytes, detect_mapped_code_conflicts,
+    extract_sip_frame, parse_parent_sdp, rand_hex16, sip_user_from,
+};
+use wvp_sip::{time::epoch_to_iso, xml_escape};
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -39,24 +45,13 @@ fn now_epoch() -> i64 {
 }
 
 fn digits(s: &str, n: usize) -> bool {
-    s.len() == n && s.bytes().all(|b| b.is_ascii_digit())
+    wvp_core::digits(s, n)
 }
 
 fn valid_id(s: &str) -> bool {
     (2..=48).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn rand_hex16() -> String {
-    format!("{:016x}", rand::random::<u64>())
 }
 
 #[derive(Clone)]
@@ -180,6 +175,9 @@ struct WorkerCtx {
 }
 
 impl CascadePool {
+    pub async fn active_session_count(&self) -> u64 {
+        self.0.lock().await.sessions.len() as u64
+    }
     #[cfg(test)]
     pub async fn configure_for_test(&self, media: Media) {
         self.0.lock().await.media_override = Some(media);
@@ -444,85 +442,6 @@ impl Transport {
     }
 }
 
-fn decode_sip_bytes(raw: &[u8]) -> String {
-    match std::str::from_utf8(raw) {
-        Ok(s) => s.to_owned(),
-        Err(_) => encoding_rs::GB18030.decode(raw).0.into_owned(),
-    }
-}
-
-fn extract_sip_frame(buf: &mut Vec<u8>) -> Option<String> {
-    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&buf[..end]).ok()?;
-    let cl: usize = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    let total = end + 4 + cl;
-    if buf.len() < total {
-        return None;
-    }
-    let frame: Vec<u8> = buf.drain(..total).collect();
-    Some(decode_sip_bytes(&frame))
-}
-
-struct ParsedSip<'a> {
-    first: &'a str,
-    headers: HashMap<String, &'a str>,
-    body: &'a str,
-}
-
-impl<'a> ParsedSip<'a> {
-    fn parse(raw: &'a str) -> Option<Self> {
-        let (head, body) = raw
-            .split_once("\r\n\r\n")
-            .or_else(|| raw.split_once("\n\n"))
-            .unwrap_or((raw, ""));
-        let mut lines = head.lines();
-        let first = lines.next()?.trim();
-        let mut headers = HashMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim());
-            }
-        }
-        Some(Self {
-            first,
-            headers,
-            body,
-        })
-    }
-
-    fn hdr(&self, key: &str) -> &str {
-        self.headers.get(key).copied().unwrap_or("")
-    }
-
-    fn response(&self, status: &str, extra: &str, body: &str) -> String {
-        let to = self.hdr("to");
-        let tag = if to.contains(";tag=") { "" } else { ";tag=wvp" };
-        format!(
-            "SIP/2.0 {status}\r\nVia: {}\r\nFrom: {}\r\nTo: {to}{tag}\r\nCall-ID: {}\r\nCSeq: {}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
-            self.hdr("via"),
-            self.hdr("from"),
-            self.hdr("call-id"),
-            self.hdr("cseq"),
-            body.len()
-        )
-    }
-}
-
-fn sip_user_from(uri_or_hdr: &str) -> Option<&str> {
-    let s = uri_or_hdr.split_once('<').map_or(uri_or_hdr, |(_, r)| r);
-    let after = s.strip_prefix("sip:")?;
-    Some(after.split_once('@')?.0)
-}
-
 fn build_register(
     cfg: &PlatformCfg,
     local_addr: SocketAddr,
@@ -532,45 +451,33 @@ fn build_register(
     expires: u32,
     auth_header: Option<&str>,
 ) -> String {
-    let proto = if cfg.transport.eq_ignore_ascii_case("TCP") {
-        "TCP"
-    } else {
-        "UDP"
+    let adv = cfg.advertise_ip(local_addr);
+    let ep = RegisterEndpoint {
+        server_id: &cfg.server_id,
+        server_domain: &cfg.server_domain,
+        server_ip: &cfg.server_ip,
+        server_port: cfg.server_port,
+        local_id: &cfg.local_id,
+        local_domain: &cfg.local_domain,
+        transport: &cfg.transport,
+        advertise_ip: &adv,
     };
-    let adv_ip = cfg.advertise_ip(local_addr);
-    let local_port = local_addr.port();
-    let uri = format!("sip:{}@{}:{}", cfg.server_id, cfg.server_ip, cfg.server_port);
-    let branch = format!("z9hG4bK{}", rand_hex16());
-    let auth_line = auth_header
-        .map(|a| format!("Authorization: {a}\r\n"))
-        .unwrap_or_default();
-    format!(
-        "REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/{proto} {adv_ip}:{local_port};rport;branch={branch}\r\nMax-Forwards: 70\r\nFrom: <sip:{}@{}>;tag={from_tag}\r\nTo: <sip:{}@{}>\r\nCall-ID: {call_id}\r\nCSeq: {cseq} REGISTER\r\nContact: <sip:{}@{adv_ip}:{local_port}>\r\nExpires: {expires}\r\n{auth_line}Content-Length: 0\r\n\r\n",
-        cfg.local_id, cfg.local_domain, cfg.local_id, cfg.local_domain, cfg.local_id
-    )
+    build_cascade_register(&ep, local_addr, call_id, from_tag, cseq, expires, auth_header)
 }
 
-fn build_message(
-    cfg: &PlatformCfg,
-    local_addr: SocketAddr,
-    cseq: u32,
-    body: &str,
-) -> String {
-    let proto = if cfg.transport.eq_ignore_ascii_case("TCP") {
-        "TCP"
-    } else {
-        "UDP"
+fn build_message(cfg: &PlatformCfg, local_addr: SocketAddr, cseq: u32, body: &str) -> String {
+    let adv = cfg.advertise_ip(local_addr);
+    let ep = RegisterEndpoint {
+        server_id: &cfg.server_id,
+        server_domain: &cfg.server_domain,
+        server_ip: &cfg.server_ip,
+        server_port: cfg.server_port,
+        local_id: &cfg.local_id,
+        local_domain: &cfg.local_domain,
+        transport: &cfg.transport,
+        advertise_ip: &adv,
     };
-    let adv_ip = cfg.advertise_ip(local_addr);
-    let local_port = local_addr.port();
-    let uri = format!("sip:{}@{}:{}", cfg.server_id, cfg.server_ip, cfg.server_port);
-    let branch = format!("z9hG4bK{}", rand_hex16());
-    let tag = rand_hex16();
-    let call_id = format!("{}@{adv_ip}", rand_hex16());
-    format!(
-        "MESSAGE {uri} SIP/2.0\r\nVia: SIP/2.0/{proto} {adv_ip}:{local_port};rport;branch={branch}\r\nMax-Forwards: 70\r\nFrom: <sip:{}@{}>;tag={tag}\r\nTo: <sip:{}@{}>\r\nCall-ID: {call_id}\r\nCSeq: {cseq} MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n{body}",
-        cfg.local_id, cfg.local_domain, cfg.server_id, cfg.server_domain, body.len()
-    )
+    build_cascade_message(&ep, local_addr, cseq, body)
 }
 
 fn xml_field<'a>(root: roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
@@ -578,85 +485,6 @@ fn xml_field<'a>(root: roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
         .find(|n| n.has_tag_name(key))?
         .text()
         .map(str::trim)
-}
-
-struct ParsedSdp {
-    session_name: String,
-    dst_ip: String,
-    dst_port: u16,
-    is_udp: bool,
-    ssrc: String,
-    start_epoch: i64,
-    end_epoch: i64,
-}
-
-fn parse_parent_sdp(sdp: &str) -> Option<ParsedSdp> {
-    let mut session_name = "Play".to_owned();
-    let mut dst_ip = String::new();
-    let mut dst_port = 0u16;
-    let mut is_udp = true;
-    let mut ssrc = String::new();
-    let mut start_epoch = 0i64;
-    let mut end_epoch = 0i64;
-
-    for line in sdp.lines().map(str::trim) {
-        if let Some(s) = line.strip_prefix("s=") {
-            session_name = s.trim().to_owned();
-        } else if let Some(c) = line.strip_prefix("c=IN IP4 ") {
-            dst_ip = c.split('/').next().unwrap_or(c).trim().to_owned();
-        } else if let Some(m) = line.strip_prefix("m=video ") {
-            let mut parts = m.split_whitespace();
-            dst_port = parts.next()?.parse().ok()?;
-            if let Some(proto) = parts.next() {
-                is_udp = !proto.to_ascii_uppercase().contains("TCP");
-            }
-        } else if let Some(y) = line.strip_prefix("y=") {
-            ssrc = y.trim().to_owned();
-        } else if let Some(t) = line.strip_prefix("t=") {
-            let mut parts = t.split_whitespace();
-            start_epoch = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            end_epoch = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        }
-    }
-    if dst_ip.is_empty() || dst_port == 0 {
-        return None;
-    }
-    if ssrc.is_empty() {
-        let prefix = if session_name.eq_ignore_ascii_case("Playback") {
-            '1'
-        } else {
-            '0'
-        };
-        ssrc = format!("{prefix}20000{:04}", rand::random::<u16>() % 10000);
-    }
-    Some(ParsedSdp {
-        session_name,
-        dst_ip,
-        dst_port,
-        is_udp,
-        ssrc,
-        start_epoch,
-        end_epoch,
-    })
-}
-
-fn epoch_to_iso(epoch: i64) -> String {
-    let days = epoch.div_euclid(86_400);
-    let secs = epoch.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    let h = secs / 3600;
-    let min = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}")
 }
 
 async fn update_platform_status(
@@ -1815,9 +1643,7 @@ pub async fn save_platform_channels(
         return Err(Code::NOT_FOUND);
     }
 
-    let mut seen_codes = HashSet::new();
     let mut seen_chs = HashSet::new();
-    let mut conflicts = Vec::new();
     for item in &p.items {
         let code = item.mapped_code.trim();
         if !digits(code, 20) || item.channel_id.trim().is_empty() {
@@ -1826,10 +1652,8 @@ pub async fn save_platform_channels(
         if !seen_chs.insert(item.channel_id.trim().to_owned()) {
             return Err(Code::BAD_REQUEST);
         }
-        if !seen_codes.insert(code.to_owned()) {
-            conflicts.push(code.to_owned());
-        }
     }
+    let conflicts = detect_mapped_code_conflicts(p.items.iter().map(|i| i.mapped_code.as_str()));
     if !conflicts.is_empty() {
         return Ok((
             Code::CONFLICT,

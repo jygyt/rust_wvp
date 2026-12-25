@@ -5,37 +5,7 @@ use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = m as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
-/// Parses `YYYY-MM-DDTHH:MM:SS` (or space separated, optional `.mmm` / `Z`) as UTC epoch seconds.
-pub fn iso_to_epoch(raw: &str) -> Option<i64> {
-    let s = raw.trim().trim_end_matches('Z');
-    let (date, time) = s.split_once('T').or_else(|| s.split_once(' '))?;
-    let time = time.split('.').next().unwrap_or(time);
-    let mut dp = date.split('-');
-    let y: i64 = dp.next()?.parse().ok()?;
-    let m: u32 = dp.next()?.parse().ok()?;
-    let d: u32 = dp.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let mut tp = time.split(':');
-    let h: i64 = tp.next()?.parse().ok()?;
-    let min: i64 = tp.next()?.parse().ok()?;
-    let sec: i64 = tp.next()?.parse().ok()?;
-    if !(0..=23).contains(&h) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) {
-        return None;
-    }
-    Some(days_from_civil(y, m, d) * 86_400 + h * 3600 + min * 60 + sec)
-}
+pub use wvp_sip::time::iso_to_epoch;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecordItem {

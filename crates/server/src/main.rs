@@ -9,11 +9,11 @@ mod media_pool;
 mod record;
 mod share;
 mod sip;
-mod store;
 mod stream;
 mod talk;
 mod transcode;
-mod zlm;
+use wvp_media as zlm;
+use wvp_storage as store;
 use auth::{account, authorize};
 use axum::{
     Json, Router,
@@ -41,6 +41,7 @@ struct App {
     alarms: alarm::AlarmPool,
     cascade: cascade::CascadePool,
     talk: talk::TalkPool,
+    metrics: wvp_core::obs::Metrics,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
     transcoder: Arc<dyn transcode::TranscodeWorker>,
@@ -49,51 +50,9 @@ fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
     Code::INTERNAL_SERVER_ERROR
 }
-async fn ensure_column(
-    db: &SqlitePool,
-    table: &str,
-    col: &str,
-    definition: &str,
-) -> Result<(), sqlx::Error> {
-    use sqlx::Row;
-    let pragma = format!("PRAGMA table_info({table})");
-    let rows = sqlx::query(&pragma).fetch_all(db).await?;
-    let exists = rows
-        .iter()
-        .any(|r| r.get::<String, _>("name") == col);
-    if !exists {
-        let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {definition}");
-        sqlx::query(&alter).execute(db).await?;
-    }
-    Ok(())
-}
-
 async fn init(url: &str) -> Result<App, sqlx::Error> {
     let db = SqlitePool::connect(url).await?;
-    sqlx::raw_sql(include_str!("schema.sql"))
-        .execute(&db)
-        .await?;
-    for (table, col, def) in [
-        ("devices", "manufacturer", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "model", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "firmware", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "max_channels", "INTEGER NOT NULL DEFAULT 0"),
-        ("devices", "device_status", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "device_reason", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "rtp_mode", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "strict_ssrc", "INTEGER"),
-        ("devices", "info_updated", "TEXT"),
-        ("devices", "status_updated", "TEXT"),
-        ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
-        ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
-        ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
-        ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
-        ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
-        ("active_dialogs", "session_kind", "TEXT NOT NULL DEFAULT 'live'"),
-        ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-    ] {
-        ensure_column(&db, table, col, def).await?;
-    }
+    wvp_storage::init_sqlite_schema(&db).await?;
     sqlx::query(
         "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,'拉流代理','proxy')",
     )
@@ -120,11 +79,13 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
     };
     let alarms = alarm::AlarmPool::default();
     let live = live::Pool::default();
+    let metrics = wvp_core::obs::Metrics::default();
     let presence = sip::Shared::default();
-    presence
-        .write()
-        .await
-        .attach_alarm_ctx(alarms.clone(), live.clone());
+    {
+        let mut p = presence.write().await;
+        p.attach_alarm_ctx(alarms.clone(), live.clone());
+        p.attach_metrics(metrics.clone());
+    }
     let app = App {
         db,
         auth,
@@ -138,6 +99,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         alarms,
         cascade: Default::default(),
         talk: Default::default(),
+        metrics,
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
     };
@@ -785,7 +747,53 @@ async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Healt
     authorize(&a, &h, "device:add", "*").await?;
     Ok(Json(zlm::check().await))
 }
+async fn prometheus_metrics(
+    State(a): State<App>,
+) -> Result<axum::http::Response<axum::body::Body>, Code> {
+    let dev_ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM devices WHERE source_type='gb28181'")
+            .fetch_all(&a.db)
+            .await
+            .unwrap_or_default();
+    let dev_online = {
+        let state = a.presence.read().await;
+        dev_ids
+            .iter()
+            .filter(|id| state.status(id) == "online")
+            .count() as u64
+    };
+    let live_sum = a.live.summary(true, &std::collections::HashSet::new()).await;
+    let media_sum = a.media.summary(&a.db).await;
+    let storage_sum = a.cloud_record.storage_summary(&a.db).await;
+    let cascade_active = a.cascade.active_session_count().await;
+    let alarms_pending =
+        alarm::count_pending(&a.db, true, &std::collections::HashSet::new()).await as u64;
+    let snap = wvp_core::obs::MetricsSnapshot {
+        devices_total: dev_ids.len() as u64,
+        devices_online: dev_online,
+        rtp_ports_free: media_sum["rtp_ports_free"].as_u64().unwrap_or(0),
+        media_nodes_online: media_sum["online"].as_u64().unwrap_or(0),
+        media_nodes_offline: media_sum["offline"].as_u64().unwrap_or(0),
+        live_sources_active: live_sum["sources"].as_u64().unwrap_or(0),
+        live_viewers_active: live_sum["viewers"].as_u64().unwrap_or(0),
+        cloud_records_bytes: storage_sum["total_bytes"].as_u64().unwrap_or(0),
+        cloud_storage_alert: storage_sum["alert"].as_bool().unwrap_or(false),
+        cascade_sessions_active: cascade_active,
+        alarms_pending,
+    };
+    let body = a.metrics.render_prometheus(&snap);
+    axum::http::Response::builder()
+        .status(Code::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(body))
+        .map_err(internal)
+}
 fn router(a: App) -> Router {
+    let metrics_for_mw = a.metrics.clone();
     Router::new()
         .route("/api/v1/me", get(auth::me))
         .route("/api/v1/overview", get(overview))
@@ -1013,21 +1021,45 @@ fn router(a: App) -> Router {
         .route("/api/v1/devices/{id}/subscribe", post(subscribe_catalog))
         .route("/api/v1/devices", get(devices).post(add))
         .layer(middleware::from_fn(
-            |req: axum::extract::Request, next: middleware::Next| async move {
-                let h = req.headers();
-                if !matches!(
-                    h.get("host").and_then(|v| v.to_str().ok()),
-                    Some("127.0.0.1:18080" | "localhost:18080")
-                ) || (req.method() == "POST" && !h.get("x-wvp").is_some_and(|v| v == "1"))
-                {
-                    return Err(Code::FORBIDDEN);
+            move |req: axum::extract::Request, next: middleware::Next| {
+                let metrics = metrics_for_mw.clone();
+                async move {
+                    let h = req.headers();
+                    if !matches!(
+                        h.get("host").and_then(|v| v.to_str().ok()),
+                        Some("127.0.0.1:18080" | "localhost:18080")
+                    ) || (req.method() == "POST" && !h.get("x-wvp").is_some_and(|v| v == "1"))
+                    {
+                        return Err(Code::FORBIDDEN);
+                    }
+                    let req_id = h
+                        .get("x-request-id")
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{:016x}", rand::random::<u64>()));
+                    let method = req.method().to_string();
+                    let path = req.uri().path().to_owned();
+                    metrics.record_http_request();
+                    let mut res = next.run(req).await;
+                    let status = res.status().as_u16();
+                    tracing::info!(
+                        request_id = %req_id,
+                        method = %method,
+                        path = %path,
+                        status = status,
+                        "http_request"
+                    );
+                    if let Ok(val) = req_id.parse() {
+                        res.headers_mut().insert("x-request-id", val);
+                    }
+                    res.headers_mut()
+                        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+                    Ok(res)
                 }
-                let mut res = next.run(req).await;
-                res.headers_mut()
-                    .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-                Ok(res)
             },
         ))
+        .route("/metrics", get(prometheus_metrics))
         .route("/hooks/zlm/on_stream_changed", post(hook::changed))
         .route("/hooks/zlm/on_play", post(hook::play))
         .route("/hooks/zlm/on_flow_report", post(hook::flow_report))
@@ -1039,6 +1071,7 @@ fn router(a: App) -> Router {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    wvp_core::obs::install_redacting_tracing();
     if std::env::args().nth(1).as_deref() == Some("--check-zlm") {
         let health = zlm::check().await;
         println!("{}", serde_json::to_string(&health)?);

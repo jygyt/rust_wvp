@@ -80,23 +80,7 @@ impl Viewer {
         value
     }
 }
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, serde::Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Profile {
-    #[default]
-    Main,
-    Sub,
-}
-impl Profile {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::Sub => "sub",
-        }
-    }
-}
+pub use wvp_core::Profile;
 type SourceKey = (String, Profile);
 struct Source {
     media: Option<Media>,
@@ -1909,7 +1893,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("schema.sql"))
+        sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
             .execute(&db)
             .await
             .unwrap();

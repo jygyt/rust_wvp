@@ -1,0 +1,15 @@
+[package]
+name = "wvp-media"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wvp-core = { path = "../core" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "rt", "time"] }
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }

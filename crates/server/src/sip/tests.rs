@@ -59,7 +59,7 @@ async fn udp_registration() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../schema.sql"))
+    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
         .execute(&db)
         .await
         .unwrap();
@@ -161,7 +161,7 @@ async fn fixture() -> (Registrar, SqlitePool, Shared) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../schema.sql"))
+    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
         .execute(&db)
         .await
         .unwrap();
@@ -731,7 +731,7 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
     let db = SqlitePool::connect(&format!("sqlite://{}/t09_sip.db?mode=rwc", dir.path().display()))
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../schema.sql"))
+    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
         .execute(&db)
         .await
         .unwrap();
