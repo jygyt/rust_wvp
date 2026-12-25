@@ -27,6 +27,7 @@ struct App {
     presence: sip::Shared,
     live: live::Pool,
     settings: Arc<sip::settings::Settings>,
+    hook: Option<(String, String)>,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
@@ -55,12 +56,20 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
             .await
             .map_err(|_| sqlx::Error::Protocol("Permission initialization failed".into()))?;
     }
+    let hook = match (
+        std::env::var("WVP_HOOK_KEY"),
+        std::env::var("WVP_HOOK_NODE"),
+    ) {
+        (Ok(k), Ok(n)) if k.len() >= 32 && !n.is_empty() => Some((k, n)),
+        _ => None,
+    };
     Ok(App {
         db,
         auth,
         presence: Default::default(),
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live: Default::default(),
+        hook,
     })
 }
 fn token(h: &HeaderMap) -> Result<TokenValue, Code> {
@@ -172,7 +181,7 @@ async fn logout(
         "wvp=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
     )])
 }
-async fn authorize(a: &App, h: &HeaderMap, action: &str, scope: &str) -> Result<(), Code> {
+async fn authorize(a: &App, h: &HeaderMap, action: &str, scope: &str) -> Result<String, Code> {
     let user = account(a, h).await?;
     let allowed = a
         .auth
@@ -183,14 +192,14 @@ async fn authorize(a: &App, h: &HeaderMap, action: &str, scope: &str) -> Result<
     let grant: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM grants WHERE account=? AND action=? AND scope IN ('*',?))",
     )
-    .bind(user)
+    .bind(&user)
     .bind(action)
     .bind(scope)
     .fetch_one(&a.db)
     .await
     .map_err(internal)?;
     if grant && allowed.iter().any(|v| v == action) {
-        Ok(())
+        Ok(user)
     } else {
         Err(Code::FORBIDDEN)
     }
@@ -271,9 +280,10 @@ fn router(a: App) -> Router {
             get(sip::settings::get_config).post(sip::settings::save_config),
         )
         .route("/api/v1/live-sessions/{id}/ptz", post(sip::ptz::control))
-        .route("/api/v1/live-sessions", post(live::start))
+        .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
+        .route("/api/v1/live-sessions/{id}/revoke", post(live::revoke))
         .route("/api/v1/media/check", post(check_zlm))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
@@ -297,6 +307,9 @@ fn router(a: App) -> Router {
             },
         ))
         .route("/hooks/zlm/on_stream_changed", post(hook::changed))
+        .route("/hooks/zlm/on_play", post(hook::play))
+        .route("/hooks/zlm/on_flow_report", post(hook::flow_report))
+        .route("/hooks/zlm/on_stream_none_reader", post(hook::none_reader))
         .with_state(a)
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))
 }
@@ -316,6 +329,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = sip::start(app.db.clone(), app.presence.clone()).await {
         eprintln!("SIP disabled: {e}")
     }
+    tokio::spawn({
+        let live = app.live.clone();
+        let db = app.db.clone();
+        let presence = app.presence.clone();
+        async move {
+            let media = zlm::Media::load().await;
+            let n = live.recover(db, presence, media).await;
+            if n > 0 {
+                eprintln!("Recovered {n} orphaned live dialog(s)");
+            }
+        }
+    });
     println!("http://127.0.0.1:18080");
     axum::serve(socket, router(app)).await?;
     Ok(())

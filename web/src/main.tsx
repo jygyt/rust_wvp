@@ -1,4 +1,5 @@
 import { SipSettings } from "./sip-settings";
+import { LiveSessions } from "./sessions";
 import { Live } from "./live";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
@@ -489,6 +490,7 @@ function Devices() {
         <div className="row">
           <h1>{tab === "live" ? "实时监控" : "国标设备"}</h1>
           <div className="flex flex-wrap gap-2 justify-end">
+            <LiveSessions channels={channels} />
             <SipSettings devices={rows ?? []} reload={load} />
             <MediaCheck />
             <Button onClick={open}>

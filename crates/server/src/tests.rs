@@ -123,3 +123,206 @@ async fn sqlite_index() {
     s.expire("ids", std::time::Duration::ZERO).await.unwrap();
     assert_eq!(s.list_len("ids").await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn hook_play_auth_and_session_revoke_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/hooks.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "k".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-1".into()));
+
+    let login = json!({"password":"Test-only-credential","setup":true});
+    let r = call(&a, "login", "", Some(login)).await;
+    assert_eq!(r.status(), 204);
+    let cookie_a = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let tok_a = cookie_a.strip_prefix("wvp=").unwrap().to_owned();
+
+    let r2 = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":false})),
+    )
+    .await;
+    assert_eq!(r2.status(), 204);
+    let cookie_b = r2.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let tok_b = cookie_b.strip_prefix("wvp=").unwrap().to_owned();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let (kick_tx, mut kick_rx) = tokio::sync::mpsc::channel(8);
+    let mock_zlm = Router::new().route(
+        "/index/api/kick_session",
+        post(move |body: String| {
+            let kick_tx = kick_tx.clone();
+            async move {
+                kick_tx.send(body).await.unwrap();
+                Json(json!({"code":0,"msg":"success"}))
+            }
+        }),
+    );
+    let zlm_server = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+
+    let (lease_a, stream) = a
+        .live
+        .seed_ready_for_test("ch-demo", &tok_a, "admin", media.clone())
+        .await;
+    let lease_b = a
+        .live
+        .seed_viewer_for_test("ch-demo", &tok_b, "admin")
+        .await;
+
+    // Renew returns a tokenized WS-FLV URL for each viewer.
+    let renew_a = call(
+        &a,
+        "live-sessions/ch-demo/renew",
+        &cookie_a,
+        Some(json!({"lease": lease_a})),
+    )
+    .await;
+    assert_eq!(renew_a.status(), 200);
+    let body_a: Value =
+        serde_json::from_slice(&axum::body::to_bytes(renew_a.into_body(), 4096).await.unwrap())
+            .unwrap();
+    let url_a = body_a["url"].as_str().unwrap();
+    let play_tok_a = url_a.split_once("?token=").unwrap().1;
+
+    let hook_post = |route: &str, key: &str, payload: Value| {
+        let app = a.clone();
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/hooks/zlm/{route}"))
+            .header("Content-Type", "application/json")
+            .header("x-wvp-hook", key)
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        async move { router(app).oneshot(req).await.unwrap() }
+    };
+
+    // Untrusted hook key -> 403.
+    let bad = hook_post(
+        "on_play",
+        "wrong",
+        json!({"mediaServerId":"node-1","app":"rtp","vhost":"__defaultVhost__","stream":stream,"id":"s1","params":format!("token={play_tok_a}")}),
+    )
+    .await;
+    assert_eq!(bad.status(), 403);
+
+    // Valid token accepted once, then rejected on replay.
+    let ok = hook_post(
+        "on_play",
+        &hook_key,
+        json!({"mediaServerId":"node-1","app":"rtp","vhost":"__defaultVhost__","stream":stream,"id":"s-alice","params":format!("token={play_tok_a}")}),
+    )
+    .await;
+    assert_eq!(ok.status(), 200);
+    let ok_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(ok_json["code"], 0);
+
+    let replay = hook_post(
+        "on_play",
+        &hook_key,
+        json!({"mediaServerId":"node-1","app":"rtp","vhost":"__defaultVhost__","stream":stream,"id":"s-copy","params":format!("token={play_tok_a}")}),
+    )
+    .await;
+    let replay_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(replay.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(replay_json["code"], 401);
+
+    // on_stream_none_reader tells ZLM not to close behind WVP's back.
+    let none = hook_post(
+        "on_stream_none_reader",
+        &hook_key,
+        json!({"mediaServerId":"node-1"}),
+    )
+    .await;
+    let none_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(none.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(none_json, json!({"code":0,"close":false}));
+
+    // Viewer B lists active sessions and revokes Viewer A without losing its own lease.
+    let listed = call(&a, "live-sessions", &cookie_b, None).await;
+    assert_eq!(listed.status(), 200);
+    let sessions: Value =
+        serde_json::from_slice(&axum::body::to_bytes(listed.into_body(), 8192).await.unwrap())
+            .unwrap();
+    let viewers = sessions[0]["viewers"].as_array().unwrap();
+    assert_eq!(viewers.len(), 2);
+    let alice_id = viewers
+        .iter()
+        .find(|v| v["current"] == false)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+
+    let revoked = call(
+        &a,
+        "live-sessions/ch-demo/revoke",
+        &cookie_b,
+        Some(json!({"viewer": alice_id})),
+    )
+    .await;
+    assert_eq!(revoked.status(), 204);
+    let kicked = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(kicked.contains("id=s-alice"));
+    assert!(a.live.owns("ch-demo", &lease_b, &tok_b).await);
+    assert!(!a.live.owns("ch-demo", &lease_a, &tok_a).await);
+
+    // Viewer B connects and then disconnects via on_flow_report; revoking B sends no extra kick.
+    let renew_b = call(
+        &a,
+        "live-sessions/ch-demo/renew",
+        &cookie_b,
+        Some(json!({"lease": lease_b})),
+    )
+    .await;
+    let body_b: Value =
+        serde_json::from_slice(&axum::body::to_bytes(renew_b.into_body(), 4096).await.unwrap())
+            .unwrap();
+    let play_tok_b = body_b["url"].as_str().unwrap().split_once("?token=").unwrap().1;
+    let ok_b = hook_post(
+        "on_play",
+        &hook_key,
+        json!({"mediaServerId":"node-1","app":"rtp","vhost":"__defaultVhost__","stream":stream,"id":"s-bob","params":format!("token={play_tok_b}")}),
+    )
+    .await;
+    assert_eq!(ok_b.status(), 200);
+    let flow = hook_post(
+        "on_flow_report",
+        &hook_key,
+        json!({"mediaServerId":"node-1","app":"rtp","vhost":"__defaultVhost__","stream":stream,"id":"s-bob","isPlayer":true}),
+    )
+    .await;
+    assert_eq!(flow.status(), 200);
+    let stop_b = call(
+        &a,
+        "live-sessions/ch-demo/stop",
+        &cookie_b,
+        Some(json!({"lease": lease_b})),
+    )
+    .await;
+    assert_eq!(stop_b.status(), 204);
+    assert!(kick_rx.try_recv().is_err());
+
+    zlm_server.abort();
+}

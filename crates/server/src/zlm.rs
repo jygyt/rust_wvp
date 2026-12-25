@@ -3,6 +3,16 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtpMode {
+    #[default]
+    Udp,
+    TcpPassive,
+}
+fn yes() -> bool {
+    true
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -12,6 +22,10 @@ struct Config {
     allow_plain_http: bool,
     #[serde(default)]
     rtp_ip: Option<std::net::Ipv4Addr>,
+    #[serde(default)]
+    rtp_mode: RtpMode,
+    #[serde(default = "yes")]
+    strict_ssrc: bool,
 }
 
 #[derive(Serialize)]
@@ -120,6 +134,8 @@ pub struct Media {
     client: Client,
     secret: String,
     pub ip: std::net::Ipv4Addr,
+    pub rtp_mode: RtpMode,
+    strict_ssrc: bool,
 }
 impl Media {
     pub async fn load() -> Option<Self> {
@@ -150,6 +166,8 @@ impl Media {
             base,
             client,
             ip,
+            rtp_mode: cfg.rtp_mode,
+            strict_ssrc: cfg.strict_ssrc,
             secret: cfg.secret,
         })
     }
@@ -161,6 +179,8 @@ impl Media {
             secret: "test".into(),
             allow_plain_http: true,
             rtp_ip: None,
+            rtp_mode: RtpMode::Udp,
+            strict_ssrc: true,
         })
         .unwrap()
     }
@@ -176,17 +196,19 @@ impl Media {
         (json["code"] == 0).then_some(json)
     }
     pub async fn open(&self, stream: &str, ssrc: &str) -> Option<u16> {
-        let json = self
-            .call(
-                "openRtpServer",
-                &[
-                    ("port", "0"),
-                    ("tcp_mode", "0"),
-                    ("stream_id", stream),
-                    ("ssrc", ssrc),
-                ],
-            )
-            .await?;
+        let tcp_mode = match self.rtp_mode {
+            RtpMode::Udp => "0",
+            RtpMode::TcpPassive => "1",
+        };
+        let mut params = vec![
+            ("port", "0"),
+            ("tcp_mode", tcp_mode),
+            ("stream_id", stream),
+        ];
+        if self.strict_ssrc {
+            params.push(("ssrc", ssrc));
+        }
+        let json = self.call("openRtpServer", &params).await?;
         u16::try_from(json["port"].as_u64()?)
             .ok()
             .filter(|p| *p > 0)
@@ -209,12 +231,21 @@ impl Media {
             .await
             .is_some()
     }
-    pub async fn negotiate(&self, stream: &str, sdp: String) -> Option<String> {
+    pub async fn kick(&self, id: &str) -> bool {
+        self.call("kick_session", &[("id", id)]).await.is_some()
+    }
+    pub async fn negotiate(
+        &self,
+        stream: &str,
+        play_token: &str,
+        sdp: String,
+    ) -> Option<(String, Option<String>)> {
         let mut url = self.base.join("index/api/webrtc").ok()?;
         url.query_pairs_mut()
             .append_pair("app", "rtp")
             .append_pair("stream", stream)
-            .append_pair("type", "play");
+            .append_pair("type", "play")
+            .append_pair("token", play_token);
         let res = self
             .client
             .post(url)
@@ -230,9 +261,14 @@ impl Media {
         if answer["code"] != 0 || answer["type"] != "answer" {
             return None;
         }
-        Some(answer["sdp"].as_str()?.to_owned())
+        let sdp = answer["sdp"].as_str()?.to_owned();
+        let session = answer["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Some((sdp, session))
     }
-    pub fn playback(&self, stream: &str) -> String {
+    pub fn playback(&self, stream: &str, play_token: &str) -> String {
         let mut url = self.base.clone();
         let _ = url.set_scheme(if self.base.scheme() == "https" {
             "wss"
@@ -240,6 +276,9 @@ impl Media {
             "ws"
         });
         url.set_path(&format!("rtp/{stream}.live.flv"));
+        if !play_token.is_empty() {
+            url.query_pairs_mut().append_pair("token", play_token);
+        }
         url.to_string()
     }
 }
@@ -266,6 +305,8 @@ mod tests {
             secret: secret.into(),
             allow_plain_http: allow,
             rtp_ip: None,
+            rtp_mode: RtpMode::Udp,
+            strict_ssrc: true,
         };
         assert_eq!(
             probe(cfg("example&secret", false)).await.status,
@@ -288,18 +329,79 @@ mod tests {
         let app = Router::new().route(
             "/index/api/webrtc",
             post(|uri: axum::http::Uri, body: String| async move {
-                assert_eq!(uri.query(), Some("app=rtp&stream=wvp_sample&type=play"));
+                assert_eq!(
+                    uri.query(),
+                    Some("app=rtp&stream=wvp_sample&type=play&token=tok123")
+                );
                 assert_eq!(body, "v=0\r\nm=video 9");
-                Json(json!({"code":0,"type":"answer","sdp":"v=0"}))
+                Json(json!({"code":0,"type":"answer","id":"rtc-42","sdp":"v=0"}))
             }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(
-            node.negotiate("wvp_sample", "v=0\r\nm=video 9".into())
-                .await
-                .as_deref(),
-            Some("v=0")
+            node.negotiate("wvp_sample", "tok123", "v=0\r\nm=video 9".into())
+                .await,
+            Some(("v=0".into(), Some("rtc-42".into())))
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn kick_session_and_tokenized_playback_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = Media::local(listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let app = Router::new().route(
+            "/index/api/kick_session",
+            post(move |body: String| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(body).await.unwrap();
+                    Json(json!({"code":0,"msg":"success"}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(
+            node.playback("wvp_demo", "abc123")
+                .ends_with("/rtp/wvp_demo.live.flv?token=abc123")
+        );
+        assert!(node.kick("sess-7").await);
+        let form = rx.recv().await.unwrap();
+        assert!(form.contains("id=sess-7") && form.contains("secret=test"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn open_rtp_server_supports_tcp_passive_and_relaxed_ssrc() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let app = Router::new().route(
+            "/index/api/openRtpServer",
+            post(move |body: String| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(body).await.unwrap();
+                    Json(json!({"code":0,"port":30020}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg: Config = serde_json::from_value(json!({
+            "url": format!("http://{addr}"),
+            "secret": "test",
+            "allow_plain_http": true,
+            "rtp_mode": "tcp_passive",
+            "strict_ssrc": false
+        }))
+        .unwrap();
+        let node = Media::new(cfg).unwrap();
+        assert_eq!(node.rtp_mode, RtpMode::TcpPassive);
+        assert_eq!(node.open("wvp_tcp", "0200000001").await, Some(30020));
+        let form = rx.recv().await.unwrap();
+        assert!(form.contains("tcp_mode=1"), "{form}");
+        assert!(!form.contains("ssrc="), "{form}");
         task.abort();
     }
 }

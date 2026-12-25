@@ -270,6 +270,43 @@ dialog.sip-settings {
   max-height: 90dvh;
   overflow: auto;
 }
+dialog.sessions-dialog {
+  width: min(94vw, 760px);
+  max-height: 88dvh;
+  overflow: auto;
+}
+.sessions-table {
+  margin-top: 12px;
+  max-height: 54vh;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.sessions-table th {
+  position: sticky;
+  top: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+.sessions-table td {
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.sessions-table .num {
+  text-align: right;
+  font-family: "IBM Plex Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+.session-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  color: var(--blue);
+}
+.sessions-empty {
+  padding: 40px 16px;
+}
 .sip-settings input[type="checkbox"] {
   margin: 0;
   height: 18px !important;

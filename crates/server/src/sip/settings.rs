@@ -116,8 +116,18 @@ pub async fn save_config(
     };
     a.settings.persist(&cfg)?;
     if let Some((socket, tcp)) = bound {
-        let service = Registrar::new(cfg, a.db, a.presence).await;
+        let db = a.db.clone();
+        let presence = a.presence.clone();
+        let service = Registrar::new(cfg, db.clone(), presence.clone()).await;
         tokio::spawn(service.run(socket, tcp));
+        let live = a.live.clone();
+        tokio::spawn(async move {
+            let media = crate::zlm::Media::load().await;
+            let n = live.recover(db, presence, media).await;
+            if n > 0 {
+                eprintln!("Recovered {n} orphaned live dialog(s)");
+            }
+        });
     }
     Ok(Json(json!({"restart":running})))
 }

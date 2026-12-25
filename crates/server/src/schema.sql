@@ -13,6 +13,23 @@ CREATE TABLE IF NOT EXISTS channels(
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(device_id,code)
 );
+CREATE TABLE IF NOT EXISTS active_dialogs(
+  call_id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  channel_code TEXT NOT NULL,
+  stream_id TEXT NOT NULL,
+  ssrc TEXT NOT NULL,
+  rtp_port INTEGER NOT NULL,
+  from_header TEXT NOT NULL,
+  to_header TEXT NOT NULL,
+  remote_target TEXT NOT NULL,
+  peer_addr TEXT NOT NULL,
+  transport TEXT NOT NULL,
+  cseq INTEGER NOT NULL,
+  established INTEGER NOT NULL DEFAULT 0,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS applied_changes(name TEXT PRIMARY KEY);
 BEGIN IMMEDIATE;
 INSERT OR IGNORE INTO grants(account,role,action,scope)

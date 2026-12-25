@@ -16,31 +16,114 @@ pub struct Event {
     vhost: String,
     regist: bool,
 }
-fn accepts(h: &HeaderMap, key: &str, node: &str, event: &Event) -> bool {
+#[derive(Deserialize)]
+pub struct PlayEvent {
+    #[serde(rename = "mediaServerId")]
+    node: String,
+    app: String,
+    stream: String,
+    vhost: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    params: String,
+}
+#[derive(Deserialize)]
+pub struct FlowEvent {
+    #[serde(rename = "mediaServerId")]
+    node: String,
+    app: String,
+    stream: String,
+    vhost: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "isPlayer")]
+    is_player: bool,
+}
+#[derive(Deserialize)]
+pub struct NoneReaderEvent {
+    #[serde(rename = "mediaServerId")]
+    node: String,
+}
+fn accepts(h: &HeaderMap, key: &str, node: &str, actual: &str) -> bool {
     key.len() >= 32
         && !node.is_empty()
-        && event.node == node
+        && actual == node
         && h.get("x-wvp-hook")
             .is_some_and(|value| bool::from(key.as_bytes().ct_eq(value.as_bytes())))
+}
+fn verify(a: &App, h: &HeaderMap, actual: &str) -> Result<(), Code> {
+    let Some((key, node)) = a.hook.as_ref() else {
+        return Err(Code::FORBIDDEN);
+    };
+    if accepts(h, key, node, actual) {
+        Ok(())
+    } else {
+        Err(Code::FORBIDDEN)
+    }
+}
+fn param<'a>(params: &'a str, key: &str) -> Option<&'a str> {
+    params
+        .strip_prefix('?')
+        .unwrap_or(params)
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(k, v)| (k == key && !v.is_empty()).then_some(v))
+}
+fn managed(app: &str, vhost: &str, stream: &str) -> bool {
+    app == "rtp" && vhost == "__defaultVhost__" && stream.starts_with("wvp_")
 }
 pub async fn changed(
     State(a): State<App>,
     h: HeaderMap,
     Json(event): Json<Event>,
 ) -> Result<Json<Value>, Code> {
-    let key = std::env::var("WVP_HOOK_KEY").unwrap_or_default();
-    let node = std::env::var("WVP_HOOK_NODE").unwrap_or_default();
-    if !accepts(&h, &key, &node, &event) {
-        return Err(Code::FORBIDDEN);
-    }
-    if event.app == "rtp"
-        && event.vhost == "__defaultVhost__"
-        && event.schema == "rtmp"
-        && event.stream.starts_with("wvp_")
-    {
+    verify(&a, &h, &event.node)?;
+    if managed(&event.app, &event.vhost, &event.stream) && event.schema == "rtmp" {
         a.live.notify(&event.stream, event.regist).await;
     }
     Ok(Json(json!({"code":0})))
+}
+pub async fn play(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(event): Json<PlayEvent>,
+) -> Result<Json<Value>, Code> {
+    verify(&a, &h, &event.node)?;
+    if !managed(&event.app, &event.vhost, &event.stream) {
+        return Ok(Json(json!({"code":0,"msg":"success"})));
+    }
+    let allowed = match param(&event.params, "token") {
+        Some(tok) => a.live.authorize_play(&event.stream, tok, &event.id).await,
+        None => false,
+    };
+    if allowed {
+        Ok(Json(json!({"code":0,"msg":"success"})))
+    } else {
+        Ok(Json(json!({"code":401,"msg":"unauthorized"})))
+    }
+}
+pub async fn flow_report(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(event): Json<FlowEvent>,
+) -> Result<Json<Value>, Code> {
+    verify(&a, &h, &event.node)?;
+    if event.is_player
+        && !event.id.is_empty()
+        && managed(&event.app, &event.vhost, &event.stream)
+    {
+        a.live.detach_session(&event.stream, &event.id).await;
+    }
+    Ok(Json(json!({"code":0,"msg":"success"})))
+}
+pub async fn none_reader(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(event): Json<NoneReaderEvent>,
+) -> Result<Json<Value>, Code> {
+    verify(&a, &h, &event.node)?;
+    Ok(Json(json!({"code":0,"close":false})))
 }
 #[test]
 fn checks_independent_key_and_node() {
@@ -54,9 +137,17 @@ fn checks_independent_key_and_node() {
         regist: true,
     };
     let key = "a".repeat(32);
-    assert!(!accepts(&h, &key, "node", &event));
+    assert!(!accepts(&h, &key, "node", &event.node));
     h.insert("x-wvp-hook", key.parse().unwrap());
-    assert!(!accepts(&h, &key, "other", &event));
-    assert!(!accepts(&h, &"b".repeat(32), "node", &event));
-    assert!(accepts(&h, &key, "node", &event));
+    assert!(!accepts(&h, &key, "other", &event.node));
+    assert!(!accepts(&h, &"b".repeat(32), "node", &event.node));
+    assert!(accepts(&h, &key, "node", &event.node));
+}
+
+#[test]
+fn parses_play_token_from_zlm_params() {
+    assert_eq!(param("token=deadbeef", "token"), Some("deadbeef"));
+    assert_eq!(param("?foo=1&token=cafe01&bar=2", "token"), Some("cafe01"));
+    assert_eq!(param("foo=1&bar=2", "token"), None);
+    assert_eq!(param("token=", "token"), None);
 }

@@ -80,20 +80,24 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 
 先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264 的桌面浏览器为基线，静音播放。
 
-- 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体使用 UDP RTP/PS。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
-- 点击预览会在配置的节点申请动态端口，使用本次生成的独立流名。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应 UDP 端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，浏览器直连 ZLM 的 /rtp/{stream}.live.flv。此版本不修改节点配置或 Hook。
-- POST /api/v1/live-sessions 接收 channel_id，返回 lease。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，同通道复用源流，最后一个租约释放后宽限 10 秒再拆流。首次升级会为内置管理员添加 live:play。
-- 限制：仅在可信隔离网联调。管理端校验点播与续租权限，播放地址尚未接入 ZLM 单用户票据和踢流。知道地址的其他客户端可能在源流存续期间访问视频，不能依赖当前版本实现逐连接撤权。开启其他系统的 on_play 鉴权也可能导致预览被拒绝。服务异常退出后尚无对话恢复，RTP 回收失败需核查节点。
-- 验证：cargo test --locked live::tests 在回环地址模拟 SIP 和 ZLM 管理接口，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC、双浏览器观看与最后一路关闭后的端口回收。
+- 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体默认使用 UDP RTP/PS；可在 data/zlm.json 中设置 `"rtp_mode": "tcp_passive"` 切换为 GB/T 28181 TCP 被动收流（`TCP/RTP/AVP` + `a=setup:passive`），或设置 `"strict_ssrc": false` 关闭 ZLM 端口的严格 SSRC 过滤以兼容非标准摄像机。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
+- 点击预览会在配置的节点申请动态端口，使用本次生成的独立流名。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，并在续租就绪时为每个观看租约签发短期单次播放票据（`?token=...`），浏览器直连 ZLM 的 `/rtp/{stream}.live.flv?token=...`。此版本不会自动修改远端节点配置。
+- POST /api/v1/live-sessions 接收 channel_id，返回 lease；GET /api/v1/live-sessions 返回当前活跃源流与观看租约，POST /api/v1/live-sessions/{channel_id}/revoke 可按 viewer ID 单独断开指定观看者而不影响同通道其他观看者（对应顶部「活跃会话」弹窗）。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，同通道复用源流，最后一个租约释放后宽限 10 秒再拆流。首次升级会为内置管理员添加 live:play。
+- 活跃 SIP Dialog 关键元组持久化保存在 SQLite 的 `active_dialogs` 表中；控制服务异常退出并重启后，启动阶段（以及首次通过「SIP 设置」启动监听时）会自动扫描遗留的 `wvp_` 命名空间记录，向设备发送合法 `BYE`（UDP 支持短时重传）并调用 ZLM `closeRtpServer` 回收端口。
+- 限制：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；未部署 ZLM Hook 时浏览器仍可直连播放，但知道 URL 的其他客户端可能在源流存续期间访问视频。HLS 回退、音频播放、多用户管理与 PostgreSQL 尚未实现。
+- 验证：`cargo test --locked live::tests` 和 `cargo test --locked tests::hook_play_auth_and_session_revoke_routes` 在回环地址模拟 SIP 与 ZLM 管理/回调接口，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC、双浏览器观看撤权与重启后的端口和对话回收。
 
 ## 低延迟播放与云台
 
-单画面优先使用 WebRTC，多画面默认 WS-FLV，工具栏可切换。浏览器通过 POST /api/v1/live-sessions/{id}/webrtc 提交租约与视频 SDP，服务端固定使用当前流和 play 模式向 ZLM 协商，媒体由浏览器直连。初次协商或出图超过 6.5 秒会尝试 WS-FLV。需要 ZLM 开启 WebRTC，ICE 地址及端口须对浏览器可达。运行中的 WebRTC 断开后可手动重试。
+单画面优先使用 WebRTC，多画面默认 WS-FLV，工具栏可切换。浏览器通过 POST /api/v1/live-sessions/{id}/webrtc 提交租约与视频 SDP，服务端为该次协商签发独立单次 `play_token` 并固定使用当前流和 play 模式向 ZLM 协商（若 ZLM 返回会话 `id` 也会同步绑定到当前租约以便撤权踢断），媒体由浏览器直连。初次协商或出图超过 6.5 秒会尝试 WS-FLV。需要 ZLM 开启 WebRTC，ICE 地址及端口须对浏览器可达。运行中的 WebRTC 断开后可手动重试。
 
 选中正在播放的画面，展开「云台」。八方向、变焦及停止使用 SIP DeviceControl。前端在窗口失焦和切换控制对象时尝试停转，后端每次点动 350 ms 后排队发送停止，UDP 额外重发一次。返回 202 仅代表入队，无法保证物理设备已执行。请先在测试设备上确认停止行为。升级时为内置管理员一次性补充 sip:configure、ptz:control，云台接口同时校验 live:play、目标通道及当前观看租约。
 
-## 可选的 ZLM 回调
+## 可选的 ZLM 回调与逐连接撤权
 
-仅实现流注册状态通知。默认禁用。Rust 启动前设置 WVP_HOOK_NODE 为媒体节点 ID，WVP_HOOK_KEY 为独立的高熵随机密钥（至少 32 字节）。通过可信反向代理验证 ZLM 来源，覆盖外部传入的 X-WVP-Hook 头并写入该密钥，仅将 POST /hooks/zlm/on_stream_changed 转给回环管理端。禁止使用管理端会话或 ZLM API 密钥代替。没有部署该代理时保持禁用。
+支持 `on_stream_changed`、`on_play`、`on_flow_report` 与 `on_stream_none_reader` 四个回调。默认禁用。Rust 启动前设置 WVP_HOOK_NODE 为媒体节点 ID，WVP_HOOK_KEY 为独立的高熵随机密钥（至少 32 字节）。通过可信反向代理验证 ZLM 来源，覆盖外部传入的 X-WVP-Hook 头并写入该密钥，仅将 `/hooks/zlm/*` 转给回环管理端。禁止使用管理端会话或 ZLM API 密钥代替。没有部署该代理时保持禁用。
 
-仅处理当前流名、rtp 应用、__defaultVhost__ 和 rtmp 协议的通知。正向事件仍需 SIP 成功应答，注销通知触发查流复核。无回调时沿用轮询。没有自动改写远端 Hook，也未实现 on_play 逐连接授权。
+- `POST /hooks/zlm/on_stream_changed`：仅处理当前流名、rtp 应用、__defaultVhost__ 和 rtmp 协议的通知。正向事件仍需 SIP 成功应答，注销通知触发查流复核。无回调时沿用轮询。
+- `POST /hooks/zlm/on_play`：针对 `rtp/__defaultVhost__/wvp_*` 流校验并单次消费 `params` 中的 `token`，成功返回 `{"code":0}` 并把 ZLM 会话 `id` 绑定到对应观看租约，失败或重复使用返回 `{"code":401}`。当该观看者停止、退出登录、租约过期、权限被撤或被「活跃会话」单独断开时，服务端调用 ZLM `kick_session` 仅踢断其对应连接，同流其他观看者不受影响。
+- `POST /hooks/zlm/on_flow_report`：播放器断开时解除对应 ZLM 会话 `id` 绑定。
+- `POST /hooks/zlm/on_stream_none_reader`：返回 `{"code":0,"close":false}`，由 WVP 统一在 10 秒宽限后通过 SIP `BYE` 与 `closeRtpServer` 优雅拆流。

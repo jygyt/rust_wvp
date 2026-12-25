@@ -51,7 +51,7 @@ impl Presence {
         }
         if !first.starts_with("SIP/2.0 ")
             || !h.get("from")?.ends_with(&route.tag)
-            || !matches!(cseq, "1 INVITE" | "2 BYE")
+            || !(cseq == "1 INVITE" || cseq.ends_with(" BYE"))
         {
             return None;
         }
@@ -72,6 +72,17 @@ impl Presence {
         });
         None
     }
+}
+pub struct Snapshot {
+    pub call_id: String,
+    pub device_id: String,
+    pub channel_code: String,
+    pub from_header: String,
+    pub to_header: String,
+    pub remote_target: String,
+    pub peer_addr: String,
+    pub transport: String,
+    pub cseq: u32,
 }
 pub struct Dialog {
     state: Shared,
@@ -128,6 +139,88 @@ impl Dialog {
             ended: false,
         })
     }
+    pub fn snapshot(&self, established: bool) -> Snapshot {
+        Snapshot {
+            call_id: self.call.clone(),
+            device_id: self.device.clone(),
+            channel_code: self.channel.clone(),
+            from_header: self.from.clone(),
+            to_header: self.to.clone(),
+            remote_target: self.target.clone(),
+            peer_addr: self.peer.addr.to_string(),
+            transport: self.peer.protocol().to_owned(),
+            cseq: if established { 2 } else { 1 },
+        }
+    }
+    pub async fn recover_bye(shared: &Shared, record: &Snapshot) -> bool {
+        let Some((_, raw_tag)) = record.from_header.rsplit_once(";tag=") else {
+            return true;
+        };
+        let tag = format!(";tag={raw_tag}");
+        let (output, local, peer, mut rx) = {
+            let mut state = shared.write().await;
+            let Some((output, _, _, local)) = state.sender.clone() else {
+                return false;
+            };
+            let peer = if record.transport == "TCP" {
+                let Some(reg) = state
+                    .devices
+                    .get(&record.device_id)
+                    .and_then(Option::as_ref)
+                    .filter(|r| r.peer.connection.is_some() && r.online(Instant::now()))
+                else {
+                    return true;
+                };
+                reg.peer
+            } else {
+                let Ok(addr) = record.peer_addr.parse() else {
+                    return true;
+                };
+                Peer {
+                    addr,
+                    connection: None,
+                }
+            };
+            let (tx, rx) = mpsc::channel(8);
+            state.routes.insert(
+                record.call_id.clone(),
+                Route {
+                    peer,
+                    tx,
+                    tag,
+                },
+            );
+            (output, local, peer, rx)
+        };
+        let cseq = record.cseq.max(2);
+        let proto = peer.protocol();
+        let bye = format!(
+            "BYE {} SIP/2.0\r\nVia: SIP/2.0/{proto} {local};branch=z9hG4bK{}RECOVER;rport\r\nMax-Forwards: 70\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {cseq} BYE\r\nContent-Length: 0\r\n\r\n",
+            record.remote_target, record.call_id, record.from_header, record.to_header, record.call_id
+        );
+        let attempts: &[Duration] = if peer.connection.is_none() {
+            &[
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_millis(1500),
+            ]
+        } else {
+            &[Duration::from_secs(2)]
+        };
+        'retry: for wait in attempts {
+            if output.send((peer, bye.clone())).await.is_err() {
+                break;
+            }
+            let deadline = Instant::now() + *wait;
+            while let Ok(Some(r)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                if r.method == "BYE" && (r.code == 0 || r.code >= 200) {
+                    break 'retry;
+                }
+            }
+        }
+        shared.write().await.routes.remove(&record.call_id);
+        true
+    }
     pub async fn active(&self) -> bool {
         self.state
             .read()
@@ -176,9 +269,20 @@ impl Dialog {
         self.ack = Some(ack.clone());
         self.send(ack).await && ok
     }
-    pub async fn invite(&mut self, ip: std::net::Ipv4Addr, port: u16, ssrc: &str) -> bool {
+    pub async fn invite(
+        &mut self,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        ssrc: &str,
+        tcp_passive: bool,
+    ) -> bool {
+        let (proto, tcp_attrs) = if tcp_passive {
+            ("TCP/RTP/AVP", "a=setup:passive\r\na=connection:new\r\n")
+        } else {
+            ("RTP/AVP", "")
+        };
         let body = format!(
-            "v=0\r\no={} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny={ssrc}\r\n",
+            "v=0\r\no={} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} {proto} 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\n{tcp_attrs}y={ssrc}\r\n",
             self.platform
         );
         let request = self.request("INVITE", &body, ssrc, true);

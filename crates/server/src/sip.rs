@@ -3,7 +3,7 @@ mod catalog;
 mod dialog;
 pub mod ptz;
 pub mod settings;
-pub use dialog::Dialog;
+pub use dialog::{Dialog, Snapshot as DialogSnapshot};
 mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
 use serde::Deserialize;
@@ -153,21 +153,30 @@ struct Registrar {
     cfg: Config,
     db: SqlitePool,
     presence: Shared,
+    outbox: tokio::sync::mpsc::Receiver<(Peer, String)>,
     catalogs: HashMap<String, catalog::Batch>,
     challenges: HashMap<String, Challenge>,
     replies: HashMap<String, Cached>,
 }
 impl Registrar {
     async fn new(cfg: Config, db: SqlitePool, presence: Shared) -> Self {
+        let (sender, outbox) = tokio::sync::mpsc::channel(512);
         {
             let mut state = presence.write().await;
             state.listening = Some((cfg.listen, cfg.tcp));
             state.devices = cfg.passwords.keys().map(|k| (k.clone(), None)).collect();
+            state.sender = Some((
+                sender,
+                cfg.platform_id.clone(),
+                cfg.realm.clone(),
+                cfg.listen.to_string(),
+            ));
         }
         Self {
             cfg,
             db,
             presence,
+            outbox,
             catalogs: HashMap::new(),
             challenges: HashMap::new(),
             replies: HashMap::new(),
