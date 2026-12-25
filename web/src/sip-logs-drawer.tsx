@@ -282,7 +282,7 @@ export function SipLogsDrawer({
             </div>
             <div>
               <span>声明通道数</span>
-              <strong className="num">
+              <strong className="mono">
                 {device.max_channels && device.max_channels > 0
                   ? device.max_channels
                   : "—"}

@@ -104,6 +104,7 @@
   }
 
   .live aside input {
+    --input-pl: 32px;
     margin: 0;
     padding-left: 32px;
     height: var(--control-h);

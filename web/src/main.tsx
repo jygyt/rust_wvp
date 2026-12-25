@@ -989,38 +989,49 @@ function Devices({
         </button>
 
         <div className="bar-right">
-          {canSip && (
-            <SipSettings
-              devices={rows ?? []}
-              reload={load}
-              openSignal={sipSignal}
-              triggerVariant="ghost"
-              triggerSize="sm"
-            />
-          )}
-          {canPlay && (
-            <LiveSessions
-              channels={channels}
-              openSignal={sessionsSignal}
-              triggerVariant="ghost"
-              triggerSize="sm"
-            />
-          )}
-          {canPlay && (
-            <Button
-              size="sm"
-              variant="ghost"
-              title="管理免登录通道分享链接"
-              onClick={() => {
-                setShareChannelId(undefined);
-                setShareOpen(true);
-              }}
-            >
-              <Link2 size={14} />
-              <span className="hidden xl:inline">分享</span>
-            </Button>
-          )}
-          <span className="bar-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="icon-btn bar-mobile-search"
+            aria-label="全局搜索与快捷操作"
+            title="全局搜索与快捷跳转 (Ctrl/⌘ K)"
+            onClick={() => setCmdkOpen(true)}
+          >
+            <Search size={15} />
+          </button>
+          <div className="bar-desktop-tools">
+            {canSip && (
+              <SipSettings
+                devices={rows ?? []}
+                reload={load}
+                openSignal={sipSignal}
+                triggerVariant="ghost"
+                triggerSize="sm"
+              />
+            )}
+            {canPlay && (
+              <LiveSessions
+                channels={channels}
+                openSignal={sessionsSignal}
+                triggerVariant="ghost"
+                triggerSize="sm"
+              />
+            )}
+            {canPlay && (
+              <Button
+                size="sm"
+                variant="ghost"
+                title="管理免登录通道分享链接"
+                onClick={() => {
+                  setShareChannelId(undefined);
+                  setShareOpen(true);
+                }}
+              >
+                <Link2 size={14} />
+                <span className="hidden xl:inline">分享</span>
+              </Button>
+            )}
+            <span className="bar-divider" aria-hidden="true" />
+          </div>
           <Button
             size="sm"
             variant={aiOpen ? "default" : "outline"}
@@ -1032,7 +1043,7 @@ function Devices({
           </Button>
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn bar-help-btn"
             aria-label="快捷键帮助"
             title="键盘快捷键 (?)"
             onClick={() => setHelpOpen((v) => !v)}

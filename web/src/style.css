@@ -357,6 +357,17 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
+    flex-shrink: 0;
+  }
+
+  .bar-desktop-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .bar-mobile-search {
+    display: none;
   }
 
   .bar-crumb {
@@ -3092,6 +3103,20 @@
     }
   }
 
+  @media (max-width: 760px) {
+    .bar-desktop-tools {
+      display: none;
+    }
+
+    .bar-search {
+      display: none;
+    }
+
+    .bar-mobile-search {
+      display: inline-flex;
+    }
+  }
+
   @media (max-width: 640px) {
     .bar {
       padding-inline: var(--space-2);
@@ -3099,11 +3124,8 @@
     }
 
     .brand-sub,
-    .brand i {
-      display: none;
-    }
-
-    .bar-search {
+    .brand i,
+    .bar-help-btn {
       display: none;
     }
 
