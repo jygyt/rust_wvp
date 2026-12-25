@@ -364,6 +364,41 @@ impl Media {
         .await
         .is_some()
     }
+    pub async fn start_send_rtp(
+        &self,
+        stream: &str,
+        ssrc: &str,
+        dst_url: &str,
+        dst_port: u16,
+        is_udp: bool,
+        src_port: Option<u16>,
+    ) -> Option<u16> {
+        let port = dst_port.to_string();
+        let udp = if is_udp { "1" } else { "0" };
+        let sp = src_port.unwrap_or(0).to_string();
+        let json = self
+            .call(
+                "startSendRtp",
+                &[
+                    ("vhost", "__defaultVhost__"),
+                    ("app", "rtp"),
+                    ("stream", stream),
+                    ("ssrc", ssrc),
+                    ("dst_url", dst_url),
+                    ("dst_port", &port),
+                    ("is_udp", udp),
+                    ("src_port", &sp),
+                ],
+            )
+            .await?;
+        let local_port = json["local_port"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p > 0)
+            .or(src_port)
+            .unwrap_or(30000);
+        Some(local_port)
+    }
     pub async fn start_record(&self, stream: &str, max_second: u32) -> bool {
         let secs = max_second.clamp(10, 3600).to_string();
         self.call(
@@ -991,6 +1026,35 @@ mod tests {
         let list = node.get_media_list().await.unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(node.list_rtp_server().await, Some(1));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn t11_zlm_start_send_rtp_supports_fixed_gatekeeper_src_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let app = Router::new().route(
+            "/index/api/startSendRtp",
+            post(move |body: String| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(body).await.unwrap();
+                    Json(json!({"code":0,"local_port":31004}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr);
+        let port = node
+            .start_send_rtp("wvp_live_1", "0200001234", "127.0.0.1", 40000, true, Some(31004))
+            .await;
+        assert_eq!(port, Some(31004));
+        let form = rx.recv().await.unwrap();
+        assert!(form.contains("stream=wvp_live_1"), "{form}");
+        assert!(form.contains("ssrc=0200001234"), "{form}");
+        assert!(form.contains("dst_port=40000"), "{form}");
+        assert!(form.contains("src_port=31004"), "{form}");
         task.abort();
     }
 }

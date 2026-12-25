@@ -1,6 +1,7 @@
 mod alarm;
 mod audit;
 mod auth;
+mod cascade;
 mod cloud_record;
 mod hook;
 mod live;
@@ -38,6 +39,7 @@ struct App {
     cloud_record: cloud_record::CloudRecordPool,
     streams: stream::StreamPool,
     alarms: alarm::AlarmPool,
+    cascade: cascade::CascadePool,
     talk: talk::TalkPool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
@@ -134,6 +136,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         cloud_record: Default::default(),
         streams: Default::default(),
         alarms,
+        cascade: Default::default(),
         talk: Default::default(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
@@ -967,6 +970,39 @@ fn router(a: App) -> Router {
             post(media_pool::apply_config),
         )
         .route("/api/v1/media/resolve", get(media_pool::resolve_route))
+        .route(
+            "/api/v1/cascade/platforms",
+            get(cascade::list_platforms).post(cascade::create_platform),
+        )
+        .route(
+            "/api/v1/cascade/platforms/{id}/update",
+            post(cascade::update_platform),
+        )
+        .route(
+            "/api/v1/cascade/platforms/{id}/delete",
+            post(cascade::delete_platform),
+        )
+        .route(
+            "/api/v1/cascade/platforms/{id}/reconnect",
+            post(cascade::reconnect_platform),
+        )
+        .route(
+            "/api/v1/cascade/platforms/{id}/push-catalog",
+            post(cascade::push_catalog),
+        )
+        .route(
+            "/api/v1/cascade/platforms/{id}/channels",
+            get(cascade::list_platform_channels).post(cascade::save_platform_channels),
+        )
+        .route(
+            "/api/v1/cascade/platforms/{id}/channels/{channel_id}/delete",
+            post(cascade::delete_platform_channel),
+        )
+        .route("/api/v1/cascade/sessions", get(cascade::list_sessions))
+        .route(
+            "/api/v1/cascade/sessions/{id}/stop",
+            post(cascade::stop_session),
+        )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/channels", get(channels).post(add_channel))
@@ -1017,6 +1053,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .media
         .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))
         .await;
+    app.cascade.start_all(&app).await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
     if let Err(e) = sip::start(app.db.clone(), app.presence.clone()).await {
         eprintln!("SIP disabled: {e}")

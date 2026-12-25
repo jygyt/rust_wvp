@@ -194,14 +194,25 @@ impl Pool {
         profile: Profile,
         reason: &str,
     ) -> Option<String> {
+        self.pin_source_media(channel, profile, reason)
+            .await
+            .map(|(s, _)| s)
+    }
+    pub async fn pin_source_media(
+        &self,
+        channel: &str,
+        profile: Profile,
+        reason: &str,
+    ) -> Option<(String, Media)> {
         let mut all = self.0.lock().await;
         let src = all.get_mut(&(channel.to_owned(), profile))?;
         if !matches!(src.phase, "starting" | "ready") {
             return None;
         }
+        let media = src.media.clone()?;
         src.pinned.insert(reason.to_owned());
         src.empty_since = None;
-        Some(src.stream.clone())
+        Some((src.stream.clone(), media))
     }
     pub async fn unpin_source(&self, channel: &str, profile: Profile, reason: &str) {
         if let Some(src) = self.0.lock().await.get_mut(&(channel.to_owned(), profile)) {

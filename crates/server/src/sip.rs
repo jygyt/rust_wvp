@@ -333,6 +333,55 @@ impl Presence {
             _ => "offline",
         }
     }
+    #[cfg(test)]
+    pub fn seed_udp_device_for_test(
+        &mut self,
+        device_id: &str,
+        dev_addr: std::net::SocketAddr,
+        local_addr: std::net::SocketAddr,
+        platform_id: &str,
+        realm: &str,
+        out_tx: tokio::sync::mpsc::Sender<(std::net::SocketAddr, String)>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Peer, String)>(64);
+        tokio::spawn(async move {
+            while let Some((peer, pkt)) = rx.recv().await {
+                if out_tx.send((peer.addr, pkt)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.sender = Some((
+            tx,
+            platform_id.to_owned(),
+            realm.to_owned(),
+            local_addr.to_string(),
+        ));
+        let now = Instant::now();
+        self.devices.insert(
+            device_id.to_owned(),
+            Some(Registration {
+                peer: Peer {
+                    addr: dev_addr,
+                    connection: None,
+                },
+                expires: now + Duration::from_secs(3600),
+                seen: now,
+                last_message: None,
+            }),
+        );
+    }
+    #[cfg(test)]
+    pub fn deliver_response_for_test(&self, packet: &str) {
+        let peers: Vec<Peer> = self
+            .devices
+            .values()
+            .filter_map(|r| r.as_ref().map(|reg| reg.peer))
+            .collect();
+        for peer in peers {
+            let _ = self.route(peer, packet.as_bytes());
+        }
+    }
 }
 pub type Shared = Arc<RwLock<Presence>>;
 pub async fn start(db: SqlitePool, presence: Shared) -> std::io::Result<()> {

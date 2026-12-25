@@ -317,3 +317,41 @@ CREATE TABLE IF NOT EXISTS network_routes(
   cascade_ip TEXT NOT NULL DEFAULT '',
   UNIQUE(node_id, zone)
 );
+CREATE TABLE IF NOT EXISTS cascade_platforms(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  server_id TEXT NOT NULL,
+  server_domain TEXT NOT NULL,
+  server_ip TEXT NOT NULL,
+  server_port INTEGER NOT NULL,
+  local_id TEXT NOT NULL,
+  local_domain TEXT NOT NULL,
+  username TEXT NOT NULL DEFAULT '',
+  password TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'UDP',
+  expires INTEGER NOT NULL DEFAULT 3600,
+  keepalive_interval INTEGER NOT NULL DEFAULT 60,
+  charset TEXT NOT NULL DEFAULT 'UTF-8',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  gatekeeper_mode INTEGER NOT NULL DEFAULT 0,
+  gatekeeper_ip TEXT NOT NULL DEFAULT '',
+  gatekeeper_port_min INTEGER NOT NULL DEFAULT 31000,
+  gatekeeper_port_max INTEGER NOT NULL DEFAULT 31100,
+  status TEXT NOT NULL DEFAULT 'offline',
+  last_register INTEGER,
+  last_keepalive INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS cascade_channels(
+  id TEXT PRIMARY KEY,
+  platform_id TEXT NOT NULL REFERENCES cascade_platforms(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+  mapped_code TEXT NOT NULL,
+  mapped_name TEXT NOT NULL DEFAULT '',
+  parent_group TEXT NOT NULL DEFAULT '',
+  civil_code TEXT NOT NULL DEFAULT '',
+  UNIQUE(platform_id, mapped_code),
+  UNIQUE(platform_id, channel_id)
+);

@@ -12,6 +12,7 @@ import { Streams } from "./streams";
 import { Alarms } from "./alarms";
 import { OfflineMap } from "./map";
 import { MediaNodes } from "./media-nodes";
+import { Cascade } from "./cascade";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -377,6 +378,7 @@ function Devices({
     needChannels =
       tab === "catalog" ||
       tab === "streams" ||
+      tab === "cascade" ||
       tab === "live" ||
       tab === "records" ||
       tab === "access",
@@ -546,7 +548,9 @@ function Devices({
                               ? "电子地图"
                               : tab === "media"
                                 ? "媒体节点"
-                                : "国标设备"}
+                                : tab === "cascade"
+                                  ? "国标级联"
+                                  : "国标设备"}
           </h1>
           <div className="flex flex-wrap gap-2 justify-end">
             {canPlay && (
@@ -624,6 +628,12 @@ function Devices({
             onClick={() => view("media")}
           >
             媒体节点
+          </button>
+          <button
+            aria-pressed={tab === "cascade"}
+            onClick={() => view("cascade")}
+          >
+            国标级联
           </button>
           {canPlay && (
             <button
@@ -708,6 +718,8 @@ function Devices({
               canPtz={canPtz}
             />
           </>
+        ) : tab === "cascade" ? (
+          <Cascade canAdd={canAdd} channels={channels} />
         ) : tab === "media" ? (
           <MediaNodes canAdd={canAdd} />
         ) : tab === "alarms" ? (

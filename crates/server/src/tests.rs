@@ -3497,3 +3497,522 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
 
     srv_a.abort();
 }
+
+#[tokio::test]
+async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekeeper_and_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t11.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
+
+    // 1. Seed a downstream device + channel + online simulated downstream SIP UDP endpoint.
+    let dev_id = "34020000001320000001";
+    let ch_code = "34020000001320000101";
+    let ch_id = "ch-cas-1";
+    sqlx::query("INSERT INTO devices(id,name) VALUES(?,?)")
+        .bind(dev_id)
+        .bind("南门高清球机")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,status,revision) VALUES(?,?,?,?,?,'340200','ON',1)",
+    )
+    .bind(ch_id)
+    .bind(dev_id)
+    .bind(ch_code)
+    .bind("南门入口1号")
+    .bind(dev_id)
+    .execute(&a.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,status,revision) VALUES('ch-cas-2',?,'34020000001320000102','南门入口2号',?,'340200','ON',1)",
+    )
+    .bind(dev_id)
+    .bind(dev_id)
+    .execute(&a.db)
+    .await
+    .unwrap();
+
+    // Wire a simulated downstream SIP loopback device so we can observe forwarded PTZ & Playback INFO!
+    let dev_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dev_addr = dev_sock.local_addr().unwrap();
+    let sip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sip_addr = sip_sock.local_addr().unwrap();
+    let (down_ptz_tx, mut down_ptz_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (down_info_tx, mut down_info_rx) = tokio::sync::mpsc::channel::<String>(8);
+
+    // Seed downstream device presence + outbox pump on sip_sock -> dev_sock.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<(std::net::SocketAddr, String)>(32);
+    a.presence
+        .write()
+        .await
+        .seed_udp_device_for_test(
+            dev_id,
+            dev_addr,
+            sip_addr,
+            "34020000002000000001",
+            "3402000000",
+            out_tx,
+        );
+    let sip_sock = std::sync::Arc::new(sip_sock);
+    let sip_sock_tx = sip_sock.clone();
+    let pump_tx = tokio::spawn(async move {
+        while let Some((addr, pkt)) = out_rx.recv().await {
+            let _ = sip_sock_tx.send_to(pkt.as_bytes(), addr).await;
+        }
+    });
+    let pres_rx = a.presence.clone();
+    let sip_sock_rx = sip_sock.clone();
+    let pump_rx = tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        while let Ok((n, _)) = sip_sock_rx.recv_from(&mut buf).await {
+            if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                pres_rx.write().await.deliver_response_for_test(text);
+            }
+        }
+    });
+    // Simulated downstream camera replying 200 OK to Playback INVITE and capturing PTZ & INFO!
+    let dev_task = tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        while let Ok((n, from)) = dev_sock.recv_from(&mut buf).await {
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = text.lines().next().unwrap_or("");
+            let hdr = |name: &str| -> String {
+                text.lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default()
+            };
+            if first.starts_with("MESSAGE ") && text.contains("<PTZCmd>") {
+                let _ = down_ptz_tx.send(text.clone()).await;
+                let ok = format!(
+                    "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=cam1\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                );
+                let _ = dev_sock.send_to(ok.as_bytes(), from).await;
+            } else if first.starts_with("INVITE ") {
+                let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Playback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 40100 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n";
+                let ok = format!(
+                    "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=campb\r\nCall-ID: {}\r\nCSeq: {}\r\nContact: <sip:{dev_id}@{dev_addr}>\r\nContent-Type: APPLICATION/SDP\r\nContent-Length: {}\r\n\r\n{sdp}",
+                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq"), sdp.len()
+                );
+                let _ = dev_sock.send_to(ok.as_bytes(), from).await;
+            } else if first.starts_with("INFO ") {
+                let _ = down_info_tx.send(text.clone()).await;
+                let ok = format!(
+                    "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                );
+                let _ = dev_sock.send_to(ok.as_bytes(), from).await;
+            } else if first.starts_with("BYE ") {
+                let ok = format!(
+                    "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                );
+                let _ = dev_sock.send_to(ok.as_bytes(), from).await;
+            }
+        }
+    });
+
+    // 2. Mock ZLM tracking startSendRtp / stopSendRtp / openRtpServer / closeRtpServer.
+    let zlm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(zlm_listener.local_addr().unwrap());
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel::<(String, String)>(32);
+    let mock_zlm = Router::new().route(
+        "/index/api/{method}",
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                let zlm_tx = zlm_tx.clone();
+                async move {
+                    let _ = zlm_tx.send((method.clone(), body)).await;
+                    Json(match method.as_str() {
+                        "openRtpServer" => json!({"code":0,"port":32010}),
+                        "startSendRtp" => json!({"code":0,"local_port":31002}),
+                        "stopSendRtp" | "closeRtpServer" => json!({"code":0}),
+                        "isMediaOnline" => json!({"code":0,"online":true}),
+                        _ => json!({"code":0}),
+                    })
+                }
+            },
+        ),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(zlm_listener, mock_zlm).await.unwrap() });
+    a.cascade.configure_for_test(media.clone()).await;
+
+    // Seed an active local live source for ch-cas-1 -> BOTH parent platforms must REUSE this exact stream!
+    let (_local_lease, local_stream) = a
+        .live
+        .seed_ready_for_test(ch_id, &admin_tok, "admin", media.clone())
+        .await;
+
+    // 3. Spin up TWO simulated parent platforms (Parent 1 normal UDP, Parent 2 gatekeeper mode with fixed port range).
+    let p1_sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let p1_addr = p1_sock.local_addr().unwrap();
+    let p2_sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let p2_addr = p2_sock.local_addr().unwrap();
+
+    // Helper: spawn a simulated parent SIP server that challenges REGISTER with 401 Digest, accepts valid MD5 -> 200 OK,
+    // and forwards received requests/responses to a test inbox channel.
+    let spawn_parent = |sock: std::sync::Arc<tokio::net::UdpSocket>,
+                        realm: &'static str,
+                        expected_pass: &'static str| {
+        let (inbox_tx, inbox_rx) = tokio::sync::mpsc::channel::<(std::net::SocketAddr, String)>(32);
+        let reg_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reg_count_srv = reg_count.clone();
+        let peer_holder = std::sync::Arc::new(tokio::sync::Mutex::new(None::<std::net::SocketAddr>));
+        let peer_srv = peer_holder.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                *peer_srv.lock().await = Some(from);
+                let first = text.lines().next().unwrap_or("");
+                let hdr = |name: &str| -> String {
+                    text.lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default()
+                };
+                if first.starts_with("REGISTER ") {
+                    let auth = hdr("Authorization");
+                    if auth.is_empty() {
+                        let resp = format!(
+                            "SIP/2.0 401 Unauthorized\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=p401\r\nCall-ID: {}\r\nCSeq: {}\r\nWWW-Authenticate: Digest realm=\"{realm}\", nonce=\"parentnonce123\", algorithm=MD5\r\nContent-Length: 0\r\n\r\n",
+                            hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                        );
+                        let _ = sock.send_to(resp.as_bytes(), from).await;
+                    } else if let Ok(mut parsed) = digest_auth::AuthorizationHeader::parse(&auth) {
+                        let uri = first.split_whitespace().nth(1).unwrap_or("");
+                        let uname = parsed.username.clone();
+                        let mut ctx = digest_auth::AuthContext::new(&uname, expected_pass, uri);
+                        ctx.method = digest_auth::HttpMethod("REGISTER".into());
+                        let got = parsed.response.clone();
+                        parsed.digest(&ctx);
+                        if got == parsed.response {
+                            reg_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let resp = format!(
+                                "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=p200\r\nCall-ID: {}\r\nCSeq: {}\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n",
+                                hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                            );
+                            let _ = sock.send_to(resp.as_bytes(), from).await;
+                            let _ = inbox_tx.send((from, text)).await;
+                        }
+                    }
+                } else if first.starts_with("MESSAGE ") || first.starts_with("NOTIFY ") {
+                    let resp = format!(
+                        "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=pmok\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                        hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                    );
+                    let _ = sock.send_to(resp.as_bytes(), from).await;
+                    let _ = inbox_tx.send((from, text)).await;
+                } else {
+                    let _ = inbox_tx.send((from, text)).await;
+                }
+            }
+        });
+        (inbox_rx, reg_count, peer_holder, task)
+    };
+
+    let (mut p1_rx, p1_regs, p1_peer, p1_task) = spawn_parent(p1_sock.clone(), "1100000000", "parent1-pass");
+    let (mut p2_rx, p2_regs, p2_peer, p2_task) = spawn_parent(p2_sock.clone(), "3100000000", "parent2-pass");
+
+    // 4. Create BOTH parent platforms via REST API (Parent 2 uses Gatekeeper mode!).
+    let r1 = call(
+        &a,
+        "cascade/platforms",
+        &admin,
+        Some(json!({
+            "id": "plat-bj",
+            "name": "北京总平台",
+            "server_id": "11000000002000000001",
+            "server_domain": "1100000000",
+            "server_ip": "127.0.0.1",
+            "server_port": p1_addr.port(),
+            "local_id": "34020000002000000001",
+            "local_domain": "3402000000",
+            "password": "parent1-pass",
+            "transport": "UDP",
+            "keepalive_interval": 30,
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(r1.status(), 201);
+
+    let r2 = call(
+        &a,
+        "cascade/platforms",
+        &admin,
+        Some(json!({
+            "id": "plat-sh",
+            "name": "上海网闸上级",
+            "server_id": "31000000002000000001",
+            "server_domain": "3100000000",
+            "server_ip": "127.0.0.1",
+            "server_port": p2_addr.port(),
+            "local_id": "34020000002000000002",
+            "local_domain": "3402000000",
+            "password": "parent2-pass",
+            "transport": "UDP",
+            "keepalive_interval": 30,
+            "gatekeeper_mode": true,
+            "gatekeeper_ip": "192.168.88.10",
+            "gatekeeper_port_min": 31000,
+            "gatekeeper_port_max": 31010,
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(r2.status(), 201);
+
+    // Wait for both platforms to register successfully!
+    for _ in 0..30 {
+        if p1_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            && p2_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(p1_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1, "parent 1 must register");
+    assert!(p2_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1, "parent 2 must register");
+
+    // Verify Parent 2 REGISTER used gatekeeper_ip in Contact!
+    let mut saw_gk_reg = false;
+    while let Ok((_, msg)) = p2_rx.try_recv() {
+        if msg.starts_with("REGISTER ") && msg.contains("192.168.88.10") {
+            saw_gk_reg = true;
+        }
+    }
+    assert!(saw_gk_reg, "gatekeeper platform REGISTER must rewrite Contact/Via IP");
+
+    // 5. Map the SAME internal channel ch-cas-1 to DIFFERENT 20-digit GB codes on Parent 1 vs Parent 2!
+    let code_p1 = "11000000001320007701";
+    let code_p2 = "31000000001320008801";
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms/plat-bj/channels",
+            &admin,
+            Some(json!({"items":[
+                {"channel_id": ch_id, "mapped_code": code_p1, "mapped_name": "北京南门1号", "civil_code": "110000"}
+            ]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    // Duplicate mapped_code on the SAME platform must return 409 Conflict!
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms/plat-bj/channels",
+            &admin,
+            Some(json!({"items":[
+                {"channel_id": ch_id, "mapped_code": code_p1, "mapped_name": "A"},
+                {"channel_id": "ch-cas-2", "mapped_code": code_p1, "mapped_name": "B"}
+            ]})),
+        )
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms/plat-sh/channels",
+            &admin,
+            Some(json!({"items":[
+                {"channel_id": ch_id, "mapped_code": code_p2, "mapped_name": "上海南门1号", "civil_code": "310000"}
+            ]})),
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // 6. Parent 1 sends Catalog query -> receives mapped code_p1!
+    let w1 = p1_peer.lock().await.unwrap();
+    let w2 = p2_peer.lock().await.unwrap();
+    while p1_rx.try_recv().is_ok() {}
+    let cat_body = "<?xml version=\"1.0\"?>\r\n<Query><CmdType>Catalog</CmdType><SN>501</SN><DeviceID>34020000002000000001</DeviceID></Query>";
+    let cat_req = format!(
+        "MESSAGE sip:34020000002000000001@{w1} SIP/2.0\r\nVia: SIP/2.0/UDP {p1_addr};branch=z9hG4bKcat1\r\nFrom: <sip:11000000002000000001@1100000000>;tag=p1c\r\nTo: <sip:34020000002000000001@3402000000>\r\nCall-ID: cat-1@p1\r\nCSeq: 1 MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n{cat_body}",
+        cat_body.len()
+    );
+    p1_sock.send_to(cat_req.as_bytes(), w1).await.unwrap();
+    let mut got_cat = false;
+    for _ in 0..8 {
+        if let Ok(Some((_, msg))) = tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
+            && msg.contains("<CmdType>Catalog</CmdType>")
+            && msg.contains(code_p1)
+        {
+            got_cat = true;
+            break;
+        }
+    }
+    assert!(got_cat, "parent 1 must receive Catalog with its mapped_code");
+
+    // 7. BOTH Parent 1 and Parent 2 send Live INVITE using their own mapped_code -> BOTH reuse local_stream via startSendRtp!
+    while zlm_rx.try_recv().is_ok() {}
+    let send_invite = |sock: std::sync::Arc<tokio::net::UdpSocket>,
+                       from_addr: std::net::SocketAddr,
+                       worker_addr: std::net::SocketAddr,
+                       server_id: &str,
+                       server_domain: &str,
+                       mapped_code: &str,
+                       call_id: &str,
+                       ssrc: &str,
+                       dst_port: u16,
+                       session_name: &str,
+                       t_line: &str| {
+        let sdp = format!(
+            "v=0\r\no={mapped_code} 0 0 IN IP4 127.0.0.1\r\ns={session_name}\r\nc=IN IP4 127.0.0.1\r\nt={t_line}\r\nm=video {dst_port} RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny={ssrc}\r\n"
+        );
+        let pkt = format!(
+            "INVITE sip:{mapped_code}@{worker_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {from_addr};branch=z9hG4bK{call_id}\r\nFrom: <sip:{server_id}@{server_domain}>;tag=ft-{call_id}\r\nTo: <sip:{mapped_code}@{server_domain}>\r\nCall-ID: {call_id}\r\nCSeq: 1 INVITE\r\nContact: <sip:{server_id}@{from_addr}>\r\nContent-Type: APPLICATION/SDP\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+        async move { sock.send_to(pkt.as_bytes(), worker_addr).await.unwrap(); }
+    };
+
+    send_invite(p1_sock.clone(), p1_addr, w1, "11000000002000000001", "1100000000", code_p1, "live-p1", "0100000001", 41000, "Play", "0 0").await;
+    send_invite(p2_sock.clone(), p2_addr, w2, "31000000002000000001", "3100000000", code_p2, "live-p2", "0200000002", 42000, "Play", "0 0").await;
+
+    let mut p1_200 = String::new();
+    for _ in 0..8 {
+        if let Ok(Some((_, m))) = tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
+            && m.starts_with("SIP/2.0 200")
+        {
+            p1_200 = m;
+            break;
+        }
+    }
+    assert!(p1_200.contains("y=0100000001"), "{p1_200}");
+
+    let mut p2_200 = String::new();
+    for _ in 0..8 {
+        if let Ok(Some((_, m))) = tokio::time::timeout(std::time::Duration::from_secs(2), p2_rx.recv()).await
+            && m.starts_with("SIP/2.0 200")
+        {
+            p2_200 = m;
+            break;
+        }
+    }
+    // Gatekeeper mode must rewrite SDP c=IN IP4 to gatekeeper_ip!
+    assert!(p2_200.contains("c=IN IP4 192.168.88.10"), "{p2_200}");
+
+    // Confirm ZLM startSendRtp was called twice on the EXACT SAME local_stream, and Parent 2 passed fixed src_port in [31000,31010]!
+    let mut send_calls = Vec::new();
+    for _ in 0..4 {
+        if let Ok(Some((m, body))) = tokio::time::timeout(std::time::Duration::from_millis(500), zlm_rx.recv()).await
+            && m == "startSendRtp"
+        {
+            send_calls.push(body);
+        }
+    }
+    assert_eq!(send_calls.len(), 2, "{send_calls:?}");
+    assert!(send_calls.iter().all(|b| b.contains(&format!("stream={local_stream}"))), "{send_calls:?}");
+    assert!(send_calls.iter().any(|b| b.contains("src_port=3100")), "gatekeeper must pass fixed src_port: {send_calls:?}");
+
+    // Parent 1 sends BYE -> stops ONLY Parent 1's push, Parent 2 remains active & local source remains pinned!
+    let bye1 = format!(
+        "BYE sip:{code_p1}@{w1} SIP/2.0\r\nVia: SIP/2.0/UDP {p1_addr};branch=z9hG4bKbye1\r\nFrom: <sip:11000000002000000001@1100000000>;tag=ft-live-p1\r\nTo: <sip:{code_p1}@1100000000>;tag=wvp\r\nCall-ID: live-p1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+    );
+    p1_sock.send_to(bye1.as_bytes(), w1).await.unwrap();
+    let (m_stop, b_stop) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m_stop, "stopSendRtp");
+    assert!(b_stop.contains("ssrc=0100000001"), "{b_stop}");
+    assert!(a.live.is_pinned_for_test(ch_id, live::Profile::Main).await, "Parent 2 pin must keep local source alive!");
+
+    // 8. Parent 1 sends Playback INVITE + SIP INFO (MANSRTSP Scale: 2.0) -> forwarded to downstream camera!
+    send_invite(p1_sock.clone(), p1_addr, w1, "11000000002000000001", "1100000000", code_p1, "pb-p1", "1100000009", 43000, "Playback", "1766620800 1766624400").await;
+    let mut pb_200 = false;
+    for _ in 0..8 {
+        if let Ok(Some((_, m))) = tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
+            && m.starts_with("SIP/2.0 200")
+            && m.contains("s=Playback")
+        {
+            pb_200 = true;
+            break;
+        }
+    }
+    assert!(pb_200, "parent playback INVITE must succeed");
+
+    let mansrtsp = "PLAY MANSRTSP/1.0\r\nCSeq: 2\r\nScale: 2.0\r\nRange: npt=60-\r\n\r\n";
+    let info_pkt = format!(
+        "INFO sip:{code_p1}@{w1} SIP/2.0\r\nVia: SIP/2.0/UDP {p1_addr};branch=z9hG4bKinfo1\r\nFrom: <sip:11000000002000000001@1100000000>;tag=ft-pb-p1\r\nTo: <sip:{code_p1}@1100000000>;tag=wvp\r\nCall-ID: pb-p1\r\nCSeq: 2 INFO\r\nContent-Type: Application/MANSRTSP\r\nContent-Length: {}\r\n\r\n{mansrtsp}",
+        mansrtsp.len()
+    );
+    p1_sock.send_to(info_pkt.as_bytes(), w1).await.unwrap();
+    let down_info = tokio::time::timeout(std::time::Duration::from_secs(2), down_info_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(down_info.contains("Scale: 2.0") && down_info.contains("Range: npt=60-"), "{down_info}");
+
+    // 9. Parent 1 sends PTZ DeviceControl -> forwarded to downstream camera with local ch_code!
+    let ptz_xml = format!(
+        "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceControl</CmdType><SN>901</SN><DeviceID>{code_p1}</DeviceID><PTZCmd>A50F0101200000D6</PTZCmd></Control>"
+    );
+    let ptz_pkt = format!(
+        "MESSAGE sip:34020000002000000001@{w1} SIP/2.0\r\nVia: SIP/2.0/UDP {p1_addr};branch=z9hG4bKptz1\r\nFrom: <sip:11000000002000000001@1100000000>;tag=p1ptz\r\nTo: <sip:34020000002000000001@3402000000>\r\nCall-ID: ptz-1@p1\r\nCSeq: 1 MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n{ptz_xml}",
+        ptz_xml.len()
+    );
+    p1_sock.send_to(ptz_pkt.as_bytes(), w1).await.unwrap();
+    let down_ptz = tokio::time::timeout(std::time::Duration::from_secs(2), down_ptz_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(down_ptz.contains("A50F0101200000D6") && down_ptz.contains(ch_code), "{down_ptz}");
+
+    // 10. Reconnect recovery: trigger reconnect -> re-registers and stays online.
+    let before_regs = p1_regs.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        call(&a, "cascade/platforms/plat-bj/reconnect", &admin, Some(json!({})))
+            .await
+            .status(),
+        202
+    );
+    for _ in 0..30 {
+        if p1_regs.load(std::sync::atomic::Ordering::SeqCst) > before_regs {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(p1_regs.load(std::sync::atomic::Ordering::SeqCst) > before_regs);
+
+    // Cleanup spawned tasks cleanly.
+    a.cascade.shutdown_all().await;
+    p1_task.abort();
+    p2_task.abort();
+    dev_task.abort();
+    pump_tx.abort();
+    pump_rx.abort();
+    zlm_srv.abort();
+}

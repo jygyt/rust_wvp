@@ -120,6 +120,33 @@ fn message(sender: &Signaling, peer: Peer, channel: &str, command: &str) -> Stri
     );
     xml_message(sender, peer, channel, sn, &body)
 }
+
+pub async fn forward_raw_cmd(
+    presence: &Shared,
+    device: &str,
+    channel: &str,
+    ptz_cmd: &str,
+) -> bool {
+    let clean = ptz_cmd.trim();
+    if clean.is_empty() || clean.len() > 32 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let (sender, peer) = {
+        let s = presence.read().await;
+        let Some(Some(reg)) = s.devices.get(device) else {
+            return false;
+        };
+        if !reg.online(Instant::now()) {
+            return false;
+        }
+        let Some(sender) = s.sender.clone() else {
+            return false;
+        };
+        (sender, reg.peer)
+    };
+    let pkt = message(&sender, peer, channel, clean);
+    sender.0.send((peer, pkt)).await.is_ok()
+}
 async fn send_xml(state: &Shared, device: &str, channel: &str, sn: u32, body: &str) -> Result<(), Code> {
     let s = state.read().await;
     let peer = s
