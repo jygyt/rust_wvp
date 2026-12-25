@@ -4,6 +4,7 @@ mod auth;
 mod cascade;
 mod cloud_record;
 mod hook;
+mod jt808_gw;
 mod live;
 mod media_pool;
 mod record;
@@ -41,6 +42,7 @@ struct App {
     streams: stream::StreamPool,
     alarms: alarm::AlarmPool,
     cascade: cascade::CascadePool,
+    jt808: jt808_gw::Jt808Pool,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
     settings: Arc<sip::settings::Settings>,
@@ -99,6 +101,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         streams: Default::default(),
         alarms,
         cascade: Default::default(),
+        jt808: Default::default(),
         talk: Default::default(),
         metrics,
         hook,
@@ -1018,6 +1021,35 @@ fn router(a: App) -> Router {
             "/api/v1/cascade/sessions/{id}/stop",
             post(cascade::stop_session),
         )
+        .route("/api/v1/jt808/status", get(jt808_gw::status))
+        .route(
+            "/api/v1/jt808/terminals",
+            get(jt808_gw::list_terminals).post(jt808_gw::create_terminal),
+        )
+        .route(
+            "/api/v1/jt808/terminals/{id}/update",
+            post(jt808_gw::update_terminal),
+        )
+        .route(
+            "/api/v1/jt808/terminals/{id}/delete",
+            post(jt808_gw::delete_terminal),
+        )
+        .route(
+            "/api/v1/jt808/terminals/{id}/records/query",
+            post(jt808_gw::query_records),
+        )
+        .route(
+            "/api/v1/jt808/terminals/{id}/playback/start",
+            post(jt808_gw::playback_start),
+        )
+        .route(
+            "/api/v1/jt808/terminals/{id}/playback/control",
+            post(jt808_gw::playback_control),
+        )
+        .route(
+            "/api/v1/jt808/terminals/{id}/upload",
+            post(jt808_gw::file_upload),
+        )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/channels", get(channels).post(add_channel))
@@ -1105,6 +1137,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))
         .await;
     app.cascade.start_all(&app).await;
+    if let Ok(addr_808) = std::env::var("WVP_JT808_LISTEN")
+        && !addr_808.trim().is_empty()
+    {
+        let addr_1078 = std::env::var("WVP_JT1078_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:10780".into());
+        if let Err(e) = app
+            .jt808
+            .start_listeners(&app, addr_808.trim(), addr_1078.trim())
+            .await
+        {
+            eprintln!("JT/T 808 disabled: {e}");
+        }
+    }
     let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
     if let Err(e) = sip::start(app.db.clone(), app.presence.clone()).await {
         eprintln!("SIP disabled: {e}")

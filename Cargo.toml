@@ -5,6 +5,7 @@ members = [
     "crates/sip",
     "crates/media",
     "crates/cascade",
+    "crates/adapters/jt808",
     "crates/server",
 ]
 resolver = "2"

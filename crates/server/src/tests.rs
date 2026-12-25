@@ -4436,3 +4436,319 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
 
     s3_srv.abort();
 }
+
+#[tokio::test]
+async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wvp_adapter_jt808 as jt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t15.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Mock ZLM supporting openRtpServer / isMediaOnline / closeRtpServer.
+    let zlm_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(zlm_l.local_addr().unwrap());
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let mock_zlm = Router::new().route(
+        "/index/api/{method}",
+        post(move |axum::extract::Path(method): axum::extract::Path<String>| {
+            let zlm_tx = zlm_tx.clone();
+            async move {
+                let _ = zlm_tx.send(method.clone()).await;
+                Json(match method.as_str() {
+                    "openRtpServer" => json!({"code":0,"port":35002}),
+                    "isMediaOnline" => json!({"code":0,"online":true}),
+                    _ => json!({"code":0}),
+                })
+            }
+        }),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(zlm_l, mock_zlm).await.unwrap() });
+    a.jt808.configure_for_test(media).await;
+
+    // Start embedded JT/T 808 TCP + 1078 media TCP gateway on ephemeral loopback ports.
+    let (jt808_addr, jt1078_addr) = a.jt808.start_listeners(&a, "127.0.0.1:0", "127.0.0.1:0").await.unwrap();
+
+    // 1. Simulated JT/T 808-2019 vehicle terminal connects, registers (0x0100 -> 0x8100), authenticates (0x0102 -> 0x8001).
+    let mut term = tokio::net::TcpStream::connect(jt808_addr).await.unwrap();
+    let phone = "00000000013800138001";
+    let reg_pkt = jt::encode_packet(&jt::Packet {
+        msg_id: jt::MSG_REGISTER,
+        version_2019: true,
+        phone: phone.into(),
+        seq: 1,
+        body: jt::encode_register_for_sim(11, 100, 1, "京A88888", true),
+    });
+    term.write_all(&reg_pkt).await.unwrap();
+    let mut rbuf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let n = term.read(&mut tmp).await.unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    let reg_resp = jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap();
+    assert_eq!(reg_resp.msg_id, jt::MSG_REGISTER_RESP);
+    assert_eq!(reg_resp.body[2], 0); // success
+    let auth_code = String::from_utf8(reg_resp.body[3..].to_vec()).unwrap();
+    assert!(!auth_code.is_empty());
+
+    let auth_pkt = jt::encode_packet(&jt::Packet {
+        msg_id: jt::MSG_AUTH,
+        version_2019: true,
+        phone: phone.into(),
+        seq: 2,
+        body: auth_code.into_bytes(),
+    });
+    term.write_all(&auth_pkt).await.unwrap();
+    let n = term.read(&mut tmp).await.unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    let auth_ack = jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap();
+    assert_eq!(auth_ack.msg_id, jt::MSG_PLAT_GENERAL_ACK);
+    assert_eq!(auth_ack.body[4], 0);
+
+    // 2. Send Heartbeat (0x0002) and Location+Alarm (0x0200).
+    let hb = jt::encode_packet(&jt::Packet {
+        msg_id: jt::MSG_HEARTBEAT,
+        version_2019: true,
+        phone: phone.into(),
+        seq: 3,
+        body: Vec::new(),
+    });
+    term.write_all(&hb).await.unwrap();
+    let n = term.read(&mut tmp).await.unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    assert_eq!(
+        jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap().msg_id,
+        jt::MSG_PLAT_GENERAL_ACK
+    );
+
+    let loc_pkt = jt::encode_packet(&jt::Packet {
+        msg_id: jt::MSG_LOCATION,
+        version_2019: true,
+        phone: phone.into(),
+        seq: 4,
+        body: jt::encode_location(
+            &jt::LocationReport {
+                alarm_flags: 1, // emergency alarm bit
+                status_flags: 2,
+                latitude: 39.90923,
+                longitude: 116.397428,
+                altitude: 50.0,
+                speed_kmh: 62.5,
+                direction: 180.0,
+                recorded_at: "2026-12-25T11:00:00".into(),
+            },
+            "261225110000",
+        ),
+    });
+    term.write_all(&loc_pkt).await.unwrap();
+    let n = term.read(&mut tmp).await.unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    assert_eq!(
+        jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap().msg_id,
+        jt::MSG_PLAT_GENERAL_ACK
+    );
+
+    // Verify terminal appears in /api/v1/jt808/terminals and unified channels in /api/v1/channels.
+    let terms: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "jt808/terminals", &admin, None).await.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terms.as_array().unwrap().len(), 1);
+    assert_eq!(terms[0]["status"], "online");
+    assert_eq!(terms[0]["plate_no"], "京A88888");
+    let term_id = terms[0]["id"].as_str().unwrap().to_owned();
+    let gb_dev_id = terms[0]["gb_device_id"].as_str().unwrap().to_owned();
+
+    // Verify GPS track persisted for map & alarm persisted for alarm center!
+    let tracks: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, &format!("map/tracks?device_id={gb_dev_id}"), &admin, None)
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tracks.as_array().unwrap().len(), 1);
+    let alarms: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "alarms", &admin, None).await.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alarms.as_array().unwrap().len(), 1);
+
+    let chs: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "channels", &admin, None).await.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ch1 = chs.as_array().unwrap().iter().find(|c| c["source_type"] == "jt808").unwrap();
+    let ch_id = ch1["id"].as_str().unwrap().to_owned();
+
+    // 3. Start unified live preview on the JT/T 808 channel -> terminal receives 0x9101 and streams 1078 RTP!
+    let live_res = call(
+        &a,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": ch_id})),
+    )
+    .await;
+    assert_eq!(live_res.status(), 200);
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), term.read(&mut tmp))
+        .await
+        .unwrap()
+        .unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    let cmd_9101 = jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap();
+    assert_eq!(cmd_9101.msg_id, jt::MSG_LIVE_AV_REQ);
+
+    // Connect to JT/T 1078 TCP ingress and send an H.264 keyframe packet!
+    let mut media_conn = tokio::net::TcpStream::connect(jt1078_addr).await.unwrap();
+    let rtp_frame = jt::rtp1078::encode_video_packet(
+        &phone[phone.len() - 12..],
+        1,
+        98,
+        1,
+        true,
+        1000,
+        &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e],
+    );
+    media_conn.write_all(&rtp_frame).await.unwrap();
+    let mut saw_open = false;
+    for _ in 0..4 {
+        if let Ok(Some(m)) = tokio::time::timeout(std::time::Duration::from_secs(1), zlm_rx.recv()).await
+            && m == "openRtpServer"
+        {
+            saw_open = true;
+            break;
+        }
+    }
+    assert!(saw_open, "JT808 live start must allocate ZLM RTP server");
+
+    // 4. Query historical records (0x9205 -> 0x1205) and trigger playback (0x9201) + file upload (0x9206).
+    let a_bg = a.clone();
+    let admin_bg = admin.clone();
+    let tid_bg = term_id.clone();
+    let q_task = tokio::spawn(async move {
+        call(
+            &a_bg,
+            &format!("jt808/terminals/{tid_bg}/records/query"),
+            &admin_bg,
+            Some(json!({"channel":1,"start_time":"2026-12-25T08:00:00","end_time":"2026-12-25T12:00:00"})),
+        )
+        .await
+    });
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), term.read(&mut tmp))
+        .await
+        .unwrap()
+        .unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    let cmd_9205 = jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap();
+    assert_eq!(cmd_9205.msg_id, jt::MSG_QUERY_RESOURCES);
+    let resp_1205 = jt::encode_packet(&jt::Packet {
+        msg_id: jt::MSG_RESOURCE_RESP,
+        version_2019: true,
+        phone: phone.into(),
+        seq: 5,
+        body: jt::encode_resource_resp(
+            cmd_9205.seq,
+            &[jt::ResourceItem {
+                channel: 1,
+                start_time: "2026-12-25T09:00:00".into(),
+                end_time: "2026-12-25T09:30:00".into(),
+                alarm_flags: 0,
+                media_type: 0,
+                stream_type: 1,
+                storage_type: 1,
+                file_size: 10_485_760,
+            }],
+        ),
+    });
+    term.write_all(&resp_1205).await.unwrap();
+    let q_res = q_task.await.unwrap();
+    assert_eq!(q_res.status(), 200);
+    let q_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(q_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_json["items"].as_array().unwrap().len(), 1);
+
+    // Historical playback instruction 0x9201.
+    assert_eq!(
+        call(
+            &a,
+            &format!("jt808/terminals/{term_id}/playback/start"),
+            &admin,
+            Some(json!({"channel":1,"start_time":"2026-12-25T09:00:00","end_time":"2026-12-25T09:30:00"})),
+        )
+        .await
+        .status(),
+        200
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), term.read(&mut tmp))
+        .await
+        .unwrap()
+        .unwrap();
+    rbuf.extend_from_slice(&tmp[..n]);
+    let cmd_9201 = jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap();
+    assert_eq!(cmd_9201.msg_id, jt::MSG_PLAYBACK_REQ);
+
+    // 5. GB28181 Cascade binding works seamlessly with JT808 channel_id!
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms",
+            &admin,
+            Some(json!({
+                "id": "plat-jt",
+                "name": "交通部级联",
+                "server_id": "11000000002000000009",
+                "server_domain": "1100000000",
+                "server_ip": "127.0.0.1",
+                "server_port": 5999,
+                "local_id": "34020000002000000001",
+                "local_domain": "3402000000",
+                "password": "pw",
+                "enabled": false
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms/plat-jt/channels",
+            &admin,
+            Some(json!({"items":[{"channel_id": ch_id, "mapped_code": "11000000001320008081", "mapped_name": "京A88888-CH1"}]})),
+        )
+        .await
+        .status(),
+        200
+    );
+
+    zlm_srv.abort();
+}

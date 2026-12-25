@@ -742,7 +742,7 @@ pub async fn convert_coords(
 pub async fn list_positions(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT d.id,d.name,p.longitude,p.latitude,p.gcj_lng,p.gcj_lat,p.speed,p.direction,p.altitude,p.recorded_at,p.recorded_epoch FROM devices d JOIN mobile_positions p ON p.id=(SELECT MAX(id) FROM mobile_positions WHERE device_id=d.id) WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY p.recorded_epoch DESC",
+        "SELECT d.id,d.name,p.longitude,p.latitude,p.gcj_lng,p.gcj_lat,p.speed,p.direction,p.altitude,p.recorded_at,p.recorded_epoch FROM devices d JOIN mobile_positions p ON p.id=(SELECT MAX(id) FROM mobile_positions WHERE device_id=d.id) WHERE d.source_type IN ('gb28181','jt808') AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY p.recorded_epoch DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)

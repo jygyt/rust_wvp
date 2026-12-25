@@ -381,3 +381,20 @@ CREATE TABLE IF NOT EXISTS s3_upload_jobs(
   last_error TEXT NOT NULL DEFAULT '',
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS jt808_terminals(
+  id TEXT PRIMARY KEY,
+  phone TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  plate_no TEXT NOT NULL DEFAULT '',
+  plate_color INTEGER NOT NULL DEFAULT 0,
+  protocol_version TEXT NOT NULL DEFAULT '2019',
+  auth_code TEXT NOT NULL DEFAULT '',
+  channel_count INTEGER NOT NULL DEFAULT 4,
+  gb_device_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'offline',
+  last_seen INTEGER,
+  last_lng REAL,
+  last_lat REAL,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

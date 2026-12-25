@@ -13,6 +13,7 @@ import { Alarms } from "./alarms";
 import { OfflineMap } from "./map";
 import { MediaNodes } from "./media-nodes";
 import { Cascade } from "./cascade";
+import { Jt808Panel } from "./jt808";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -373,12 +374,14 @@ function Devices({
   const canSip = permissions.includes("sip:configure");
   const canUsers = permissions.includes("user:manage");
   const [tab, view] = useState("overview"),
+    [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808">("gb28181"),
     [initial, choose] = useState<Channel | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
       tab === "catalog" ||
       tab === "streams" ||
       tab === "cascade" ||
+      (tab === "devices" && deviceProto === "jt808") ||
       tab === "live" ||
       tab === "records" ||
       tab === "access",
@@ -772,6 +775,37 @@ function Devices({
           </>
         ) : (
           <div className="panel">
+            <div className="px-4 pt-3 pb-2 border-b flex flex-wrap items-center gap-2">
+              <div className="filter-chips" role="group" aria-label="接入协议切换">
+                <button
+                  type="button"
+                  aria-pressed={deviceProto === "gb28181"}
+                  onClick={() => setDeviceProto("gb28181")}
+                >
+                  国标 GB/T 28181 ({rows?.length ?? "—"})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={deviceProto === "jt808"}
+                  onClick={() => setDeviceProto("jt808")}
+                >
+                  车载部标 JT/T 808
+                </button>
+              </div>
+            </div>
+            {deviceProto === "jt808" ? (
+              <Jt808Panel
+                canAdd={canAdd}
+                canPlay={canPlay}
+                channels={channels}
+                onPlay={(channel) => {
+                  choose(channel);
+                  view("live");
+                }}
+                onChanged={() => void load()}
+              />
+            ) : (
+              <>
             <div className="filter-bar">
               <div className="search-box">
                 <Search size={15} />
@@ -941,6 +975,8 @@ function Devices({
               </div>
             )}
             <footer>共 {results?.length ?? "—"} 台设备</footer>
+              </>
+            )}
           </div>
         )}
         <SipLogsDrawer
