@@ -527,7 +527,7 @@ export function Alarms({
               <img
                 src={`/api/v1/alarms/${detail.id}/snapshot`}
                 alt="告警联动抓拍快照"
-                className="w-full max-h-72 object-contain rounded border bg-[#050a12]"
+                className="w-full max-h-72 object-contain rounded border bg-[var(--video-bg)]"
               />
             ) : (
               <div className="p-6 text-center rounded border text-[var(--muted-foreground)]">

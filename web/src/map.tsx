@@ -504,7 +504,7 @@ export function OfflineMap({
               cy={activeScreen.y}
               r={7}
               fill="var(--primary)"
-              stroke="#fff"
+              stroke="var(--card)"
               strokeWidth={2}
             />
           )}
@@ -549,8 +549,12 @@ export function OfflineMap({
               </span>
               <MapPin
                 size={22}
-                color={pos.status === "online" ? "#166534" : "#b91c1c"}
-                fill={pos.status === "online" ? "#86d9a5" : "#fca5a5"}
+                color={pos.status === "online" ? "var(--success)" : "var(--danger)"}
+                fill={
+                  pos.status === "online"
+                    ? "var(--success-soft)"
+                    : "var(--danger-soft)"
+                }
               />
             </button>
           );

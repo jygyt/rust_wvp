@@ -1,5 +1,6 @@
 /* Self-contained Shadcn-style Select styles (Top-Layer popover, zero native OS popup).
    Works both with styles/tokens.css and standalone legacy variables. */
+@layer components {
 .wvp-select {
   position: relative;
   display: inline-flex;
@@ -195,4 +196,5 @@
   text-align: center;
   font-size: var(--text-xs, 12px);
   color: var(--muted);
+}
 }

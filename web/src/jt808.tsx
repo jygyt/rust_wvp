@@ -289,7 +289,7 @@ export function Jt808Panel({
               <th>SIM 手机号</th>
               <th>协议版本</th>
               <th>转国标设备 ID</th>
-              <th style={{ textAlign: "right" }}>通道数</th>
+              <th className="num">通道数</th>
               <th>最新定位</th>
               <th>操作</th>
             </tr>
@@ -326,15 +326,7 @@ export function Jt808Panel({
                     <td className="mono text-xs">{r.phone}</td>
                     <td className="mono text-xs">JT/T 808-{r.protocol_version}</td>
                     <td className="mono text-xs">{r.gb_device_id}</td>
-                    <td
-                      className="mono text-xs"
-                      style={{
-                        textAlign: "right",
-                        fontVariantNumeric: "tabular-nums",
-                      }}
-                    >
-                      {r.channel_count}
-                    </td>
+                    <td className="num text-xs">{r.channel_count}</td>
                     <td className="mono text-xs">
                       {r.last_lng != null && r.last_lat != null
                         ? `${r.last_lng.toFixed(4)}, ${r.last_lat.toFixed(4)}`

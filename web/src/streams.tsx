@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner } from "@/components/ui/primitives";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -566,22 +566,15 @@ export function Streams({
                 <th>国标编码</th>
                 <th>源地址（脱敏）</th>
                 <th>传输 / 模式</th>
-                <th style={{ textAlign: "right" }}>重连次数</th>
-                <th>操作</th>
+                <th className="num">重连次数</th>
+                <th className="text-right">操作</th>
               </tr>
             </thead>
             <tbody>
-              {!filteredProxies
-                ? [1, 2, 3].map((i) => (
-                    <tr key={i}>
-                      {[1, 2, 3, 4, 5, 6].map((j) => (
-                        <td key={j}>
-                          <div className="skeleton" />
-                        </td>
-                      ))}
-                    </tr>
-                  ))
-                : filteredProxies.map((row) => {
+              {!filteredProxies ? (
+                <TableSkeleton cols={6} rows={3} />
+              ) : (
+                filteredProxies.map((row) => {
                     const meta =
                       proxyStatusMeta[row.status] ?? proxyStatusMeta.idle;
                     const active =
@@ -634,17 +627,9 @@ export function Streams({
                           {row.enable_hls ? " · HLS" : ""}
                           {row.enable_mp4 ? " · MP4" : ""}
                         </td>
-                        <td
-                          className="mono"
-                          style={{
-                            textAlign: "right",
-                            fontVariantNumeric: "tabular-nums",
-                          }}
-                        >
-                          {row.retries}
-                        </td>
+                        <td className="num text-xs">{row.retries}</td>
                         <td>
-                          <div className="ov-row-actions">
+                          <div className="ov-row-actions justify-end">
                             {canPlay && (
                               <Button
                                 size="sm"
@@ -666,7 +651,7 @@ export function Streams({
                               <>
                                 <Button
                                   size="sm"
-                                  variant="outline"
+                                  variant="ghost"
                                   disabled={!row.enabled}
                                   onClick={() => void toggleProxy(row)}
                                 >
@@ -682,15 +667,16 @@ export function Streams({
                                 </Button>
                                 <Button
                                   size="sm"
-                                  variant="outline"
+                                  variant="ghost"
                                   onClick={() => openEditProxy(row)}
                                 >
                                   <Pencil size={13} /> 编辑
                                 </Button>
                                 <Button
                                   size="sm"
-                                  variant="outline"
+                                  variant="ghost"
                                   aria-label={`删除 ${row.name}`}
+                                  title="删除拉流代理"
                                   onClick={() => void removeProxy(row)}
                                 >
                                   <Trash2 size={13} />
@@ -701,29 +687,39 @@ export function Streams({
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+              )}
             </tbody>
           </table>
           {filteredProxies?.length === 0 && (
-            <div className="empty">
-              <Video />
-              {proxies?.length ? "未找到匹配的拉流代理" : "暂无拉流代理配置"}
-              {canAdd && (
-                <Button
-                  variant="outline"
-                  onClick={
-                    proxies?.length
-                      ? () => {
-                          setQ("");
-                          setFilter("all");
-                        }
-                      : openNewProxy
-                  }
-                >
-                  {proxies?.length ? "清空筛选" : "新增第一路拉流代理"}
-                </Button>
-              )}
-            </div>
+            <EmptyState
+              compact
+              icon={<Video size={20} />}
+              title={proxies?.length ? "未找到匹配的拉流代理" : "暂无拉流代理配置"}
+              description={
+                proxies?.length
+                  ? "请调整搜索关键词或状态筛选。"
+                  : "配置 RTSP/RTMP 源地址后可支持按需拉流、断源重连并映射到统一通道。"
+              }
+              action={
+                proxies?.length ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setQ("");
+                      setFilter("all");
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : canAdd ? (
+                  <Button size="sm" onClick={openNewProxy}>
+                    新增第一路拉流代理
+                  </Button>
+                ) : undefined
+              }
+            />
           )}
         </div>
       ) : (
@@ -735,21 +731,14 @@ export function Streams({
                 <th>流标识</th>
                 <th>国标编码</th>
                 <th>鉴权密钥</th>
-                <th>操作</th>
+                <th className="text-right">操作</th>
               </tr>
             </thead>
             <tbody>
-              {!filteredPushes
-                ? [1, 2, 3].map((i) => (
-                    <tr key={i}>
-                      {[1, 2, 3, 4, 5].map((j) => (
-                        <td key={j}>
-                          <div className="skeleton" />
-                        </td>
-                      ))}
-                    </tr>
-                  ))
-                : filteredPushes.map((row) => (
+              {!filteredPushes ? (
+                <TableSkeleton cols={5} rows={3} />
+              ) : (
+                filteredPushes.map((row) => (
                     <tr key={row.id}>
                       <td>
                         <div className="flex flex-col gap-0.5">
@@ -801,7 +790,7 @@ export function Streams({
                       </td>
                       <td className="mono text-xs">{row.key_preview}</td>
                       <td>
-                        <div className="ov-row-actions">
+                        <div className="ov-row-actions justify-end">
                           {canPlay && (
                             <Button
                               size="sm"
@@ -830,22 +819,23 @@ export function Streams({
                               </Button>
                               <Button
                                 size="sm"
-                                variant="outline"
+                                variant="ghost"
                                 onClick={() => void rotateSecret(row.id)}
                               >
                                 <RotateCw size={13} /> 轮换
                               </Button>
                               <Button
                                 size="sm"
-                                variant="outline"
+                                variant="ghost"
                                 onClick={() => openEditPush(row)}
                               >
                                 <Pencil size={13} /> 编辑
                               </Button>
                               <Button
                                 size="sm"
-                                variant="outline"
+                                variant="ghost"
                                 aria-label={`删除 ${row.name}`}
+                                title="删除推流通道"
                                 onClick={() => void removePush(row)}
                               >
                                 <Trash2 size={13} />
@@ -855,29 +845,39 @@ export function Streams({
                         </div>
                       </td>
                     </tr>
-                  ))}
+                  ))
+              )}
             </tbody>
           </table>
           {filteredPushes?.length === 0 && (
-            <div className="empty">
-              <Radio />
-              {pushes?.length ? "未找到匹配的推流通道" : "暂无推流通道配置"}
-              {canAdd && (
-                <Button
-                  variant="outline"
-                  onClick={
-                    pushes?.length
-                      ? () => {
-                          setQ("");
-                          setFilter("all");
-                        }
-                      : openNewPush
-                  }
-                >
-                  {pushes?.length ? "清空筛选" : "新增第一路推流通道"}
-                </Button>
-              )}
-            </div>
+            <EmptyState
+              compact
+              icon={<Radio size={20} />}
+              title={pushes?.length ? "未找到匹配的推流通道" : "暂无推流通道配置"}
+              description={
+                pushes?.length
+                  ? "请调整搜索关键词或状态筛选。"
+                  : "创建推流通道以分配独立鉴权密钥并绑定国标编码。"
+              }
+              action={
+                pushes?.length ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setQ("");
+                      setFilter("all");
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : canAdd ? (
+                  <Button size="sm" onClick={openNewPush}>
+                    新增第一路推流通道
+                  </Button>
+                ) : undefined
+              }
+            />
           )}
         </div>
       )}

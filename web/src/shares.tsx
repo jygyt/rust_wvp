@@ -10,6 +10,7 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { EmptyState, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 type ShareRow = {
@@ -316,65 +317,60 @@ export function ShareDialog({
             </tr>
           </thead>
           <tbody>
-            {!rows
-              ? [1, 2].map((i) => (
-                  <tr key={i}>
-                    {[1, 2, 3, 4, 5, 6, 7].map((j) => (
-                      <td key={j}>
-                        <div className="skeleton" />
-                      </td>
-                    ))}
+            {!rows ? (
+              <TableSkeleton cols={7} rows={2} />
+            ) : (
+              rows.map((row) => {
+                const active = !row.revoked && !row.expired;
+                return (
+                  <tr key={row.id}>
+                    <td>
+                      {row.channel_name || row.channel_id}
+                      <span className="session-tag">
+                        {row.profile === "sub" ? "子流" : "主流"}
+                      </span>
+                    </td>
+                    <td>{row.label || "—"}</td>
+                    <td>{row.created_by}</td>
+                    <td className="mono">{fmtExpiry(row.expires_at)}</td>
+                    <td>
+                      <span
+                        className={
+                          "presence " + (active ? "online" : "offline")
+                        }
+                      >
+                        {row.revoked
+                          ? "已撤销"
+                          : row.expired
+                            ? "已过期"
+                            : "有效"}
+                      </span>
+                    </td>
+                    <td className="num">{row.active_viewers}</td>
+                    <td>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!active || revoking === row.id}
+                        onClick={() => void revoke(row.id)}
+                      >
+                        <ShieldOff size={14} />
+                        {revoking === row.id ? "撤销中…" : "撤销"}
+                      </Button>
+                    </td>
                   </tr>
-                ))
-              : rows.map((row) => {
-                  const active = !row.revoked && !row.expired;
-                  return (
-                    <tr key={row.id}>
-                      <td>
-                        {row.channel_name || row.channel_id}
-                        <span className="session-tag">
-                          {row.profile === "sub" ? "子流" : "主流"}
-                        </span>
-                      </td>
-                      <td>{row.label || "—"}</td>
-                      <td>{row.created_by}</td>
-                      <td className="mono">{fmtExpiry(row.expires_at)}</td>
-                      <td>
-                        <span
-                          className={
-                            "presence " + (active ? "online" : "offline")
-                          }
-                        >
-                          {row.revoked
-                            ? "已撤销"
-                            : row.expired
-                              ? "已过期"
-                              : "有效"}
-                        </span>
-                      </td>
-                      <td className="num">{row.active_viewers}</td>
-                      <td>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={!active || revoking === row.id}
-                          onClick={() => void revoke(row.id)}
-                        >
-                          <ShieldOff size={14} />
-                          {revoking === row.id ? "撤销中…" : "撤销"}
-                        </Button>
-                      </td>
-                    </tr>
-                  );
-                })}
+                );
+              })
+            )}
           </tbody>
         </table>
         {rows && rows.length === 0 && (
-          <div className="empty sessions-empty">
-            <Link2 size={22} />
-            当前没有分享链接
-            <span>在上方选择通道并设定有效期即可生成临时播放地址。</span>
-          </div>
+          <EmptyState
+            compact
+            icon={<Link2 size={18} />}
+            title="当前没有分享链接"
+            description="在上方选择通道并设定有效期即可生成临时播放地址。"
+          />
         )}
       </div>
     </dialog>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, RefreshCw, Rss, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Banner, EmptyState } from "@/components/ui/primitives";
 import { Gb2022Panel } from "@/gb2022-panel";
 import { Gb2022OpsPanel } from "@/gb2022-ops-panel";
 
@@ -471,9 +472,11 @@ export function SipLogsDrawer({
       </div>
 
       {error && (
-        <p className="drawer-err" role="alert">
-          {error} <button onClick={() => void load()}>重试</button>
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+          </Banner>
+        </div>
       )}
 
       <div className="drawer-body">
@@ -484,10 +487,11 @@ export function SipLogsDrawer({
             ))}
           </div>
         ) : filtered.length === 0 ? (
-          <div className="empty drawer-empty">
-            该设备暂无匹配的 SIP 信令记录
-            <span>设备发送 REGISTER、心跳或目录响应后将保留最近 64 条脱敏报文。</span>
-          </div>
+          <EmptyState
+            compact
+            title="该设备暂无匹配的 SIP 信令记录"
+            description="设备发送 REGISTER、心跳或目录响应后将保留最近 64 条脱敏报文。"
+          />
         ) : (
           filtered.map((entry, idx) => (
             <details key={`${entry.time_ms}-${idx}`} className="sip-entry">

@@ -15,7 +15,7 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner } from "@/components/ui/primitives";
+import { Banner, EmptyState } from "@/components/ui/primitives";
 
 type DeviceItem = { id: string; name: string };
 type RoleRow = {
@@ -799,12 +799,16 @@ export function AccessControl({
           </table>
         </div>
         {users && filteredUsers?.length === 0 && (
-          <div className="empty py-10">
-            未找到匹配账户
-            <Button variant="outline" onClick={() => setUserFilter("")}>
-              清空搜索
-            </Button>
-          </div>
+          <EmptyState
+            compact
+            title="未找到匹配账户"
+            description="请调整搜索词或清空筛选查看全部系统账户。"
+            action={
+              <Button size="sm" variant="outline" onClick={() => setUserFilter("")}>
+                清空搜索
+              </Button>
+            }
+          />
         )}
         <footer>共 {filteredUsers?.length ?? "—"} 个账户</footer>
       </div>

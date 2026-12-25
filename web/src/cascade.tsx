@@ -450,8 +450,8 @@ export function Cascade({
                 <th>平台与状态</th>
                 <th>上级国标 ID / 地址</th>
                 <th>网闸适配</th>
-                <th style={{ textAlign: "right" }}>授权通道</th>
-                <th style={{ textAlign: "right" }}>活跃推流</th>
+                <th className="num">授权通道</th>
+                <th className="num">活跃推流</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -494,24 +494,8 @@ export function Cascade({
                             "—"
                           )}
                         </td>
-                        <td
-                          className="mono text-xs"
-                          style={{
-                            textAlign: "right",
-                            fontVariantNumeric: "tabular-nums",
-                          }}
-                        >
-                          {p.channel_count}
-                        </td>
-                        <td
-                          className="mono text-xs"
-                          style={{
-                            textAlign: "right",
-                            fontVariantNumeric: "tabular-nums",
-                          }}
-                        >
-                          {p.active_pushes}
-                        </td>
+                        <td className="num text-xs">{p.channel_count}</td>
+                        <td className="num text-xs">{p.active_pushes}</td>
                         <td>
                           <div className="ov-row-actions">
                             {canAdd && (
@@ -588,7 +572,7 @@ export function Cascade({
                 <th>映射编号 / 类型</th>
                 <th>本地源流 / SSRC</th>
                 <th>目标地址</th>
-                <th style={{ textAlign: "right" }}>网闸源端口</th>
+                <th className="num">网闸源端口</th>
                 <th>最近 INFO 流控</th>
                 <th>操作</th>
               </tr>
@@ -610,12 +594,7 @@ export function Cascade({
                   <td className="mono text-xs">
                     {s.dst_ip}:{s.dst_port}
                   </td>
-                  <td
-                    className="mono text-xs"
-                    style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}
-                  >
-                    {s.src_port ?? "—"}
-                  </td>
+                  <td className="num text-xs">{s.src_port ?? "—"}</td>
                   <td className="mono text-xs">{s.last_info || "—"}</td>
                   <td>
                     {canAdd && (
@@ -633,10 +612,12 @@ export function Cascade({
             </tbody>
           </table>
           {sessions?.length === 0 && (
-            <div className="empty">
-              <Activity />
-              当前无活跃级联推流
-            </div>
+            <EmptyState
+              compact
+              icon={<Activity size={20} />}
+              title="当前无活跃级联推流"
+              description="当上级平台点播或回放已授权通道时，活跃推流会话将在此实时展示。"
+            />
           )}
         </div>
       )}

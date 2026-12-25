@@ -624,31 +624,13 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                           <span className="mono">{n.weight}</span>
                         </div>
                       </td>
-                      <td
-                        className="mono text-xs"
-                        style={{
-                          textAlign: "right",
-                          fontVariantNumeric: "tabular-nums",
-                        }}
-                      >
+                      <td className="num text-xs">
                         {n.active_streams} / {n.max_streams}
                       </td>
-                      <td
-                        className="mono text-xs"
-                        style={{
-                          textAlign: "right",
-                          fontVariantNumeric: "tabular-nums",
-                        }}
-                      >
+                      <td className="num text-xs">
                         {n.rtp_ports_free} / {n.rtp_ports_total}
                       </td>
-                      <td
-                        className="mono text-xs"
-                        style={{
-                          textAlign: "right",
-                          fontVariantNumeric: "tabular-nums",
-                        }}
-                      >
+                      <td className="num text-xs">
                         {(n.bandwidth_kbps / 1000).toFixed(2)} Mbps
                       </td>
                       <td className="text-xs">
