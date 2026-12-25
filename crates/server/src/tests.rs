@@ -1077,3 +1077,210 @@ async fn t02_manual_channel_tree_modes_and_info_routes() {
     assert!(devices_json[0].get("manufacturer").is_some());
     assert!(devices_json[0].get("firmware").is_some());
 }
+
+#[tokio::test]
+async fn t03_device_transport_config_hls_hook_revoke_and_h265_fallback() {
+    use crate::transcode::{Codec, FallbackAction, PlaybackCapabilities, decide_h265_fallback};
+
+    // 1. Verify H.265 fallback strategy order: H.264 substream -> FFmpeg transcode -> WASM -> Unsupported.
+    assert_eq!(
+        decide_h265_fallback(
+            Codec::H265,
+            &PlaybackCapabilities {
+                hevc_supported: true,
+                has_h264_substream: true,
+                transcode_available: true,
+                allow_wasm_fallback: true,
+            }
+        ),
+        FallbackAction::Direct
+    );
+    assert_eq!(
+        decide_h265_fallback(
+            Codec::H265,
+            &PlaybackCapabilities {
+                hevc_supported: false,
+                has_h264_substream: true,
+                transcode_available: true,
+                allow_wasm_fallback: true,
+            }
+        ),
+        FallbackAction::SwitchToH264Substream
+    );
+    assert_eq!(
+        decide_h265_fallback(
+            Codec::H265,
+            &PlaybackCapabilities {
+                hevc_supported: false,
+                has_h264_substream: false,
+                transcode_available: true,
+                allow_wasm_fallback: true,
+            }
+        ),
+        FallbackAction::TranscodeToH264
+    );
+    assert_eq!(
+        decide_h265_fallback(
+            Codec::H265,
+            &PlaybackCapabilities {
+                hevc_supported: false,
+                has_h264_substream: false,
+                transcode_available: false,
+                allow_wasm_fallback: true,
+            }
+        ),
+        FallbackAction::ClientSoftDecode
+    );
+    assert_eq!(
+        decide_h265_fallback(
+            Codec::H265,
+            &PlaybackCapabilities {
+                hevc_supported: false,
+                has_h264_substream: false,
+                transcode_available: false,
+                allow_wasm_fallback: false,
+            }
+        ),
+        FallbackAction::Unsupported
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t03.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "h".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-t03".into()));
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
+
+    assert_eq!(
+        call(
+            &a,
+            "devices",
+            &admin,
+            Some(json!({"id":"34020000001320000001","name":"北门NVR"}))
+        )
+        .await
+        .status(),
+        201
+    );
+
+    // Update per-device transport config (tcp_active + relaxed SSRC).
+    let cfg_res = call(
+        &a,
+        "devices/34020000001320000001/config",
+        &admin,
+        Some(json!({"name":"北门NVR-TCP","rtp_mode":"tcp_active","strict_ssrc":false})),
+    )
+    .await;
+    assert_eq!(cfg_res.status(), 200);
+    // Reject invalid rtp_mode.
+    assert_eq!(
+        call(
+            &a,
+            "devices/34020000001320000001/config",
+            &admin,
+            Some(json!({"rtp_mode":"quic"})),
+        )
+        .await
+        .status(),
+        400
+    );
+    let devs_res = call(&a, "devices", &admin, None).await;
+    let devs: Value = serde_json::from_slice(
+        &axum::body::to_bytes(devs_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(devs[0]["name"], "北门NVR-TCP");
+    assert_eq!(devs[0]["rtp_mode"], "tcp_active");
+    assert_eq!(devs[0]["strict_ssrc"], false);
+
+    // Transcode policy endpoint reports fallback chain and worker availability.
+    let tc_res = call(&a, "media/transcode-policy", &admin, None).await;
+    assert_eq!(tc_res.status(), 200);
+    let tc_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tc_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tc_json["worker"], "noop");
+    assert_eq!(tc_json["available"], false);
+
+    // End-to-end ZLM on_play hook test for HLS schema + IP binding + revoke rejection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let (lease, stream) = a
+        .live
+        .seed_ready_for_test("ch-t03", &admin_tok, "admin", media)
+        .await;
+    let renewed = a
+        .live
+        .renew_for_owner("ch-t03", &lease, &admin_tok)
+        .await
+        .unwrap();
+    let hls_tok = renewed["hls_url"]
+        .as_str()
+        .unwrap()
+        .split_once("?token=")
+        .unwrap()
+        .1
+        .to_owned();
+
+    let send_hls_hook = |ip: &str, sid: &str| {
+        let app = a.clone();
+        let key = hook_key.clone();
+        let st = stream.clone();
+        let tok = hls_tok.clone();
+        let ip = ip.to_owned();
+        let sid = sid.to_owned();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/hooks/zlm/on_play")
+                .header("content-type", "application/json")
+                .header("x-wvp-hook", key)
+                .body(Body::from(
+                    json!({
+                        "mediaServerId": "node-t03",
+                        "app": "rtp",
+                        "vhost": "__defaultVhost__",
+                        "stream": st,
+                        "schema": "hls",
+                        "ip": ip,
+                        "id": sid,
+                        "params": format!("token={tok}")
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = router(app).oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+
+    assert_eq!(send_hls_hook("192.168.1.10", "h1").await["code"], 0);
+    assert_eq!(send_hls_hook("192.168.1.10", "h2").await["code"], 0);
+    assert_eq!(send_hls_hook("192.168.1.99", "h3").await["code"], 401);
+
+    // Stop/revoke lease and verify HLS hook immediately rejects further requests.
+    a.live.stop_for_owner("ch-t03", &lease, &admin_tok).await;
+    assert_eq!(send_hls_hook("192.168.1.10", "h4").await["code"], 401);
+}

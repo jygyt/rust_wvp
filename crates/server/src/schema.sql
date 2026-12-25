@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS devices(
   max_channels INTEGER NOT NULL DEFAULT 0,
   device_status TEXT NOT NULL DEFAULT '',
   device_reason TEXT NOT NULL DEFAULT '',
+  rtp_mode TEXT NOT NULL DEFAULT '',
+  strict_ssrc INTEGER,
   info_updated TEXT,
   status_updated TEXT,
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

@@ -22,12 +22,18 @@ struct PlayToken {
     value: String,
     expires: Instant,
 }
+struct HlsGrant {
+    value: String,
+    expires: Instant,
+    bound_ip: Option<String>,
+}
 struct Viewer {
     id: String,
     owner: String,
     account: String,
     until: Instant,
     tokens: Vec<PlayToken>,
+    hls_grant: Option<HlsGrant>,
     sessions: HashSet<String>,
 }
 impl Viewer {
@@ -57,6 +63,21 @@ impl Viewer {
             return existing.value.clone();
         }
         self.mint_token(now)
+    }
+    fn hls_token(&mut self, now: Instant) -> String {
+        if let Some(grant) = self.hls_grant.as_mut()
+            && grant.expires > now
+        {
+            grant.expires = now + HLS_WINDOW_TTL;
+            return grant.value.clone();
+        }
+        let value = random();
+        self.hls_grant = Some(HlsGrant {
+            value: value.clone(),
+            expires: now + HLS_WINDOW_TTL,
+            bound_ip: None,
+        });
+        value
     }
 }
 #[derive(
@@ -101,6 +122,7 @@ fn random() -> String {
 const TTL: Duration = Duration::from_secs(40);
 const TOKEN_TTL: Duration = Duration::from_secs(30);
 const TOKEN_REUSE_MARGIN: Duration = Duration::from_secs(10);
+const HLS_WINDOW_TTL: Duration = Duration::from_secs(30);
 
 async fn kick_all(targets: Vec<(Media, Vec<String>)>) {
     for (media, sessions) in targets {
@@ -220,7 +242,19 @@ impl Pool {
             viewer.sessions.insert(session_id.to_owned());
         }
     }
+    #[cfg(test)]
     pub async fn authorize_play(&self, stream: &str, play_token: &str, session_id: &str) -> bool {
+        self.authorize_play_request(stream, play_token, session_id, "", "")
+            .await
+    }
+    pub async fn authorize_play_request(
+        &self,
+        stream: &str,
+        play_token: &str,
+        session_id: &str,
+        schema: &str,
+        client_ip: &str,
+    ) -> bool {
         let mut all = self.0.lock().await;
         let Some(src) = all
             .values_mut()
@@ -229,6 +263,33 @@ impl Pool {
             return false;
         };
         let now = Instant::now();
+        if schema.eq_ignore_ascii_case("hls") {
+            for viewer in src.viewers.values_mut() {
+                if viewer.until <= now {
+                    continue;
+                }
+                if let Some(grant) = viewer.hls_grant.as_mut() {
+                    if grant.expires <= now {
+                        viewer.hls_grant = None;
+                        continue;
+                    }
+                    if bool::from(grant.value.as_bytes().ct_eq(play_token.as_bytes())) {
+                        if !client_ip.is_empty() {
+                            match &grant.bound_ip {
+                                Some(ip) if ip != client_ip => return false,
+                                None => grant.bound_ip = Some(client_ip.to_owned()),
+                                _ => {}
+                            }
+                        }
+                        if !session_id.is_empty() {
+                            viewer.sessions.insert(session_id.to_owned());
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         for viewer in src.viewers.values_mut() {
             if viewer.until <= now {
                 continue;
@@ -491,6 +552,7 @@ impl Pool {
                 account: account.into(),
                 until: Instant::now() + TTL,
                 tokens: Vec::new(),
+                hls_grant: None,
                 sessions: HashSet::new(),
             },
         );
@@ -620,27 +682,39 @@ impl Pool {
             s.media = Some(media.clone());
         }
         let port = media.open(&stream, &ssrc).await;
-        let mut established = false;
+        let mut sip_established = false;
+        let mut media_ready_to_poll = false;
         let mut failure = "rtp_error";
         if let Some(port) = port {
             if let Some(db) = &db {
                 save_dialog(db, channel, &stream, &ssrc, port, &dialog.snapshot(false)).await;
             }
-            established = dialog
-                .invite(
-                    media.ip,
-                    port,
-                    &ssrc,
-                    media.rtp_mode == RtpMode::TcpPassive,
-                    profile == Profile::Sub,
-                )
+            let outcome = dialog
+                .invite(media.ip, port, &ssrc, media.rtp_mode, profile == Profile::Sub)
                 .await;
-            if established && let Some(db) = &db {
-                mark_established(db, &dialog.snapshot(true)).await;
+            sip_established = outcome.established;
+            if sip_established {
+                if let Some(db) = &db {
+                    mark_established(db, &dialog.snapshot(true)).await;
+                }
+                if media.rtp_mode == RtpMode::TcpActive {
+                    if let Some((dst_ip, dst_port)) = outcome.remote_rtp {
+                        if media.connect_rtp(&stream, &dst_ip, dst_port).await {
+                            media_ready_to_poll = true;
+                        } else {
+                            failure = "rtp_error";
+                        }
+                    } else {
+                        failure = "rtp_error";
+                    }
+                } else {
+                    media_ready_to_poll = true;
+                }
+            } else {
+                failure = "sip_error";
             }
-            failure = "sip_error";
         }
-        if established {
+        if media_ready_to_poll {
             let start = Instant::now();
             let mut next = start;
             let mut ready = false;
@@ -689,7 +763,7 @@ impl Pool {
         }
         self.phase(&key, failure, None).await;
         // Keep accepting late final responses after an INVITE timeout.
-        let teardown = tokio::spawn(dialog.finish(established, port.is_some()));
+        let teardown = tokio::spawn(dialog.finish(sip_established, port.is_some()));
         let mut closed = false;
         for attempt in 0..3 {
             if media.close(&stream).await {
@@ -702,7 +776,7 @@ impl Pool {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        if established {
+        if sip_established {
             let _ = teardown.await;
         }
         if port.is_some() && let Some(db) = &db {
@@ -787,6 +861,7 @@ impl Pool {
                         account: account.into(),
                         until: Instant::now() + TTL,
                         tokens: Vec::new(),
+                        hls_grant: None,
                         sessions: HashSet::new(),
                     },
                 );
@@ -804,7 +879,20 @@ impl Pool {
             .await
             .ssrc_domain(&device)
             .ok_or(Code::CONFLICT)?;
-        let media = Media::load().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let (dev_rtp_mode, dev_strict_ssrc): (String, Option<i64>) =
+            sqlx::query_as("SELECT rtp_mode,strict_ssrc FROM devices WHERE id=?")
+                .bind(&device)
+                .fetch_optional(db)
+                .await
+                .map_err(internal)?
+                .unwrap_or_default();
+        let media = Media::load()
+            .await
+            .ok_or(Code::SERVICE_UNAVAILABLE)?
+            .with_overrides(
+                RtpMode::parse(&dev_rtp_mode),
+                dev_strict_ssrc.map(|v| v != 0),
+            );
         let (lease, launch) = self
             .acquire(channel_id, profile, owner, account, &domain)
             .await?;
@@ -843,15 +931,21 @@ impl Pool {
         let profile_name = profile.as_str();
         let v = src.viewers.get_mut(lease).unwrap();
         v.until = now + TTL;
-        let url = if src.phase == "ready" {
-            src.media
+        let (url, hls_url) = if src.phase == "ready" {
+            let ws = src
+                .media
                 .as_ref()
                 .map(|m| m.playback(&src.stream, &v.ws_token(now)))
-                .or_else(|| src.url.clone())
+                .or_else(|| src.url.clone());
+            let hls = src
+                .media
+                .as_ref()
+                .map(|m| m.hls_playback(&src.stream, &v.hls_token(now)));
+            (ws, hls)
         } else {
-            None
+            (None, None)
         };
-        Ok(json!({"state":src.phase,"profile":profile_name,"url":url}))
+        Ok(json!({"state":src.phase,"profile":profile_name,"url":url,"hls_url":hls_url}))
     }
     pub async fn offer_for_owner(
         &self,
@@ -1042,15 +1136,21 @@ pub async fn renew(
         } else {
             let v = src.viewers.get_mut(&p.lease).unwrap();
             v.until = now + TTL;
-            let url = if src.phase == "ready" {
-                src.media
+            let (url, hls_url) = if src.phase == "ready" {
+                let ws = src
+                    .media
                     .as_ref()
                     .map(|m| m.playback(&src.stream, &v.ws_token(now)))
-                    .or_else(|| src.url.clone())
+                    .or_else(|| src.url.clone());
+                let hls = src
+                    .media
+                    .as_ref()
+                    .map(|m| m.hls_playback(&src.stream, &v.hls_token(now)));
+                (ws, hls)
             } else {
-                None
+                (None, None)
             };
-            Ok(json!({"state":src.phase,"profile":profile_name,"url":url}))
+            Ok(json!({"state":src.phase,"profile":profile_name,"url":url,"hls_url":hls_url}))
         }
     };
     kick_all(kick).await;
@@ -1411,8 +1511,9 @@ mod tests {
             .unwrap();
             let worker = tokio::spawn(async move {
                 let ok = dialog
-                    .invite(std::net::Ipv4Addr::LOCALHOST, 30100, "0200000001", false, false)
-                    .await;
+                    .invite(std::net::Ipv4Addr::LOCALHOST, 30100, "0200000001", RtpMode::Udp, false)
+                    .await
+                    .established;
                 assert!(!ok);
                 dialog.finish(ok, true).await;
             });
@@ -1590,8 +1691,9 @@ mod tests {
         .unwrap();
         let worker = tokio::spawn(async move {
             let ok = dialog
-                .invite(std::net::Ipv4Addr::LOCALHOST, 30020, "0200000002", true, false)
-                .await;
+                .invite(std::net::Ipv4Addr::LOCALHOST, 30020, "0200000002", RtpMode::TcpPassive, false)
+                .await
+                .established;
             assert!(ok);
             dialog.finish(ok, true).await;
         });
@@ -1649,8 +1751,9 @@ mod tests {
         .unwrap();
         let worker = tokio::spawn(async move {
             let ok = dialog
-                .invite(std::net::Ipv4Addr::LOCALHOST, 30030, "0200000003", false, true)
-                .await;
+                .invite(std::net::Ipv4Addr::LOCALHOST, 30030, "0200000003", RtpMode::Udp, true)
+                .await
+                .established;
             assert!(ok);
             dialog.finish(ok, true).await;
         });
@@ -1667,5 +1770,137 @@ mod tests {
             .unwrap()
             .unwrap();
         task.abort();
+    }
+    #[tokio::test]
+    async fn tcp_active_invite_parses_200_sdp_and_calls_connect_rtp_server() {
+        let (state, ipc, task) = sip::tests::camera().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let media = Media::local(listener.local_addr().unwrap())
+            .with_overrides(Some(RtpMode::TcpActive), Some(true));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let app = Router::new().route(
+            "/index/api/{method}",
+            post(move |Path(method): Path<String>, body: String| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((method.clone(), body)).await.unwrap();
+                    Json(match method.as_str() {
+                        "openRtpServer" => json!({"code":0,"port":30040}),
+                        "connectRtpServer" => json!({"code":0}),
+                        "isMediaOnline" => json!({"code":0,"online":true}),
+                        "closeRtpServer" => json!({"code":0,"hit":1}),
+                        _ => json!({"code":-1}),
+                    })
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pool = Pool::default();
+        let key = ("ch-act".into(), Profile::Main);
+        let (_lease, launch) = pool
+            .acquire("ch-act", Profile::Main, "alice", "admin", "20000")
+            .await
+            .unwrap();
+        let (stream, ssrc) = launch.unwrap();
+        let dialog = sip::Dialog::create(
+            &state,
+            "34020000001320000001",
+            "34020000001320000010",
+            &stream,
+        )
+        .await
+        .unwrap();
+        let worker = tokio::spawn({
+            let p = pool.clone();
+            let stream = stream.clone();
+            let ssrc = ssrc.clone();
+            async move { p.run(key, stream, ssrc, media, dialog, None).await }
+        });
+
+        let invite = receive(&ipc, "INVITE ").await;
+        assert!(invite.contains("m=video 30040 TCP/RTP/AVP 96\r\n"), "{invite}");
+        assert!(invite.contains("a=setup:active\r\n"), "{invite}");
+        let (m1, f1) = rx.recv().await.unwrap();
+        assert_eq!(m1, "openRtpServer");
+        assert!(f1.contains("tcp_mode=2"), "{f1}");
+
+        // Device replies 200 OK with its listening passive TCP RTP address/port in SDP.
+        let sdp = "v=0\r\no=34020000001320000001 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 45123 TCP/RTP/AVP 96\r\na=sendonly\r\na=setup:passive\r\n";
+        let mut ok = String::from("SIP/2.0 200 OK\r\n");
+        for name in ["Via:", "From:", "To:", "Call-ID:", "CSeq:"] {
+            let line = invite.lines().find(|s| s.starts_with(name)).unwrap();
+            ok.push_str(line);
+            if name == "To:" && !line.contains(";tag=") {
+                ok.push_str(";tag=devact");
+            }
+            ok.push_str("\r\n");
+        }
+        ok.push_str(&format!(
+            "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        ));
+        ipc.send(ok.as_bytes()).await.unwrap();
+        receive(&ipc, "ACK ").await;
+
+        let (m2, f2) = rx.recv().await.unwrap();
+        assert_eq!(m2, "connectRtpServer");
+        assert!(f2.contains("dst_url=127.0.0.1"), "{f2}");
+        assert!(f2.contains("dst_port=45123"), "{f2}");
+        assert_eq!(rx.recv().await.unwrap().0, "isMediaOnline");
+
+        pool.logout("alice").await;
+        pool.0
+            .lock()
+            .await
+            .get_mut(&("ch-act".into(), Profile::Main))
+            .unwrap()
+            .empty_since = Some(Instant::now() - Duration::from_secs(11));
+        let bye = receive(&ipc, "BYE ").await;
+        ipc.send(response(&bye, "200 OK").as_bytes()).await.unwrap();
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        server.abort();
+    }
+    #[tokio::test]
+    async fn hls_window_binds_client_ip_and_rejects_after_revoke() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let media = Media::local(listener.local_addr().unwrap());
+        let pool = Pool::default();
+        let (lease, stream) = pool
+            .seed_ready_for_test("ch-hls", "alice-sess", "alice", media)
+            .await;
+        let renewed = pool
+            .renew_for_owner("ch-hls", &lease, "alice-sess")
+            .await
+            .unwrap();
+        let hls_url = renewed["hls_url"].as_str().expect("missing hls_url");
+        assert!(hls_url.contains(&format!("/rtp/{stream}/hls.m3u8?token=")));
+        let hls_tok = hls_url.split_once("?token=").unwrap().1;
+
+        // First HLS play from 10.0.0.5 succeeds and binds IP; repeated segment fetch from same IP succeeds.
+        assert!(
+            pool.authorize_play_request(&stream, hls_tok, "hls-1", "hls", "10.0.0.5")
+                .await
+        );
+        assert!(
+            pool.authorize_play_request(&stream, hls_tok, "hls-2", "hls", "10.0.0.5")
+                .await
+        );
+        // Different client IP attempting to replay the HLS token must be rejected.
+        assert!(
+            !pool
+                .authorize_play_request(&stream, hls_tok, "hls-evil", "hls", "10.0.0.99")
+                .await
+        );
+        // After revoking / logging out the lease, subsequent HLS on_play is rejected immediately.
+        pool.logout("alice-sess").await;
+        assert!(
+            !pool
+                .authorize_play_request(&stream, hls_tok, "hls-3", "hls", "10.0.0.5")
+                .await
+        );
     }
 }

@@ -12,6 +12,8 @@ export type DeviceInfoSummary = {
   max_channels?: number;
   device_status?: string;
   device_reason?: string;
+  rtp_mode?: string;
+  strict_ssrc?: boolean | null;
   info_updated?: string | null;
   status_updated?: string | null;
   subscribed?: boolean;
@@ -65,6 +67,9 @@ export function SipLogsDrawer({
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState("");
   const [actionMsg, setActionMsg] = useState("");
+  const [cfgName, setCfgName] = useState("");
+  const [cfgMode, setCfgMode] = useState("");
+  const [cfgSsrc, setCfgSsrc] = useState<"default" | "strict" | "relaxed">("default");
   const [error, setError] = useState("");
   const [updated, setUpdated] = useState("");
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -123,6 +128,56 @@ export function SipLogsDrawer({
       }, 600);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setActionBusy("");
+    }
+  }
+
+  useEffect(() => {
+    if (!device) return;
+    setCfgName(device.name);
+    setCfgMode(device.rtp_mode ?? "");
+    setCfgSsrc(
+      device.strict_ssrc === true
+        ? "strict"
+        : device.strict_ssrc === false
+          ? "relaxed"
+          : "default",
+    );
+  }, [device?.id, device?.name, device?.rtp_mode, device?.strict_ssrc]);
+
+  async function saveConfig(e: React.FormEvent) {
+    e.preventDefault();
+    if (!device) return;
+    setActionBusy("config");
+    setActionMsg("");
+    setError("");
+    try {
+      const strict_ssrc =
+        cfgSsrc === "default" ? null : cfgSsrc === "strict";
+      const res = await fetch(`/api/v1/devices/${device.id}/config`, {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: cfgName.trim(),
+          rtp_mode: cfgMode,
+          strict_ssrc,
+        }),
+      });
+      if (!res.ok) {
+        if (res.status === 401) location.reload();
+        throw Error(
+          res.status === 400
+            ? "请检查设备名称与传输策略参数"
+            : res.status === 403
+              ? "没有修改设备配置的权限"
+              : "保存设备策略失败",
+        );
+      }
+      setActionMsg("已保存设备级传输与 SSRC 策略，将在下次新建点播时生效。");
+      onRefreshDevices?.();
+    } catch (err) {
+      setError((err as Error).message);
     } finally {
       setActionBusy("");
     }
@@ -225,7 +280,82 @@ export function SipLogsDrawer({
               <span>目录订阅</span>
               <strong>{device.subscribed ? "已订阅" : "未订阅"}</strong>
             </div>
+            <div>
+              <span>收流模式</span>
+              <strong className="mono">
+                {device.rtp_mode === "tcp_active"
+                  ? "TCP 主动"
+                  : device.rtp_mode === "tcp_passive"
+                    ? "TCP 被动"
+                    : device.rtp_mode === "udp"
+                      ? "UDP"
+                      : "跟随节点"}
+              </strong>
+            </div>
+            <div>
+              <span>SSRC 策略</span>
+              <strong>
+                {device.strict_ssrc === true
+                  ? "严格校验"
+                  : device.strict_ssrc === false
+                    ? "宽松兼容"
+                    : "跟随节点"}
+              </strong>
+            </div>
           </div>
+          {canAdd && (
+            <form className="drawer-config" onSubmit={(e) => void saveConfig(e)}>
+              <label>
+                设备名称
+                <input
+                  className="policy"
+                  required
+                  maxLength={80}
+                  value={cfgName}
+                  onChange={(e) => setCfgName(e.target.value)}
+                />
+              </label>
+              <label>
+                RTP 收流模式
+                <select
+                  className="policy"
+                  aria-label="RTP 收流模式"
+                  value={cfgMode}
+                  onChange={(e) => setCfgMode(e.target.value)}
+                >
+                  <option value="">默认（跟随节点）</option>
+                  <option value="udp">UDP</option>
+                  <option value="tcp_passive">TCP 被动</option>
+                  <option value="tcp_active">TCP 主动</option>
+                </select>
+              </label>
+              <label>
+                SSRC 过滤
+                <select
+                  className="policy"
+                  aria-label="SSRC 过滤策略"
+                  value={cfgSsrc}
+                  onChange={(e) =>
+                    setCfgSsrc(
+                      e.target.value as "default" | "strict" | "relaxed",
+                    )
+                  }
+                >
+                  <option value="default">默认（跟随节点）</option>
+                  <option value="strict">严格校验</option>
+                  <option value="relaxed">宽松兼容</option>
+                </select>
+              </label>
+              <Button
+                type="submit"
+                size="sm"
+                variant="outline"
+                disabled={actionBusy === "config"}
+              >
+                {actionBusy === "config" ? "保存中…" : "保存策略"}
+              </Button>
+            </form>
+          )}
           <div className="drawer-meta-bar">
             <small className="mono">
               信息同步：{fmtIso(device.info_updated)}

@@ -24,6 +24,10 @@ pub struct PlayEvent {
     stream: String,
     vhost: String,
     #[serde(default)]
+    schema: String,
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
     id: String,
     #[serde(default)]
     params: String,
@@ -94,7 +98,11 @@ pub async fn play(
         return Ok(Json(json!({"code":0,"msg":"success"})));
     }
     let allowed = match param(&event.params, "token") {
-        Some(tok) => a.live.authorize_play(&event.stream, tok, &event.id).await,
+        Some(tok) => {
+            a.live
+                .authorize_play_request(&event.stream, tok, &event.id, &event.schema, &event.ip)
+                .await
+        }
         None => false,
     };
     if allowed {

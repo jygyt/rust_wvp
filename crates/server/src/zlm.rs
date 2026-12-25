@@ -3,12 +3,23 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RtpMode {
     #[default]
     Udp,
     TcpPassive,
+    TcpActive,
+}
+impl RtpMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "udp" => Some(Self::Udp),
+            "tcp_passive" => Some(Self::TcpPassive),
+            "tcp_active" => Some(Self::TcpActive),
+            _ => None,
+        }
+    }
 }
 fn yes() -> bool {
     true
@@ -171,6 +182,15 @@ impl Media {
             secret: cfg.secret,
         })
     }
+    pub fn with_overrides(mut self, rtp_mode: Option<RtpMode>, strict_ssrc: Option<bool>) -> Self {
+        if let Some(mode) = rtp_mode {
+            self.rtp_mode = mode;
+        }
+        if let Some(strict) = strict_ssrc {
+            self.strict_ssrc = strict;
+        }
+        self
+    }
     #[cfg(test)]
     pub fn local(address: std::net::SocketAddr) -> Self {
         assert!(address.ip().is_loopback());
@@ -199,6 +219,7 @@ impl Media {
         let tcp_mode = match self.rtp_mode {
             RtpMode::Udp => "0",
             RtpMode::TcpPassive => "1",
+            RtpMode::TcpActive => "2",
         };
         let mut params = vec![
             ("port", "0"),
@@ -212,6 +233,19 @@ impl Media {
         u16::try_from(json["port"].as_u64()?)
             .ok()
             .filter(|p| *p > 0)
+    }
+    pub async fn connect_rtp(&self, stream: &str, dst_url: &str, dst_port: u16) -> bool {
+        let port = dst_port.to_string();
+        self.call(
+            "connectRtpServer",
+            &[
+                ("stream_id", stream),
+                ("dst_url", dst_url),
+                ("dst_port", &port),
+            ],
+        )
+        .await
+        .is_some()
     }
     pub async fn online(&self, stream: &str) -> Option<bool> {
         self.call(
@@ -278,6 +312,14 @@ impl Media {
         url.set_path(&format!("rtp/{stream}.live.flv"));
         if !play_token.is_empty() {
             url.query_pairs_mut().append_pair("token", play_token);
+        }
+        url.to_string()
+    }
+    pub fn hls_playback(&self, stream: &str, hls_token: &str) -> String {
+        let mut url = self.base.clone();
+        url.set_path(&format!("rtp/{stream}/hls.m3u8"));
+        if !hls_token.is_empty() {
+            url.query_pairs_mut().append_pair("token", hls_token);
         }
         url.to_string()
     }
@@ -402,6 +444,46 @@ mod tests {
         let form = rx.recv().await.unwrap();
         assert!(form.contains("tcp_mode=1"), "{form}");
         assert!(!form.contains("ssrc="), "{form}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_active_open_connect_and_hls_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = Router::new().route(
+            "/index/api/{method}",
+            post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((method.clone(), body)).await.unwrap();
+                    Json(match method.as_str() {
+                        "openRtpServer" => json!({"code":0,"port":30032}),
+                        "connectRtpServer" => json!({"code":0}),
+                        _ => json!({"code":-1}),
+                    })
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr).with_overrides(Some(RtpMode::TcpActive), Some(false));
+        assert_eq!(node.rtp_mode, RtpMode::TcpActive);
+        assert_eq!(node.open("wvp_act", "0200000010").await, Some(30032));
+        let (m1, f1) = rx.recv().await.unwrap();
+        assert_eq!(m1, "openRtpServer");
+        assert!(f1.contains("tcp_mode=2"), "{f1}");
+        assert!(!f1.contains("ssrc="), "{f1}");
+        assert!(node.connect_rtp("wvp_act", "127.0.0.1", 41002).await);
+        let (m2, f2) = rx.recv().await.unwrap();
+        assert_eq!(m2, "connectRtpServer");
+        assert!(f2.contains("stream_id=wvp_act"), "{f2}");
+        assert!(f2.contains("dst_url=127.0.0.1"), "{f2}");
+        assert!(f2.contains("dst_port=41002"), "{f2}");
+        assert!(
+            node.hls_playback("wvp_act", "hlstok99")
+                .ends_with("/rtp/wvp_act/hls.m3u8?token=hlstok99")
+        );
         task.abort();
     }
 }

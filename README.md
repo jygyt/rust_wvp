@@ -91,11 +91,12 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 
 先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、主/子码流档位选择（默认单屏主码流、多屏子码流，子码流下发 GB/T 28181 `a=streamnumber:1`）、多画面互斥单路声音开关、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264 的桌面浏览器为基线，默认静音起播。
 
-- 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体默认使用 UDP RTP/PS；可在 data/zlm.json 中设置 `"rtp_mode": "tcp_passive"` 切换为 GB/T 28181 TCP 被动收流（`TCP/RTP/AVP` + `a=setup:passive`），或设置 `"strict_ssrc": false` 关闭 ZLM 端口的严格 SSRC 过滤以兼容非标准摄像机。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
-- 点击预览会在配置的节点申请动态端口，按 `(channel_id, profile)` 共享源流（同通道的主码流与子码流各自独立建流与复用）。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，并在续租就绪时为每个观看租约签发短期单次播放票据（`?token=...`），浏览器直连 ZLM 的 `/rtp/{stream}.live.flv?token=...`。此版本不会自动修改远端节点配置。
+- 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体默认使用 UDP RTP/PS；可在 `data/zlm.json` 中全局设置 `"rtp_mode": "udp" | "tcp_passive" | "tcp_active"` 与 `"strict_ssrc": true | false`，亦可在「设备列表 → 详情/信令」或 `POST /api/v1/devices/{id}/config` 按单台设备独立覆写传输模式与 SSRC 校验策略。TCP 主动收流模式（`tcp_active`）会以 `tcp_mode=2` 申请端口并下发 `a=setup:active`，收到设备 `200 OK` 后解析对端 SDP 地址与端口并调用 ZLM `connectRtpServer` 主动建连。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
+- 点击预览会在配置的节点申请动态端口，按 `(channel_id, profile)` 共享源流（同通道的主码流与子码流各自独立建流与复用）。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，并在续租就绪时为每个观看租约同时返回短期单次 WS-FLV 地址（`/rtp/{stream}.live.flv?token=...`）与有限窗口 HLS 播放地址（`/rtp/{stream}/hls.m3u8?token=...`）。监控墙支持 `WebRTC 优先 / WS-FLV / HLS 回退` 协议切换，多屏自动切回 WS-FLV 并默认子码流以遵循流控策略。此版本不会自动修改远端节点配置。
+- H.265 转码与回退策略抽象位于 `crates/server/src/transcode.rs`（`GET /api/v1/media/transcode-policy`），按「H.264 子码流 → 独立 FFmpeg 转码 Worker → 客户端软解」顺序决策。
 - POST /api/v1/live-sessions 接收 `channel_id` 与可选 `profile`（`"main"` 或 `"sub"`，默认 `"main"`），返回 `lease`；GET /api/v1/live-sessions 按调用者权限返回活跃源流与观看租约，POST /api/v1/live-sessions/{channel_id}/revoke 可按 viewer ID 单独断开指定观看者而不影响同通道其他观看者（对应顶部「活跃会话」弹窗）。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，最后一个租约释放后宽限 10 秒再拆流。
 - 活跃 SIP Dialog 关键元组持久化保存在 SQLite 的 `active_dialogs` 表中；控制服务异常退出并重启后，启动阶段（以及首次通过「SIP 设置」启动监听时）会自动扫描遗留的 `wvp_` 命名空间记录，向设备发送合法 `BYE`（UDP 支持短时重传）并调用 ZLM `closeRtpServer` 回收端口。
-- 限制：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；未部署 ZLM Hook 时浏览器仍可直连播放，但知道 URL 的其他客户端可能在源流存续期间访问视频。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。HLS 回退、录像回放与 PostgreSQL 尚未实现。
+- 限制：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；对于无状态 `hls` 协议，`on_play` 执行 30 秒有限窗口 + 首次来源 IP 绑定鉴权，租约停止、过期或撤权后立即拒绝后续分片/播放列表请求。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。录像回放与 PostgreSQL 尚未实现。
 - 验证：`cargo test --locked` 在回环地址覆盖 SIP、ZLM 管理与回调接口、同角色防越权联检、主子码流隔离及崩溃恢复，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC/子码流兼容性、双浏览器观看撤权与重启后的端口和对话回收。
 
 ## 低延迟播放与云台

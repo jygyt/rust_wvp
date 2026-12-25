@@ -12,10 +12,35 @@ pub(super) struct Response {
     to: String,
     contact: Option<String>,
     method: String,
+    body: String,
+}
+pub struct InviteOutcome {
+    pub established: bool,
+    pub remote_rtp: Option<(String, u16)>,
+}
+fn parse_sdp_endpoint(sdp: &str) -> Option<(String, u16)> {
+    let mut ip: Option<String> = None;
+    let mut port: Option<u16> = None;
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("c=IN IP4 ") {
+            let addr = rest.split('/').next().unwrap_or(rest).trim();
+            if !addr.is_empty() {
+                ip = Some(addr.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("m=video ")
+            && let Some(p) = rest.split_whitespace().next()
+            && let Ok(v) = p.parse::<u16>()
+            && v > 0
+        {
+            port = Some(v);
+        }
+    }
+    Some((ip?, port?))
 }
 impl Presence {
     pub(super) fn route(&self, peer: Peer, packet: &[u8]) -> Option<String> {
-        let (headers, _) = std::str::from_utf8(packet).ok()?.split_once("\r\n\r\n")?;
+        let (headers, body) = std::str::from_utf8(packet).ok()?.split_once("\r\n\r\n")?;
         let mut lines = headers.split("\r\n");
         let first = lines.next()?;
         let mut h = HashMap::new();
@@ -46,6 +71,7 @@ impl Presence {
                 method: "BYE".into(),
                 to,
                 contact: None,
+                body: String::new(),
             });
             return Some(req.response(peer, "200 OK", ""));
         }
@@ -69,6 +95,7 @@ impl Presence {
             to,
             contact,
             method: cseq.split_once(' ')?.1.into(),
+            body: body.to_owned(),
         });
         None
     }
@@ -259,28 +286,40 @@ impl Dialog {
     async fn send(&self, raw: String) -> bool {
         self.output.send((self.peer, raw)).await.is_ok()
     }
-    async fn answer(&mut self, r: Response) -> bool {
+    async fn answer(&mut self, r: Response) -> InviteOutcome {
         let ok = (200..300).contains(&r.code);
+        let remote_rtp = if ok {
+            parse_sdp_endpoint(&r.body)
+        } else {
+            None
+        };
         self.to = r.to;
         if ok && let Some(target) = r.contact {
             self.target = target
         }
         let ack = self.request("ACK", "", "", !ok);
         self.ack = Some(ack.clone());
-        self.send(ack).await && ok
+        InviteOutcome {
+            established: self.send(ack).await && ok,
+            remote_rtp,
+        }
     }
     pub async fn invite(
         &mut self,
         ip: std::net::Ipv4Addr,
         port: u16,
         ssrc: &str,
-        tcp_passive: bool,
+        rtp_mode: crate::zlm::RtpMode,
         sub_stream: bool,
-    ) -> bool {
-        let (proto, tcp_attrs) = if tcp_passive {
-            ("TCP/RTP/AVP", "a=setup:passive\r\na=connection:new\r\n")
-        } else {
-            ("RTP/AVP", "")
+    ) -> InviteOutcome {
+        let (proto, tcp_attrs) = match rtp_mode {
+            crate::zlm::RtpMode::Udp => ("RTP/AVP", ""),
+            crate::zlm::RtpMode::TcpPassive => {
+                ("TCP/RTP/AVP", "a=setup:passive\r\na=connection:new\r\n")
+            }
+            crate::zlm::RtpMode::TcpActive => {
+                ("TCP/RTP/AVP", "a=setup:active\r\na=connection:new\r\n")
+            }
         };
         let profile_attr = if sub_stream {
             "a=streamnumber:1\r\n"
@@ -293,7 +332,10 @@ impl Dialog {
         );
         let request = self.request("INVITE", &body, ssrc, true);
         if !self.send(request.clone()).await {
-            return false;
+            return InviteOutcome {
+                established: false,
+                remote_rtp: None,
+            };
         }
         let start = Instant::now();
         let mut retry = Duration::from_millis(500);
@@ -314,7 +356,10 @@ impl Dialog {
         if provisional {
             self.send(self.request("CANCEL", "", "", true)).await;
         }
-        false
+        InviteOutcome {
+            established: false,
+            remote_rtp: None,
+        }
     }
     pub async fn poll(&mut self) -> bool {
         while let Ok(r) = self.rx.try_recv() {
@@ -347,7 +392,7 @@ impl Dialog {
                 }
                 if let Some(ack) = &self.ack {
                     self.send(ack.clone()).await;
-                } else if self.answer(r).await && !bye {
+                } else if self.answer(r).await.established && !bye {
                     self.send(self.request("BYE", "", "", false)).await;
                     bye = true;
                 }

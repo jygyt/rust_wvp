@@ -37,7 +37,7 @@
   - 前端：设备详情展示厂商/型号/固件与手工触发信息同步；通道目录支持「按设备 / 按行政区划 / 按业务分组」多级树切换。
   - 验收：回环模拟 `DeviceInfo`、`DeviceStatus`、Catalog `NOTIFY`（ADD/DEL/UPDATE）与多级父子目录测试全通过。
 
-- [ ] **T03 TCP 主动收流、设备级传输策略与 HLS 窗口撤权（A04 补全）**
+- [x] **T03 TCP 主动收流、设备级传输策略与 HLS 窗口撤权（A04 补全）**
   - 后端：设备级配置支持覆盖 `rtp_mode`（`udp` / `tcp_passive` / `tcp_active`）与 `strict_ssrc`；实现 TCP 主动收流（解析设备 `200 OK` SDP 地址端口并调用 ZLM `connectRtpServer`）；提供 HLS 播放地址（`/rtp/{stream}/hls.m3u8?token=...`）及 `on_play` 对 HLS 协议的租约+来源 IP 有限窗口鉴权与撤权失效；保留 H.265 转码 Worker 抽象与回退策略接口。
   - 前端：设备编辑支持配置传输模式与 SSRC 策略；监控墙协议选择增加 HLS 回退（支持原生 HLS 或平滑提示），并在多屏/窄屏下遵循流控策略。
   - 验收：回环模拟 TCP 主动模式 `INVITE -> 200 OK -> connectRtpServer` 与 HLS 租约撤销后拒绝 `on_play` 测试全通过。

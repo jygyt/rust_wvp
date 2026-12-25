@@ -21,9 +21,15 @@ import "./live.css";
 type Device = { id: string; name: string; status: string };
 type StreamProfile = "main" | "sub";
 type ProfilePolicy = "auto" | StreamProfile;
+type PlayProtocol = "rtc" | "flv" | "hls";
 type View = { channel: Channel; key: number };
 type Session = { lease: string };
-type Stream = { state: string; profile?: StreamProfile; url: string | null };
+type Stream = {
+  state: string;
+  profile?: StreamProfile;
+  url: string | null;
+  hls_url?: string | null;
+};
 const errors: Record<string, string> = {
   sip_error: "设备未接听或拒绝点播",
   rtp_error: "媒体节点无法分配 RTP 端口",
@@ -58,17 +64,20 @@ function Player({
   profile,
   muted,
   retry,
-  rtc,
+  proto,
+  onSwitchFlv,
   report,
 }: {
   channel: Channel;
   profile: StreamProfile;
   muted: boolean;
   retry: () => void;
-  rtc: boolean;
+  proto: PlayProtocol;
+  onSwitchFlv: () => void;
   report: (lease: string) => void;
 }) {
   const [protocol, label] = useState("");
+  const [hlsFallbackNotice, setHlsFallbackNotice] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const [hint, set] = useState("正在申请视频流…"),
     [error, warn] = useState("");
@@ -81,16 +90,24 @@ function Player({
       lease = "",
       timer = 0,
       firstFrame = 0;
+    let hlsAttached = false;
     let player:
       ReturnType<typeof import("mpegts.js").default.createPlayer> | undefined;
     let peer: RTCPeerConnection | undefined;
     let attempt: AbortController | undefined;
+    setHlsFallbackNotice(false);
     function closeRtc() {
       attempt?.abort();
       attempt = undefined;
       peer?.close();
       peer = undefined;
       el.srcObject = null;
+    }
+    function closeHls() {
+      if (!hlsAttached) return;
+      hlsAttached = false;
+      el.removeAttribute("src");
+      el.load();
     }
     function release() {
       if (!lease) return;
@@ -104,6 +121,7 @@ function Player({
       report("");
       release();
       closeRtc();
+      closeHls();
       const old = player;
       player = undefined;
       old?.destroy();
@@ -121,16 +139,55 @@ function Player({
         set("");
       }
     };
+    const mediaError = () => {
+      if (active && hlsAttached) {
+        fail("HLS 播放失败或租约已失效，请重试");
+      }
+    };
     el.addEventListener("playing", playing);
+    el.addEventListener("error", mediaError);
+    function attachNativeHls(hlsUrl: string): boolean {
+      const canNative = Boolean(
+        el.canPlayType("application/vnd.apple.mpegurl") ||
+          el.canPlayType("application/x-mpegURL"),
+      );
+      if (!canNative) return false;
+      label("HLS");
+      set("正在缓冲 HLS 分片…");
+      hlsAttached = true;
+      el.src = hlsUrl;
+      firstFrame = window.setTimeout(
+        () => fail("HLS 首帧超时，请检查 ZLM HLS 生成"),
+        20000,
+      );
+      void el.play().catch(() => {
+        el.muted = true;
+        return el.play().catch(() => {});
+      });
+      return true;
+    }
     async function poll() {
       try {
         const result = await post<Stream>("/" + channel.id + "/renew", {
           lease,
         });
         if (!active) return;
-        if (result.state === "ready" && result.url) {
-          if (!player && !peer) {
-            if (rtc && typeof RTCPeerConnection !== "undefined") {
+        if (result.state === "ready" && (result.url || result.hls_url)) {
+          if (!player && !peer && !hlsAttached) {
+            if (proto === "hls") {
+              if (!result.hls_url) {
+                return fail("服务端未返回 HLS 地址");
+              }
+              if (!attachNativeHls(result.hls_url)) {
+                setHlsFallbackNotice(true);
+                return fail(
+                  "当前浏览器不支持原生 HLS 播放，可一键切回 WS-FLV",
+                );
+              }
+            }
+          }
+          if (!player && !peer && !hlsAttached) {
+            if (proto === "rtc" && typeof RTCPeerConnection !== "undefined") {
               set("正在连接 WebRTC…");
               attempt = new AbortController();
               const controller = attempt;
@@ -158,34 +215,44 @@ function Player({
               }
             }
           }
-          if (!player && !peer) {
+          if (!player && !peer && !hlsAttached && result.url) {
             label("WS-FLV");
-            if (!rtc) set("正在解码…");
+            if (proto === "flv") set("正在解码…");
             const { default: mpeg } = await import("mpegts.js");
             if (!active) return;
-            if (!mpeg.isSupported()) return fail("浏览器不支持 MSE 播放");
-            player = mpeg.createPlayer(
-              { type: "flv", isLive: true, url: result.url },
-              { enableStashBuffer: false, liveBufferLatencyChasing: true },
-            );
-            player.on(mpeg.Events.ERROR, () =>
-              fail("播放失败，请检查 WS-FLV、播放鉴权或编码"),
-            );
-            player.attachMediaElement(el);
-            firstFrame = window.setTimeout(
-              () => fail("首帧超时，请检查设备编码"),
-              15000,
-            );
-            player.load();
-            await el.play().catch(() => {
-              el.muted = true;
-              return el.play();
-            });
+            if (!mpeg.isSupported()) {
+              if (result.hls_url && attachNativeHls(result.hls_url)) {
+                /* fell back to native HLS */
+              } else {
+                return fail("浏览器不支持 MSE 播放");
+              }
+            } else {
+              player = mpeg.createPlayer(
+                { type: "flv", isLive: true, url: result.url },
+                { enableStashBuffer: false, liveBufferLatencyChasing: true },
+              );
+              player.on(mpeg.Events.ERROR, () =>
+                fail("播放失败，请检查 WS-FLV、播放鉴权或编码"),
+              );
+              player.attachMediaElement(el);
+              firstFrame = window.setTimeout(
+                () => fail("首帧超时，请检查设备编码"),
+                15000,
+              );
+              player.load();
+              await el.play().catch(() => {
+                el.muted = true;
+                return el.play();
+              });
+            }
           }
         } else if (result.state !== "starting")
           return fail(errors[result.state] ?? "点播失败");
         if (active)
-          timer = window.setTimeout(poll, player || peer ? 8000 : 800);
+          timer = window.setTimeout(
+            poll,
+            player || peer || hlsAttached ? 8000 : 800,
+          );
       } catch (e) {
         fail((e as Error).message);
       }
@@ -205,9 +272,10 @@ function Player({
     return () => {
       window.removeEventListener("pagehide", stop);
       el.removeEventListener("playing", playing);
+      el.removeEventListener("error", mediaError);
       stop();
     };
-  }, [channel.id, profile, rtc]);
+  }, [channel.id, profile, proto]);
   return (
     <>
       <video muted={muted} playsInline ref={video} />
@@ -220,10 +288,15 @@ function Player({
         <div className="live-hint" role="status">
           {error || hint}
           {error && (
-            <button onClick={retry}>
-              <RotateCcw size={14} />
-              重试
-            </button>
+            <div className="ov-row-actions">
+              <button onClick={retry}>
+                <RotateCcw size={14} />
+                重试
+              </button>
+              {hlsFallbackNotice && (
+                <button onClick={onSwitchFlv}>切换 WS-FLV</button>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -251,7 +324,7 @@ export function Live({
     [q, search] = useState(""),
     [sidebar, show] = useState(true);
   const [ptz, toggle] = useState(false);
-  const [preferRtc, prefer] = useState(size === 1);
+  const [proto, setProto] = useState<PlayProtocol>(size === 1 ? "rtc" : "flv");
   const [profilePolicy, setProfilePolicy] = useState<ProfilePolicy>("auto");
   const [soundTile, setSoundTile] = useState<number | null>(null);
   const activeProfile: StreamProfile =
@@ -308,11 +381,12 @@ export function Live({
         <select
           className="policy"
           aria-label="播放协议"
-          value={preferRtc ? "rtc" : "flv"}
-          onChange={(e) => prefer(e.target.value === "rtc")}
+          value={proto}
+          onChange={(e) => setProto(e.target.value as PlayProtocol)}
         >
           <option value="rtc">WebRTC 优先</option>
           <option value="flv">WS-FLV</option>
+          <option value="hls">HLS 回退</option>
         </select>
         <select
           className="policy"
@@ -343,7 +417,7 @@ export function Live({
                 update(retained);
                 select(0);
                 layout(n);
-                prefer(n === 1);
+                setProto((cur) => (n === 1 ? (cur === "hls" ? "hls" : "rtc") : "flv"));
               }}
             >
               {n}
@@ -434,10 +508,11 @@ export function Live({
               >
                 {v ? (
                   <Player
-                    key={v.key + "-" + preferRtc + "-" + activeProfile}
+                    key={v.key + "-" + proto + "-" + activeProfile}
                     profile={activeProfile}
                     muted={soundTile !== i}
-                    rtc={preferRtc}
+                    proto={proto}
+                    onSwitchFlv={() => setProto("flv")}
                     report={(value) =>
                       bind((old) => {
                         const next = { ...old };

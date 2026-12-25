@@ -5,6 +5,7 @@ mod live;
 mod share;
 mod sip;
 mod store;
+mod transcode;
 mod zlm;
 use auth::{account, authorize};
 use axum::{
@@ -28,6 +29,7 @@ struct App {
     live: live::Pool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
+    transcoder: Arc<dyn transcode::TranscodeWorker>,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
@@ -64,6 +66,8 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         ("devices", "max_channels", "INTEGER NOT NULL DEFAULT 0"),
         ("devices", "device_status", "TEXT NOT NULL DEFAULT ''"),
         ("devices", "device_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "rtp_mode", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "strict_ssrc", "INTEGER"),
         ("devices", "info_updated", "TEXT"),
         ("devices", "status_updated", "TEXT"),
         ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
@@ -91,6 +95,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live: Default::default(),
         hook,
+        transcoder: Arc::new(transcode::NoopTranscodeWorker),
     };
     auth::sync_all_permissions(&app).await?;
     Ok(app)
@@ -121,7 +126,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.info_updated,d.status_updated FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.info_updated,d.status_updated FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -146,6 +151,8 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
                     "max_channels": r.get::<i64, _>("max_channels"),
                     "device_status": r.get::<String, _>("device_status"),
                     "device_reason": r.get::<String, _>("device_reason"),
+                    "rtp_mode": r.get::<String, _>("rtp_mode"),
+                    "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
                     "info_updated": r.get::<Option<String>, _>("info_updated"),
                     "status_updated": r.get::<Option<String>, _>("status_updated"),
                 })
@@ -480,6 +487,86 @@ async fn subscribe_catalog(
         Err(Code::CONFLICT)
     }
 }
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+#[derive(Deserialize)]
+struct DeviceConfigUpdate {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    rtp_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    strict_ssrc: Option<Option<bool>>,
+}
+async fn update_device_config(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(p): Json<DeviceConfigUpdate>,
+) -> Result<Code, Code> {
+    let actor = authorize(&a, &h, "device:add", &id).await?;
+    let current: Option<(String, String, Option<i64>)> =
+        sqlx::query_as("SELECT name,rtp_mode,strict_ssrc FROM devices WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?;
+    let Some((cur_name, cur_mode, cur_ssrc)) = current else {
+        return Err(Code::NOT_FOUND);
+    };
+    let next_name = match p.name {
+        Some(n) => {
+            let trimmed = n.trim();
+            if !(1..=80).contains(&trimmed.chars().count()) {
+                return Err(Code::BAD_REQUEST);
+            }
+            trimmed.to_owned()
+        }
+        None => cur_name,
+    };
+    let next_mode = match p.rtp_mode {
+        Some(m) => {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && zlm::RtpMode::parse(trimmed).is_none() {
+                return Err(Code::BAD_REQUEST);
+            }
+            trimmed.to_owned()
+        }
+        None => cur_mode,
+    };
+    let next_ssrc = match p.strict_ssrc {
+        Some(opt) => opt.map(i64::from),
+        None => cur_ssrc,
+    };
+    sqlx::query("UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=? WHERE id=?")
+        .bind(&next_name)
+        .bind(&next_mode)
+        .bind(next_ssrc)
+        .bind(&id)
+        .execute(&a.db)
+        .await
+        .map_err(internal)?;
+    let detail = format!(
+        "rtp_mode={} strict_ssrc={}",
+        if next_mode.is_empty() {
+            "default"
+        } else {
+            &next_mode
+        },
+        match next_ssrc {
+            None => "default",
+            Some(0) => "false",
+            Some(_) => "true",
+        }
+    );
+    audit::record(&a.db, &actor, "device.config.save", &id, &detail).await;
+    Ok(Code::OK)
+}
 async fn sync_catalog(
     State(a): State<App>,
     h: HeaderMap,
@@ -665,11 +752,13 @@ fn router(a: App) -> Router {
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
         .route("/api/v1/live-sessions/{id}/revoke", post(live::revoke))
         .route("/api/v1/media/check", post(check_zlm))
+        .route("/api/v1/media/transcode-policy", get(transcode::policy))
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/channels", get(channels).post(add_channel))
         .route("/api/v1/channels/tree", get(channels_tree))
         .route("/api/v1/devices/{id}/catalog", post(sync_catalog))
+        .route("/api/v1/devices/{id}/config", post(update_device_config))
         .route("/api/v1/devices/{id}/info", post(sync_info))
         .route("/api/v1/devices/{id}/subscribe", post(subscribe_catalog))
         .route("/api/v1/devices", get(devices).post(add))

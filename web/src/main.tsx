@@ -67,6 +67,8 @@ type Device = {
   max_channels?: number;
   device_status?: string;
   device_reason?: string;
+  rtp_mode?: string;
+  strict_ssrc?: boolean | null;
   info_updated?: string | null;
   status_updated?: string | null;
 };
