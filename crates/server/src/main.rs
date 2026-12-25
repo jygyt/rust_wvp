@@ -1080,8 +1080,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    let storage_cfg = wvp_storage::parse_storage_config(
+        std::env::var("WVP_ENV").ok().as_deref(),
+        std::env::var("WVP_DATABASE_URL").ok().as_deref(),
+        std::env::var("WVP_SESSION_BACKEND").ok().as_deref(),
+    )
+    .map_err(std::io::Error::other)?;
     std::fs::create_dir_all("data")?;
-    let app = init("sqlite://data/wvp.db?mode=rwc").await?;
+    let db_url = if storage_cfg.database_url.starts_with("sqlite:") {
+        storage_cfg.database_url.as_str()
+    } else {
+        "sqlite://data/wvp.db?mode=rwc"
+    };
+    let app = init(db_url).await?;
     let _ = app
         .media
         .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))

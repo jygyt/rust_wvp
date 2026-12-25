@@ -1,12 +1,34 @@
-//! SQLite persistence layer: schema migrations, Sa-Token `SaStorage` implementation, and audit storage.
+//! Multi-backend persistence layer (SQLite + PostgreSQL):
+//! schema migrations, `SaStorage` implementations, abstract `Repository`, and startup guard.
+pub mod conformance;
+pub mod pg;
+pub mod repo;
+
+pub use pg::{PgStore, SCHEMA_PG_SQL, init_postgres_schema};
+pub use repo::{
+    AuditEntry, ChannelRecord, DeviceRecord, PgRepo, Repository, RunMode, SessionBackend,
+    SqliteRepo, StorageConfig, assert_schema_table_parity, parse_storage_config,
+};
+
 use sa_token_adapter::storage::*;
-use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 pub struct Store(pub SqlitePool);
+
+impl Store {
+    pub async fn purge_expired(&self) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query(
+            "DELETE FROM sessions WHERE deadline IS NOT NULL AND deadline <= unixepoch('subsec')*1000",
+        )
+        .execute(&self.0)
+        .await?;
+        Ok(res.rows_affected())
+    }
+}
 
 fn err(e: sqlx::Error) -> StorageError {
     StorageError::OperationFailed(e.to_string())
@@ -297,5 +319,57 @@ mod tests {
         let rec = audit_recent(&pool, 5).await;
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0]["detail"], "okline");
+    }
+
+    #[tokio::test]
+    async fn t13_production_guard_rejects_in_memory_storage() {
+        // Production + memory session storage MUST be rejected.
+        assert!(parse_storage_config(
+            Some("production"),
+            Some("postgres://user:pw@127.0.0.1:5432/wvp"),
+            Some("memory"),
+        )
+        .is_err());
+        // Production + sqlite::memory: MUST be rejected.
+        assert!(parse_storage_config(Some("production"), Some("sqlite::memory:"), Some("database")).is_err());
+        // Production + persistent Postgres + database session storage MUST succeed.
+        let cfg = parse_storage_config(
+            Some("production"),
+            Some("postgres://user:pw@127.0.0.1:5432/wvp"),
+            Some("database"),
+        )
+        .unwrap();
+        assert_eq!(cfg.mode, RunMode::Production);
+        assert_eq!(cfg.session_backend, SessionBackend::Database);
+    }
+
+    #[tokio::test]
+    async fn t13_sqlite_and_pg_schema_parity_and_dual_conformance() {
+        // Verify PG schema defines every single table that SQLite schema defines.
+        assert_schema_table_parity(SCHEMA_SQL, SCHEMA_PG_SQL);
+
+        // Run full session + repository conformance suite on SQLite.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        init_sqlite_schema(&pool).await.unwrap();
+        let store = Store(pool.clone());
+        let repo = SqliteRepo(pool.clone());
+        conformance::run_session_conformance(&store).await;
+        conformance::run_repository_conformance(&repo).await;
+
+        // If WVP_TEST_PG_URL is provided in environment, run the EXACT SAME suite against PostgreSQL!
+        if let Ok(pg_url) = std::env::var("WVP_TEST_PG_URL")
+            && !pg_url.trim().is_empty()
+        {
+            let pg_pool = sqlx::PgPool::connect(&pg_url).await.unwrap();
+            init_postgres_schema(&pg_pool).await.unwrap();
+            let pg_store = PgStore(pg_pool.clone());
+            let pg_repo = PgRepo(pg_pool);
+            conformance::run_session_conformance(&pg_store).await;
+            conformance::run_repository_conformance(&pg_repo).await;
+        }
     }
 }
