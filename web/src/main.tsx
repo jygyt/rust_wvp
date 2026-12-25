@@ -16,6 +16,7 @@ import { Cascade } from "./cascade";
 import { Jt808Panel } from "./jt808";
 import { OnvifDiscoverDialog, OnvifPanel } from "./onvif-dialog";
 import { VendorSdkPanel } from "./vendor";
+import { SecurityPanel } from "./security";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -81,6 +82,8 @@ type Device = {
   rtp_mode?: string;
   strict_ssrc?: boolean | null;
   network_zone?: string;
+  gb35114_enabled?: boolean;
+  sgcc_b_enabled?: boolean;
   info_updated?: string | null;
   status_updated?: string | null;
 };
@@ -556,7 +559,9 @@ function Devices({
                                 ? "媒体节点"
                                 : tab === "cascade"
                                   ? "国标级联"
-                                  : "国标设备"}
+                                  : tab === "security"
+                                    ? "安全与国密"
+                                    : "国标设备"}
           </h1>
           <div className="flex flex-wrap gap-2 justify-end">
             {canPlay && (
@@ -676,6 +681,14 @@ function Devices({
               审计日志
             </button>
           )}
+          {(canUsers || canSip) && (
+            <button
+              aria-pressed={tab === "security"}
+              onClick={() => view("security")}
+            >
+              安全与国密
+            </button>
+          )}
         </nav>
         {feedback && <p role="alert">{feedback}</p>}
         {tab === "overview" ? (
@@ -698,6 +711,13 @@ function Devices({
           />
         ) : tab === "audit" && canUsers ? (
           <AuditLogs />
+        ) : tab === "security" && (canUsers || canSip) ? (
+          <SecurityPanel
+            devices={rows ?? []}
+            canUsers={canUsers}
+            canAdd={canAdd}
+            onRefreshDevices={() => void load()}
+          />
         ) : tab === "access" && canUsers ? (
           <AccessControl
             currentUser={user}

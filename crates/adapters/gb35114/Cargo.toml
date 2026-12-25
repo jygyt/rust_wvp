@@ -1,0 +1,9 @@
+[package]
+name = "wvp-adapter-gb35114"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rand = "0.8"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }

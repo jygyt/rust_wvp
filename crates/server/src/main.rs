@@ -13,6 +13,7 @@ mod media_pool;
 mod onvif_gw;
 mod record;
 mod s3_archive;
+mod security;
 mod share;
 mod sip;
 mod stream;
@@ -50,6 +51,7 @@ struct App {
     jt808: jt808_gw::Jt808Pool,
     onvif: onvif_gw::OnvifPool,
     vendor: vendor_gw::VendorPool,
+    security: security::SecurityState,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
     cluster: cluster::ClusterConfig,
@@ -112,6 +114,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         jt808: Default::default(),
         onvif: Default::default(),
         vendor: Default::default(),
+        security: Default::default(),
         talk: Default::default(),
         metrics,
         cluster: cluster::ClusterConfig::from_env(),
@@ -149,7 +152,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.gb_version,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.gb_version,d.gb35114_enabled,d.sgcc_b_enabled,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -180,6 +183,8 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
                     "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
                     "network_zone": r.get::<String, _>("network_zone"),
                     "gb_version": r.get::<String, _>("gb_version"),
+                    "gb35114_enabled": r.get::<i64, _>("gb35114_enabled") != 0,
+                    "sgcc_b_enabled": r.get::<i64, _>("sgcc_b_enabled") != 0,
                     "info_updated": r.get::<Option<String>, _>("info_updated"),
                     "status_updated": r.get::<Option<String>, _>("status_updated"),
                 })
@@ -1159,6 +1164,30 @@ fn router(a: App) -> Router {
         .route(
             "/api/v1/vendor/channels/{id}/playback",
             post(vendor_gw::playback_start),
+        )
+        .route("/api/v1/security/status", get(security::status))
+        .route("/api/v1/security/ca/init", post(security::init_ca))
+        .route("/api/v1/security/certs/issue", post(security::issue_cert))
+        .route(
+            "/api/v1/security/devices/{id}/config",
+            post(security::update_device_security),
+        )
+        .route(
+            "/api/v1/security/gb35114/challenge",
+            post(security::gb35114_challenge),
+        )
+        .route(
+            "/api/v1/security/gb35114/verify",
+            post(security::gb35114_verify),
+        )
+        .route(
+            "/api/v1/security/gb35114/vkek",
+            post(security::negotiate_vkek),
+        )
+        .route("/api/v1/security/sgcc-b/sync", post(security::sgcc_b_sync))
+        .route(
+            "/api/v1/security/sgcc-b/resources",
+            get(security::sgcc_b_resources),
         )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))

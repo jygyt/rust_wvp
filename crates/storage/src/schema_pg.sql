@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS devices(
   network_zone TEXT NOT NULL DEFAULT 'lan',
   lease_epoch BIGINT NOT NULL DEFAULT 0,
   gb_version TEXT NOT NULL DEFAULT '2016',
+  gb35114_enabled INTEGER NOT NULL DEFAULT 0,
+  sgcc_b_enabled INTEGER NOT NULL DEFAULT 0,
   created TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -508,4 +510,44 @@ CREATE TABLE IF NOT EXISTS vendor_channels(
   stream_id TEXT NOT NULL UNIQUE,
   online INTEGER NOT NULL DEFAULT 1,
   UNIQUE(vendor_device_id, channel_no)
+);
+
+CREATE TABLE IF NOT EXISTS gm_certificates(
+  id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  device_id TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL,
+  issuer TEXT NOT NULL,
+  serial TEXT NOT NULL UNIQUE,
+  pub_hex TEXT NOT NULL,
+  priv_hex TEXT NOT NULL DEFAULT '',
+  cert_json TEXT NOT NULL,
+  is_ca INTEGER NOT NULL DEFAULT 0,
+  not_before BIGINT NOT NULL,
+  not_after BIGINT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gm_vkek_keys(
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  key_version INTEGER NOT NULL,
+  iv_hex TEXT NOT NULL,
+  wrapped_hex TEXT NOT NULL,
+  sig_hex TEXT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  created TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sgcc_b_resources(
+  id TEXT PRIMARY KEY,
+  res_code TEXT NOT NULL UNIQUE,
+  parent_code TEXT NOT NULL DEFAULT '',
+  res_name TEXT NOT NULL,
+  res_type TEXT NOT NULL DEFAULT 'IPC',
+  status TEXT NOT NULL DEFAULT 'ON',
+  device_id TEXT NOT NULL DEFAULT '',
+  updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

@@ -6256,3 +6256,246 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     );
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
+    use wvp_adapter_gb35114::{
+        crypto::hex_decode,
+        gb35114::{GmCert, VkekEnvelope, build_device_auth_proof, unwrap_vkek},
+        sgcc_b::{SgccResource, build_resource_push_xml},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/gb35114.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Sec-Admin-12345","setup":true})),
+    )
+    .await;
+    assert_eq!(lr.status(), 204);
+    let admin = lr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 1. Register a GB device and toggle GB 35114 & SGCC B flags
+    assert_eq!(
+        call(
+            &a,
+            "devices",
+            &admin,
+            Some(json!({"id": "34020000001320000099", "name": "国密测试球机"})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let cfg = call(
+        &a,
+        "security/devices/34020000001320000099/config",
+        &admin,
+        Some(json!({"gb35114_enabled": true, "sgcc_b_enabled": true})),
+    )
+    .await;
+    assert_eq!(cfg.status(), 200);
+
+    // 2. Initialize pure-Rust SM2 root CA & platform certificate
+    let ca_res = call(&a, "security/ca/init", &admin, Some(json!({}))).await;
+    assert_eq!(ca_res.status(), 201);
+    let cav: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ca_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    let srv_pub = cav["platform_cert"]["pub_hex"].as_str().unwrap().to_owned();
+
+    // 3. Issue valid & expired device certificates
+    let ok_cert_r = call(
+        &a,
+        "security/certs/issue",
+        &admin,
+        Some(json!({"device_id": "34020000001320000099", "ttl_secs": 86400})),
+    )
+    .await;
+    assert_eq!(ok_cert_r.status(), 201);
+    let ok_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ok_cert_r.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    let ok_cert: GmCert = serde_json::from_value(ok_v["cert"].clone()).unwrap();
+    let ok_priv = ok_v["device_priv_hex"].as_str().unwrap().to_owned();
+
+    let exp_cert_r = call(
+        &a,
+        "security/certs/issue",
+        &admin,
+        Some(json!({
+            "device_id": "34020000001320000088",
+            "not_before_offset": -7200,
+            "ttl_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(exp_cert_r.status(), 201);
+    let exp_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(exp_cert_r.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    let exp_cert: GmCert = serde_json::from_value(exp_v["cert"].clone()).unwrap();
+    let exp_priv = exp_v["device_priv_hex"].as_str().unwrap().to_owned();
+
+    // Ensure private keys are never leaked in /security/status
+    let st_r = call(&a, "security/status", &admin, None).await;
+    assert_eq!(st_r.status(), 200);
+    let st_str = String::from_utf8(
+        axum::body::to_bytes(st_r.into_body(), 16384).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(!st_str.contains(&ok_priv));
+
+    // 4. Valid GB 35114 Class-A mutual auth succeeds
+    let ch_r = call(
+        &a,
+        "security/gb35114/challenge",
+        &admin,
+        Some(json!({"device_id": "34020000001320000099"})),
+    )
+    .await;
+    assert_eq!(ch_r.status(), 200);
+    let chv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_r.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let r1 = chv["random1"].as_str().unwrap();
+    let srv_id = chv["server_id"].as_str().unwrap();
+    let proof =
+        build_device_auth_proof("34020000001320000099", srv_id, r1, &ok_cert, &ok_priv).unwrap();
+    let vr = call(
+        &a,
+        "security/gb35114/verify",
+        &admin,
+        Some(serde_json::to_value(&proof).unwrap()),
+    )
+    .await;
+    assert_eq!(vr.status(), 200);
+
+    // 5. Forged signature rejected with 401
+    let ch_r2 = call(
+        &a,
+        "security/gb35114/challenge",
+        &admin,
+        Some(json!({"device_id": "34020000001320000099"})),
+    )
+    .await;
+    let chv2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_r2.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let mut forged = build_device_auth_proof(
+        "34020000001320000099",
+        srv_id,
+        chv2["random1"].as_str().unwrap(),
+        &ok_cert,
+        &ok_priv,
+    )
+    .unwrap();
+    forged.random2 = "deadbeefdeadbeef".into();
+    assert_eq!(
+        call(
+            &a,
+            "security/gb35114/verify",
+            &admin,
+            Some(serde_json::to_value(&forged).unwrap()),
+        )
+        .await
+        .status(),
+        401
+    );
+
+    // 6. Expired cert rejected with 401
+    let ch_r3 = call(
+        &a,
+        "security/gb35114/challenge",
+        &admin,
+        Some(json!({"device_id": "34020000001320000088"})),
+    )
+    .await;
+    let chv3: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_r3.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let exp_proof = build_device_auth_proof(
+        "34020000001320000088",
+        srv_id,
+        chv3["random1"].as_str().unwrap(),
+        &exp_cert,
+        &exp_priv,
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &a,
+            "security/gb35114/verify",
+            &admin,
+            Some(serde_json::to_value(&exp_proof).unwrap()),
+        )
+        .await
+        .status(),
+        401
+    );
+
+    // 7. VKEK negotiation & client unwrap verification
+    let kek_hex = "00112233445566778899aabbccddeeff";
+    let vkek_r = call(
+        &a,
+        "security/gb35114/vkek",
+        &admin,
+        Some(json!({
+            "device_id": "34020000001320000099",
+            "channel_id": "ch-gm-1",
+            "kek_hex": kek_hex
+        })),
+    )
+    .await;
+    assert_eq!(vkek_r.status(), 200);
+    let vkv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(vkek_r.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    let env: VkekEnvelope = serde_json::from_value(vkv["envelope"].clone()).unwrap();
+    let kek: [u8; 16] = hex_decode(kek_hex).unwrap().try_into().unwrap();
+    assert!(unwrap_vkek(&env, &kek, &srv_pub).is_ok());
+
+    // 8. SGCC B-interface XML resource sync
+    let xml = build_resource_push_xml(&[SgccResource {
+        res_code: "10010000001310000099".into(),
+        parent_code: "10010000002000000001".into(),
+        res_name: "2号变电站主变".into(),
+        res_type: "IPC".into(),
+        status: "ON".into(),
+    }]);
+    let sgcc_r = call(
+        &a,
+        "security/sgcc-b/sync",
+        &admin,
+        Some(json!({"xml": xml, "device_id": "34020000001320000099"})),
+    )
+    .await;
+    assert_eq!(sgcc_r.status(), 200);
+    let sres = call(&a, "security/sgcc-b/resources", &admin, None).await;
+    assert_eq!(sres.status(), 200);
+    let sbody = String::from_utf8(
+        axum::body::to_bytes(sres.into_body(), 8192).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(sbody.contains("10010000001310000099"));
+}

@@ -3166,6 +3166,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "wvp-adapter-gb35114"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.8",
+ "roxmltree",
+ "serde",
+]
+
+[[package]]
 name = "wvp-adapter-jt808"
 version = "0.1.0"
 dependencies = [
@@ -3261,6 +3270,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "wvp-adapter-gb35114",
  "wvp-adapter-jt808",
  "wvp-adapter-onvif",
  "wvp-adapter-vendor-sdk",

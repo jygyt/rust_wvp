@@ -74,6 +74,8 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
         ("devices", "lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
         ("devices", "gb_version", "TEXT NOT NULL DEFAULT '2016'"),
+        ("devices", "gb35114_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("devices", "sgcc_b_enabled", "INTEGER NOT NULL DEFAULT 0"),
         ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
