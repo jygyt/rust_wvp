@@ -571,7 +571,7 @@ pub async fn chat(
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
                 let rows = sqlx::query(
-                    "SELECT id,device_id,channel_id,alarm_type,level,message,alarm_time,ack_status FROM alarms ORDER BY rowid DESC LIMIT 30",
+                    "SELECT id,device_id,channel_id,alarm_type,alarm_priority,description,alarm_time,status FROM alarms ORDER BY rowid DESC LIMIT 30",
                 )
                 .fetch_all(&a.db)
                 .await
@@ -587,10 +587,10 @@ pub async fn chat(
                         "device_id": r.get::<String, _>("device_id"),
                         "channel_id": cid,
                         "alarm_type": r.get::<String, _>("alarm_type"),
-                        "level": r.get::<String, _>("level"),
-                        "message": r.get::<String, _>("message"),
+                        "priority": r.get::<String, _>("alarm_priority"),
+                        "description": r.get::<String, _>("description"),
                         "alarm_time": r.get::<String, _>("alarm_time"),
-                        "ack_status": r.get::<String, _>("ack_status"),
+                        "status": r.get::<String, _>("status"),
                     }));
                 }
                 tool_results.push(json!({"tool": "query_alarms", "items": alarms, "jump": "alarms"}));
@@ -605,7 +605,7 @@ pub async fn chat(
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
                 let rows = sqlx::query(
-                    "SELECT id,channel_id,start_time,end_time,file_size,archive_status FROM cloud_records ORDER BY rowid DESC LIMIT 30",
+                    "SELECT id,channel_id,file_name,start_time,duration,file_size,storage_kind,archive_status FROM cloud_records ORDER BY rowid DESC LIMIT 30",
                 )
                 .fetch_all(&a.db)
                 .await
@@ -622,9 +622,11 @@ pub async fn chat(
                     recs.push(json!({
                         "id": r.get::<String, _>("id"),
                         "channel_id": cid,
-                        "start_time": r.get::<String, _>("start_time"),
-                        "end_time": r.get::<String, _>("end_time"),
+                        "file_name": r.get::<String, _>("file_name"),
+                        "start_time": r.get::<i64, _>("start_time"),
+                        "duration": r.get::<i64, _>("duration"),
                         "file_size": r.get::<i64, _>("file_size"),
+                        "storage_kind": r.get::<String, _>("storage_kind"),
                         "archive_status": r.get::<String, _>("archive_status"),
                     }));
                 }

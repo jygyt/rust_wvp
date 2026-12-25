@@ -3304,6 +3304,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wvp-tools"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "wvp-storage",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

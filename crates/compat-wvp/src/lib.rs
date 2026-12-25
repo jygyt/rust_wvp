@@ -189,12 +189,12 @@ pub fn translate_ptz_command(
         "right" => Some(("right", h)),
         "up" => Some(("up", v)),
         "down" => Some(("down", v)),
-        "upleft" | "up_left" => Some(("up_left", hv)),
-        "upright" | "up_right" => Some(("up_right", hv)),
-        "downleft" | "down_left" => Some(("down_left", hv)),
-        "downright" | "down_right" => Some(("down_right", hv)),
-        "zoomin" | "zoom_in" => Some(("zoom_in", z)),
-        "zoomout" | "zoom_out" => Some(("zoom_out", z)),
+        "upleft" | "up_left" | "up-left" => Some(("up-left", hv)),
+        "upright" | "up_right" | "up-right" => Some(("up-right", hv)),
+        "downleft" | "down_left" | "down-left" => Some(("down-left", hv)),
+        "downright" | "down_right" | "down-right" => Some(("down-right", hv)),
+        "zoomin" | "zoom_in" | "in" => Some(("in", z)),
+        "zoomout" | "zoom_out" | "out" => Some(("out", z)),
         "stop" => Some(("stop", 0)),
         _ => None,
     }
@@ -1227,7 +1227,7 @@ mod tests {
         );
         assert_eq!(
             translate_ptz_command("zoomIn", None, None, Some(50)),
-            Some(("zoom_in", 50))
+            Some(("in", 50))
         );
         assert_eq!(translate_ptz_command("bogus", None, None, None), None);
 
