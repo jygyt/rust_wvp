@@ -355,6 +355,21 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.mode, RunMode::Production);
         assert_eq!(cfg.session_backend, SessionBackend::Database);
+        // Short backend aliases used in deploy/.env.example and docker-compose.yml MUST succeed.
+        let cfg_redis = parse_storage_config(
+            Some("production"),
+            Some("sqlite://data/wvp.db?mode=rwc"),
+            Some("redis"),
+        )
+        .unwrap();
+        assert!(matches!(cfg_redis.session_backend, SessionBackend::Redis(_)));
+        let cfg_sqlite = parse_storage_config(
+            Some("production"),
+            Some("sqlite://data/wvp.db?mode=rwc"),
+            Some("sqlite"),
+        )
+        .unwrap();
+        assert_eq!(cfg_sqlite.session_backend, SessionBackend::Database);
     }
 
     #[tokio::test]

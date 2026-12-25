@@ -84,20 +84,30 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
     .bind(stream::VIRTUAL_PUSH_DEVICE)
     .execute(&db)
     .await?;
-    let storage: Arc<dyn sa_token_adapter::storage::SaStorage> =
-        if std::env::var("WVP_SESSION_BACKEND")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("redis"))
-            && let Ok(redis_url) = std::env::var("WVP_REDIS_URL")
-            && !redis_url.trim().is_empty()
+    let storage: Arc<dyn sa_token_adapter::storage::SaStorage> = {
+        let session_env = std::env::var("WVP_SESSION_BACKEND").unwrap_or_default();
+        let session_trim = session_env.trim();
+        let redis_url_opt = if session_trim.starts_with("redis://")
+            || session_trim.starts_with("rediss://")
         {
-            match store::redis::RedisConfig::parse_url(redis_url.trim()) {
+            Some(session_trim.to_owned())
+        } else if session_trim.eq_ignore_ascii_case("redis") {
+            std::env::var("WVP_REDIS_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(redis_url) = redis_url_opt {
+            match store::redis::RedisConfig::parse_url(&redis_url) {
                 Ok(rcfg) => Arc::new(store::redis::RedisStore::new(rcfg)),
                 Err(_) => Arc::new(store::Store(db.clone())),
             }
         } else {
             Arc::new(store::Store(db.clone()))
-        };
+        }
+    };
     let auth = SaTokenState::builder()
         .storage(storage)
         .timeout(86400)

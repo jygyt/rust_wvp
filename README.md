@@ -4,6 +4,7 @@
 
 - [架构、容量和实施路线](docs/architecture.md)
 - [功能对照和验收清单](docs/parity.md)
+- [生产环境 Docker 部署指南](docs/deployment.md)
 
 首个交付目标（M1）是用主流品牌真实 IPC 和 NVR 跑通注册、目录同步、浏览器多协议播放、多人复用、单连接撤权与停止回收。
 
@@ -24,7 +25,7 @@ cargo run --locked
 
 打开 [本地管理端](http://127.0.0.1:18080/)，首次访问为 admin 设置密码。没有预置密码。数据库位于 data/wvp.db，测试使用临时目录。前端修改后重新构建即可刷新。开发时也可以另开终端运行 pnpm --dir web dev。
 
-管理端默认监听 `127.0.0.1:18080`，生产部署可通过环境变量 `WVP_HTTP_LISTEN`、`WVP_ALLOWED_HOSTS`、`WVP_COOKIE_SECURE=1`、`WVP_SESSION_BACKEND=redis` / `WVP_REDIS_URL` 配置，并参考 [deploy/](deploy/docker-compose.yml)（含多阶段 `Dockerfile`、`docker-compose.yml`、Nginx HTTPS/WSS 代理与 `.env.example`）。登录内置单账户 60 秒 5 次失败限速（返回 `429`）。页面组件取自 Shadcn Admin，许可见 [LICENSE](web/LICENSE-shadcn-admin)。
+管理端默认监听 `127.0.0.1:18080`，生产部署可通过环境变量 `WVP_HTTP_LISTEN`、`WVP_ALLOWED_HOSTS`、`WVP_COOKIE_SECURE=1`、`WVP_SESSION_BACKEND=redis` / `WVP_REDIS_URL` 配置，详见 [生产环境 Docker 部署指南](docs/deployment.md) 与 [deploy/](deploy/docker-compose.yml)（含多阶段 `Dockerfile`、`docker-compose.yml`、Nginx SSE/WSS 代理与 `.env.example`）。登录内置单账户 60 秒 5 次失败限速（返回 `429`）。页面组件取自 Shadcn Admin，许可见 [LICENSE](web/LICENSE-shadcn-admin)。
 
 ## SIP UDP 与 TCP 联调
 

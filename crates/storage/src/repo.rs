@@ -66,12 +66,22 @@ pub fn parse_storage_config(
     let session_backend = if raw_session.is_empty()
         || raw_session.eq_ignore_ascii_case("database")
         || raw_session.eq_ignore_ascii_case("db")
+        || raw_session.eq_ignore_ascii_case("sqlite")
+        || raw_session.eq_ignore_ascii_case("postgres")
+        || raw_session.eq_ignore_ascii_case("postgresql")
     {
         SessionBackend::Database
     } else if raw_session.eq_ignore_ascii_case("memory")
         || raw_session.eq_ignore_ascii_case("mem")
     {
         SessionBackend::Memory
+    } else if raw_session.eq_ignore_ascii_case("redis") {
+        let redis_url = std::env::var("WVP_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.starts_with("redis://") || s.starts_with("rediss://"))
+            .unwrap_or_else(|| "redis://127.0.0.1:6379/0".to_owned());
+        SessionBackend::Redis(redis_url)
     } else if raw_session.starts_with("redis://") || raw_session.starts_with("rediss://") {
         SessionBackend::Redis(raw_session.to_owned())
     } else {
