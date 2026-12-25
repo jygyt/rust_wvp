@@ -98,6 +98,7 @@ struct Source {
     viewers: HashMap<String, Viewer>,
     pinned: HashSet<String>,
     empty_since: Option<Instant>,
+    tracks: crate::zlm::MediaTrackInfo,
 }
 #[derive(Default, Clone)]
 pub struct Pool(Arc<Mutex<HashMap<SourceKey, Source>>>);
@@ -290,14 +291,69 @@ impl Pool {
             .is_some_and(|s| !s.pinned.is_empty())
     }
     pub async fn notify(&self, stream: &str, online: bool) {
-        if let Some(s) = self
-            .0
-            .lock()
-            .await
-            .values_mut()
-            .find(|s| s.stream == stream)
-        {
+        let _ = self.notify_with_tracks(stream, online, None).await;
+    }
+    pub async fn notify_with_tracks(
+        &self,
+        stream: &str,
+        online: bool,
+        tracks: Option<crate::zlm::MediaTrackInfo>,
+    ) -> Option<(String, &'static str, String, u32, u32)> {
+        let mut all = self.0.lock().await;
+        if let Some(((ch, prof), s)) = all.iter_mut().find(|(_, s)| s.stream == stream) {
             s.changed = Some(online);
+            if let Some(t) = tracks {
+                s.tracks = t;
+            }
+            return Some((
+                ch.clone(),
+                prof.as_str(),
+                s.tracks.video_codec.clone(),
+                s.tracks.width,
+                s.tracks.height,
+            ));
+        }
+        None
+    }
+    pub async fn set_tracks(&self, key: &SourceKey, tracks: crate::zlm::MediaTrackInfo) {
+        if let Some(s) = self.0.lock().await.get_mut(key) {
+            s.tracks = tracks;
+        }
+    }
+    pub async fn transcode_source_for_owner(
+        &self,
+        channel_id: &str,
+        lease: &str,
+        owner: &str,
+    ) -> Result<(String, Media, String), Code> {
+        let mut all = self.0.lock().await;
+        let now = Instant::now();
+        let Some((_, src)) = all.iter_mut().find(|((ch, _), s)| {
+            ch == channel_id
+                && s.phase == "ready"
+                && s.viewers
+                    .get(lease)
+                    .is_some_and(|v| v.owner == owner && v.until > now)
+        }) else {
+            return Err(Code::NOT_FOUND);
+        };
+        let media = src.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let v = src.viewers.get_mut(lease).unwrap();
+        let tok = v.ws_token(now);
+        Ok((src.stream.clone(), media, tok))
+    }
+    pub async fn shutdown_all(&self) {
+        let mut to_close = Vec::new();
+        {
+            let mut all = self.0.lock().await;
+            for (_, src) in all.drain() {
+                if let Some(media) = src.media {
+                    to_close.push((media, src.stream));
+                }
+            }
+        }
+        for (media, stream) in to_close {
+            let _ = media.close(&stream).await;
         }
     }
     pub async fn owns(&self, id: &str, lease: &str, owner: &str) -> bool {
@@ -359,10 +415,11 @@ impl Pool {
         schema: &str,
         client_ip: &str,
     ) -> bool {
+        let base_stream = stream.strip_suffix("_h264").unwrap_or(stream);
         let mut all = self.0.lock().await;
         let Some(src) = all
             .values_mut()
-            .find(|s| s.stream == stream && s.phase == "ready")
+            .find(|s| (s.stream == stream || s.stream == base_stream) && s.phase == "ready")
         else {
             return false;
         };
@@ -641,6 +698,7 @@ impl Pool {
                     viewers: HashMap::new(),
                     pinned: HashSet::new(),
                     empty_since: None,
+                    tracks: Default::default(),
                 },
             );
         }
@@ -863,6 +921,9 @@ impl Pool {
                     if changed == Some(true) || media.online(&stream).await == Some(true) {
                         misses = 0;
                         if !ready {
+                            if let Some(info) = media.media_info(&stream).await {
+                                self.set_tracks(&key, info).await;
+                            }
                             self.phase(&key, "ready", Some(media.playback(&stream, "")))
                                 .await;
                             ready = true;
@@ -1194,6 +1255,7 @@ impl Pool {
                     viewers,
                     pinned: HashSet::new(),
                     empty_since: None,
+                    tracks: Default::default(),
                 },
             );
         }
@@ -1281,6 +1343,7 @@ impl Pool {
                     viewers,
                     pinned: HashSet::new(),
                     empty_since: None,
+                    tracks: Default::default(),
                 },
             );
         }
@@ -1306,6 +1369,16 @@ impl Pool {
                     if changed == Some(true) || media.online(&stream).await == Some(true) {
                         misses = 0;
                         if !ready {
+                            if let Some(info) = media.media_info(&stream).await {
+                                pool.set_tracks(&key, info.clone()).await;
+                                app_c.events.publish_stream_ready(
+                                    &key.0,
+                                    key.1.as_str(),
+                                    &info.video_codec,
+                                    info.width,
+                                    info.height,
+                                );
+                            }
                             pool.phase(&key, "ready", Some(media.playback(&stream, "")))
                                 .await;
                             ready = true;
@@ -1425,21 +1498,43 @@ impl Pool {
         let profile_name = profile.as_str();
         let v = src.viewers.get_mut(lease).unwrap();
         v.until = now + TTL;
-        let (url, hls_url) = if src.phase == "ready" {
+        let (url, ts_url, hls_url, fmp4_hls_url) = if src.phase == "ready" {
+            let wt = v.ws_token(now);
+            let ht = v.hls_token(now);
             let ws = src
                 .media
                 .as_ref()
-                .map(|m| m.playback(&src.stream, &v.ws_token(now)))
+                .map(|m| m.playback(&src.stream, &wt))
                 .or_else(|| src.url.clone());
+            let ts = src
+                .media
+                .as_ref()
+                .map(|m| m.ts_playback(&src.stream, &wt));
             let hls = src
                 .media
                 .as_ref()
-                .map(|m| m.hls_playback(&src.stream, &v.hls_token(now)));
-            (ws, hls)
+                .map(|m| m.hls_playback(&src.stream, &ht));
+            let fmp4 = src
+                .media
+                .as_ref()
+                .map(|m| m.fmp4_hls_playback(&src.stream, &ht));
+            (ws, ts, hls, fmp4)
         } else {
-            (None, None)
+            (None, None, None, None)
         };
-        Ok(json!({"state":src.phase,"profile":profile_name,"url":url,"hls_url":hls_url}))
+        Ok(json!({
+            "state": src.phase,
+            "profile": profile_name,
+            "url": url,
+            "ts_url": ts_url,
+            "hls_url": hls_url,
+            "fmp4_hls_url": fmp4_hls_url,
+            "video_codec": src.tracks.video_codec,
+            "audio_codec": src.tracks.audio_codec,
+            "width": src.tracks.width,
+            "height": src.tracks.height,
+            "fps": src.tracks.fps,
+        }))
     }
     pub async fn offer_for_owner(
         &self,
@@ -1630,21 +1725,44 @@ pub async fn renew(
         } else {
             let v = src.viewers.get_mut(&p.lease).unwrap();
             v.until = now + TTL;
-            let (url, hls_url) = if src.phase == "ready" {
+            let (url, ts_url, hls_url, fmp4_hls_url) = if src.phase == "ready" {
+                let wt = v.ws_token(now);
+                let ht = v.hls_token(now);
                 let ws = src
                     .media
                     .as_ref()
-                    .map(|m| m.playback(&src.stream, &v.ws_token(now)))
+                    .map(|m| m.playback(&src.stream, &wt))
                     .or_else(|| src.url.clone());
+                let ts = src
+                    .media
+                    .as_ref()
+                    .map(|m| m.ts_playback(&src.stream, &wt));
                 let hls = src
                     .media
                     .as_ref()
-                    .map(|m| m.hls_playback(&src.stream, &v.hls_token(now)));
-                (ws, hls)
+                    .map(|m| m.hls_playback(&src.stream, &ht));
+                let fmp4 = src
+                    .media
+                    .as_ref()
+                    .map(|m| m.fmp4_hls_playback(&src.stream, &ht));
+                (ws, ts, hls, fmp4)
             } else {
-                (None, None)
+                (None, None, None, None)
             };
-            Ok(json!({"state":src.phase,"profile":profile_name,"url":url,"hls_url":hls_url}))
+            Ok(json!({
+                "state": src.phase,
+                "profile": profile_name,
+                "url": url,
+                "ts_url": ts_url,
+                "hls_url": hls_url,
+                "fmp4_hls_url": fmp4_hls_url,
+                "video_codec": src.tracks.video_codec,
+                "audio_codec": src.tracks.audio_codec,
+                "width": src.tracks.width,
+                "height": src.tracks.height,
+                "fps": src.tracks.fps,
+                "transcode_available": a.transcoder.available(),
+            }))
         }
     };
     kick_all(kick).await;
@@ -1796,6 +1914,7 @@ mod tests {
         ipc.send(ok.as_bytes()).await.unwrap();
         assert_eq!(receive(&ipc, "ACK ").await, ack);
         assert_eq!(rx.recv().await.unwrap().0, "isMediaOnline");
+        assert_eq!(rx.recv().await.unwrap().0, "getMediaInfo");
         pool.logout("alice").await;
         {
             let all = pool.0.lock().await;
@@ -2120,6 +2239,7 @@ mod tests {
             .unwrap();
         let _ack = receive(&ipc, "ACK ").await;
         assert_eq!(rx.recv().await.unwrap().0, "isMediaOnline");
+        assert_eq!(rx.recv().await.unwrap().0, "getMediaInfo");
 
         // Wait briefly for established dialog metadata to be persisted.
         let (established, to_header): (i64, String) =
@@ -2341,6 +2461,7 @@ mod tests {
         assert!(f2.contains("dst_url=127.0.0.1"), "{f2}");
         assert!(f2.contains("dst_port=45123"), "{f2}");
         assert_eq!(rx.recv().await.unwrap().0, "isMediaOnline");
+        assert_eq!(rx.recv().await.unwrap().0, "getMediaInfo");
 
         pool.logout("alice").await;
         pool.0

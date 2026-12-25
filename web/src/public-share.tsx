@@ -8,6 +8,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { connectRtc } from "./rtc";
+import { detectBrowserCodecs, normalizeCodec } from "./codec";
 import { Button } from "@/components/ui/button";
 import "./live.css";
 
@@ -24,6 +25,8 @@ type RenewResp = {
   state: string;
   profile?: "main" | "sub";
   url: string | null;
+  ts_url?: string | null;
+  video_codec?: string;
 };
 
 async function sharePost<T>(path: string, data: unknown): Promise<T> {
@@ -55,6 +58,7 @@ export function PublicShare({ token }: { token: string }) {
   const [hint, setHint] = useState("正在验证分享链接…");
   const [error, setError] = useState("");
   const [protocol, setProtocol] = useState("");
+  const [codec, setCodec] = useState("");
   const [muted, setMuted] = useState(true);
   const [attemptNo, setAttemptNo] = useState(0);
 
@@ -118,8 +122,14 @@ export function PublicShare({ token }: { token: string }) {
       try {
         const res = await sharePost<RenewResp>("renew", { token, lease });
         if (!active) return;
-        if (res.state === "ready" && res.url) {
-          if (!player && !peer && typeof RTCPeerConnection !== "undefined") {
+        if (res.state === "ready" && (res.url || res.ts_url)) {
+          const caps = detectBrowserCodecs();
+          const sc = normalizeCodec(res.video_codec);
+          if (sc) setCodec(sc);
+          const allowRtc =
+            typeof RTCPeerConnection !== "undefined" &&
+            (sc !== "H265" || caps.rtcH265);
+          if (!player && !peer && allowRtc) {
             setHint("正在连接 WebRTC…");
             abortCtrl = new AbortController();
             const ctrl = abortCtrl;
@@ -131,6 +141,7 @@ export function PublicShare({ token }: { token: string }) {
                 peer,
                 (sdp) => sharePost("webrtc", { token, lease, sdp }),
                 ctrl.signal,
+                sc || "H264",
               );
               if (!active) return;
               setProtocol("WebRTC");
@@ -142,19 +153,33 @@ export function PublicShare({ token }: { token: string }) {
             } catch {
               closeRtc();
               if (!active) return;
-              setHint("WebRTC 不可用，正在切换 WS-FLV…");
+              setHint("WebRTC 不可用，正在切换低延迟 MSE 播放…");
             } finally {
               window.clearTimeout(timeout);
             }
           }
           if (!player && !peer) {
-            setProtocol("WS-FLV");
+            const useTs = sc === "H265" && Boolean(res.ts_url);
+            const targetUrl = useTs ? res.ts_url! : (res.url ?? res.ts_url!);
+            setProtocol(useTs ? "WS-TS" : "WS-FLV");
             const { default: mpeg } = await import("mpegts.js");
             if (!active) return;
             if (!mpeg.isSupported()) return fail("浏览器不支持 MSE 播放");
             player = mpeg.createPlayer(
-              { type: "flv", isLive: true, url: res.url },
-              { enableStashBuffer: false, liveBufferLatencyChasing: true },
+              { type: useTs ? "mpegts" : "flv", isLive: true, url: targetUrl },
+              {
+                enableWorker: false,
+                enableStashBuffer: false,
+                liveBufferLatencyChasing: true,
+                autoCleanupSourceBuffer: true,
+              },
+            );
+            player.on(
+              mpeg.Events.MEDIA_INFO,
+              (info: { videoCodec?: string }) => {
+                const nc = normalizeCodec(info?.videoCodec);
+                if (nc) setCodec(nc);
+              },
             );
             player.on(mpeg.Events.ERROR, () => fail("播放失败或分享链接已撤销"));
             player.attachMediaElement(el);
@@ -259,7 +284,13 @@ export function PublicShare({ token }: { token: string }) {
         <video muted={muted} playsInline ref={video} />
         {!error && !hint && protocol && (
           <span className="protocol">
-            {protocol} · {meta?.profile === "sub" ? "子流" : "主流"}
+            {[
+              protocol,
+              codec === "H265" ? "H.265" : codec === "H264" ? "H.264" : "",
+              meta?.profile === "sub" ? "子流" : "主流",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </span>
         )}
         {(error || hint) && (

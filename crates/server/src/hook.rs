@@ -15,6 +15,8 @@ pub struct Event {
     schema: String,
     vhost: String,
     regist: bool,
+    #[serde(default)]
+    tracks: Vec<Value>,
 }
 #[derive(Deserialize)]
 pub struct PlayEvent {
@@ -117,7 +119,19 @@ pub async fn changed(
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node).await?;
     if managed(&event.app, &event.vhost, &event.stream) && event.schema == "rtmp" {
-        a.live.notify(&event.stream, event.regist).await;
+        let track_info = if !event.tracks.is_empty() {
+            Some(crate::zlm::parse_tracks(&event.tracks))
+        } else {
+            None
+        };
+        if let Some((ch_id, profile, vc, w, h_px)) = a
+            .live
+            .notify_with_tracks(&event.stream, event.regist, track_info)
+            .await
+            && event.regist
+        {
+            a.events.publish_stream_ready(&ch_id, profile, &vc, w, h_px);
+        }
         a.streams
             .on_stream_changed(&a.db, &event.stream, event.regist)
             .await;
@@ -218,7 +232,8 @@ pub async fn publish(
             });
         }
         if event.stream.starts_with("wvp_") {
-            let allowed = a.live.has_stream(&event.stream).await;
+            let base = event.stream.strip_suffix("_h264").unwrap_or(&event.stream);
+            let allowed = a.live.has_stream(&event.stream).await || a.live.has_stream(base).await;
             return Ok(if allowed {
                 Json(json!({"code":0,"msg":"success"}))
             } else {
@@ -266,6 +281,7 @@ fn checks_independent_key_and_node() {
         schema: "rtmp".into(),
         stream: "wvp_test".into(),
         regist: true,
+        tracks: Vec::new(),
     };
     let key = "a".repeat(32);
     assert!(!accepts(&h, &key, "node", &event.node));

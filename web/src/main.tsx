@@ -5,6 +5,7 @@ import { LiveSessions } from "./sessions";
 import { ShareDialog } from "./shares";
 import { SipLogsDrawer } from "./sip-logs-drawer";
 import { Catalog, phases, type Channel } from "./catalog";
+import { CommandPalette, type NavItem } from "./command-palette";
 
 const OnvifDiscoverDialog = lazy(() =>
   import("./onvif-dialog").then((m) => ({ default: m.OnvifDiscoverDialog })),
@@ -82,6 +83,8 @@ import {
   Check,
   FileText,
   Bot,
+  PanelLeft,
+  Bell,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -403,6 +406,27 @@ function Access({ setup }: { setup: boolean }) {
     </main>
   );
 }
+const VALID_TABS = new Set([
+  "overview",
+  "live",
+  "records",
+  "devices",
+  "catalog",
+  "streams",
+  "alarms",
+  "map",
+  "media",
+  "cascade",
+  "access",
+  "audit",
+  "security",
+]);
+
+function tabFromPath(): string {
+  const seg = window.location.pathname.replace(/^\/+|\/+$/g, "").split("/")[0];
+  return VALID_TABS.has(seg) ? seg : "overview";
+}
+
 function Devices({
   user,
   permissions,
@@ -415,13 +439,27 @@ function Devices({
   const canPtz = permissions.includes("ptz:control");
   const canSip = permissions.includes("sip:configure");
   const canUsers = permissions.includes("user:manage");
-  const [tab, view] = useState("overview"),
+  const [tab, setTab] = useState(tabFromPath),
+    [sidebarOpen, setSidebarOpen] = useState(
+      () =>
+        localStorage.getItem("wvp.sidebar") !== "0" &&
+        !matchMedia("(max-width:1024px)").matches,
+    ),
+    [cmdkOpen, setCmdkOpen] = useState(false),
+    [liveAlarm, setLiveAlarm] = useState<{
+      id: string;
+      device_id: string;
+      channel_id: string;
+      description: string;
+      alarm_time: string;
+    } | null>(null),
     [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808" | "onvif" | "vendor">("gb28181"),
     [onvifOpen, setOnvifOpen] = useState(false),
     [aiOpen, setAiOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
+      cmdkOpen ||
       tab === "catalog" ||
       tab === "streams" ||
       tab === "cascade" ||
@@ -453,6 +491,47 @@ function Devices({
     [issue, warn] = useState("");
   const modal = useRef<HTMLDialogElement>(null),
     input = useRef<HTMLInputElement>(null);
+  function view(next: string) {
+    setTab(next);
+    const target = "/" + next;
+    if (window.location.pathname !== target) {
+      window.history.pushState(null, "", target);
+    }
+  }
+  useEffect(() => {
+    const onPop = () => setTab(tabFromPath());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  useEffect(() => {
+    localStorage.setItem("wvp.sidebar", sidebarOpen ? "1" : "0");
+  }, [sidebarOpen]);
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/v1/events");
+    es.addEventListener("alarm", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as {
+          id: string;
+          device_id: string;
+          channel_id: string;
+          description: string;
+          alarm_type?: string;
+          alarm_time: string;
+        };
+        setLiveAlarm({
+          id: d.id,
+          device_id: d.device_id,
+          channel_id: d.channel_id,
+          description: d.description || d.alarm_type || "收到新设备告警",
+          alarm_time: d.alarm_time || "",
+        });
+      } catch {
+        /* ignore */
+      }
+    });
+    return () => es.close();
+  }, []);
   const [updated, stamp] = useState("");
   const request = useRef(0);
   async function load() {
@@ -480,13 +559,7 @@ function Devices({
         !modal.current?.open
       ) {
         e.preventDefault();
-        if (tab === "catalog" || tab === "live" || tab === "streams")
-          document
-            .querySelector<HTMLInputElement>(
-              ".catalog input,.live input,[aria-label='推拉流管理'] input",
-            )
-            ?.focus();
-        else input.current?.focus();
+        setCmdkOpen((v) => !v);
       }
     }
     window.addEventListener("keydown", key);
@@ -555,32 +628,135 @@ function Devices({
     warn("");
     modal.current?.showModal();
   }
+  const navItems: NavItem[] = [
+    { id: "overview", label: "运行概览", group: "值守监控" },
+    ...(canPlay
+      ? [
+          { id: "live", label: "实时监控", group: "值守监控" },
+          { id: "records", label: "录像回放", group: "值守监控" },
+        ]
+      : []),
+    { id: "alarms", label: "告警中心", group: "值守监控" },
+    { id: "map", label: "电子地图", group: "值守监控" },
+    { id: "devices", label: "设备接入", group: "接入管理" },
+    { id: "catalog", label: "通道目录", group: "接入管理" },
+    { id: "streams", label: "推拉流管理", group: "接入管理" },
+    { id: "media", label: "媒体节点", group: "互联与媒体" },
+    { id: "cascade", label: "国标级联", group: "互联与媒体" },
+    ...(canUsers
+      ? [
+          { id: "access", label: "访问权限", group: "系统与安全" },
+          { id: "audit", label: "审计日志", group: "系统与安全" },
+        ]
+      : []),
+    ...(canUsers || canSip
+      ? [{ id: "security", label: "安全与国密", group: "系统与安全" }]
+      : []),
+  ];
+  const navGroups = Array.from(new Set(navItems.map((n) => n.group)));
   return (
     <>
       <header className="bar">
-        <Brand />
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => setAiOpen((v) => !v)}
-        >
-          <Bot size={15} />
-          AI 助手
-        </Button>
-        <Theme />
-        <Button
-          variant="ghost"
-          onClick={() =>
-            api("logout", {})
-              .then(() => location.reload())
-              .catch((e) => fail(e.message))
-          }
-        >
-          {user}
-          <LogOut />
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="折叠或展开导航栏"
+            aria-pressed={sidebarOpen}
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            <PanelLeft size={16} />
+          </Button>
+          <Brand />
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setCmdkOpen(true)}
+            title="全局搜索与跳转 (Ctrl/⌘ K)"
+          >
+            <Search size={14} />
+            搜索
+            <kbd className="mono text-xs opacity-70 ml-1">⌘K</kbd>
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setAiOpen((v) => !v)}
+          >
+            <Bot size={15} />
+            AI 助手
+          </Button>
+          <Theme />
+          <Button
+            variant="ghost"
+            onClick={() =>
+              api("logout", {})
+                .then(() => location.reload())
+                .catch((e) => fail(e.message))
+            }
+          >
+            {user}
+            <LogOut />
+          </Button>
+        </div>
       </header>
+      <div className={"shell" + (sidebarOpen ? "" : " collapsed")}>
+        {sidebarOpen && (
+          <aside className="side-nav" aria-label="主导航">
+            {navGroups.map((grp) => (
+              <div key={grp} className="side-group">
+                <div className="side-group-title">{grp}</div>
+                {navItems
+                  .filter((n) => n.group === grp)
+                  .map((n) => (
+                    <button
+                      key={n.id}
+                      type="button"
+                      className={"side-item" + (tab === n.id ? " active" : "")}
+                      aria-current={tab === n.id ? "page" : undefined}
+                      onClick={() => {
+                        if (n.id === "live") choose(null);
+                        view(n.id);
+                      }}
+                    >
+                      {n.label}
+                    </button>
+                  ))}
+              </div>
+            ))}
+          </aside>
+        )}
       <main className="devices">
+        {liveAlarm && (
+          <div className="sse-alarm-bar" role="alert">
+            <Bell size={15} />
+            <span>
+              <strong>实时告警</strong>：{liveAlarm.description}（
+              <span className="mono">{liveAlarm.device_id}</span>
+              {liveAlarm.alarm_time ? ` · ${liveAlarm.alarm_time}` : ""}）
+            </span>
+            <div className="flex-1" />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                view("alarms");
+                setLiveAlarm(null);
+              }}
+            >
+              查看告警
+            </Button>
+            <button
+              type="button"
+              aria-label="忽略告警提示"
+              onClick={() => setLiveAlarm(null)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
         <div className="row">
           <h1>
             {tab === "overview"
@@ -643,99 +819,6 @@ function Devices({
             : "—"}{" "}
           {updated && ` · 上次更新 ${updated}`}
         </p>
-        <nav className="tabs" aria-label="主导航">
-          <button
-            aria-pressed={tab === "overview"}
-            onClick={() => view("overview")}
-          >
-            运行概览
-          </button>
-          <button
-            aria-pressed={tab === "devices"}
-            onClick={() => view("devices")}
-          >
-            设备列表
-          </button>
-          <button
-            aria-pressed={tab === "catalog"}
-            onClick={() => view("catalog")}
-          >
-            通道目录
-          </button>
-          <button
-            aria-pressed={tab === "streams"}
-            onClick={() => view("streams")}
-          >
-            推拉流管理
-          </button>
-          <button
-            aria-pressed={tab === "alarms"}
-            onClick={() => view("alarms")}
-          >
-            告警中心
-          </button>
-          <button
-            aria-pressed={tab === "map"}
-            onClick={() => view("map")}
-          >
-            电子地图
-          </button>
-          <button
-            aria-pressed={tab === "media"}
-            onClick={() => view("media")}
-          >
-            媒体节点
-          </button>
-          <button
-            aria-pressed={tab === "cascade"}
-            onClick={() => view("cascade")}
-          >
-            国标级联
-          </button>
-          {canPlay && (
-            <button
-              aria-pressed={tab === "live"}
-              onClick={() => {
-                choose(null);
-                view("live");
-              }}
-            >
-              实时监控
-            </button>
-          )}
-          {canPlay && (
-            <button
-              aria-pressed={tab === "records"}
-              onClick={() => view("records")}
-            >
-              录像回放
-            </button>
-          )}
-          {canUsers && (
-            <button
-              aria-pressed={tab === "access"}
-              onClick={() => view("access")}
-            >
-              访问权限
-            </button>
-          )}
-          {canUsers && (
-            <button
-              aria-pressed={tab === "audit"}
-              onClick={() => view("audit")}
-            >
-              审计日志
-            </button>
-          )}
-          {(canUsers || canSip) && (
-            <button
-              aria-pressed={tab === "security"}
-              onClick={() => view("security")}
-            >
-              安全与国密
-            </button>
-          )}
-        </nav>
         {feedback && <p role="alert">{feedback}</p>}
         <Suspense fallback={<div className="empty">正在加载视图模块…</div>}>
         {tab === "overview" ? (
@@ -1178,6 +1261,28 @@ function Devices({
           </form>
         </dialog>
       </main>
+      </div>
+      <CommandPalette
+        open={cmdkOpen}
+        pages={navItems}
+        devices={rows ?? []}
+        channels={channels}
+        canPlay={canPlay}
+        onClose={() => setCmdkOpen(false)}
+        onSelectPage={(id) => {
+          if (id === "live") choose(null);
+          view(id);
+        }}
+        onSelectDevice={(id) => {
+          setDeviceProto("gb28181");
+          view("devices");
+          setDiagDeviceId(id);
+        }}
+        onPlayChannel={(ch) => {
+          choose(ch);
+          view("live");
+        }}
+      />
     </>
   );
 }

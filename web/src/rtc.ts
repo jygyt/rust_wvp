@@ -1,9 +1,12 @@
+import { preferRtcCodec, type VideoCodec } from "./codec";
+
 // Non-trickle SDP exchange. The API derives the stream from the authenticated lease.
 export async function connectRtc(
   el: HTMLVideoElement,
   pc: RTCPeerConnection,
   negotiate: (sdp: string) => Promise<RTCSessionDescriptionInit>,
   signal: AbortSignal,
+  preferredCodec?: VideoCodec,
 ) {
   const mediaStream = new MediaStream();
   const firstFrame = new Promise<void>((resolve, reject) => {
@@ -29,7 +32,8 @@ export async function connectRtc(
     };
   });
   const offer = async () => {
-    pc.addTransceiver("video", { direction: "recvonly" });
+    const videoTx = pc.addTransceiver("video", { direction: "recvonly" });
+    preferRtcCodec(videoTx, preferredCodec);
     pc.addTransceiver("audio", { direction: "recvonly" });
     await pc.setLocalDescription(await pc.createOffer());
     if (pc.iceGatheringState !== "complete") {

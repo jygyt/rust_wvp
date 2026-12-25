@@ -555,6 +555,21 @@ impl Media {
         let json = self.call("listRtpServer", &[]).await?;
         Some(json["data"].as_array().map_or(0, Vec::len))
     }
+    pub async fn media_info(&self, stream: &str) -> Option<MediaTrackInfo> {
+        let json = self
+            .call(
+                "getMediaInfo",
+                &[
+                    ("schema", "rtmp"),
+                    ("vhost", "__defaultVhost__"),
+                    ("app", "rtp"),
+                    ("stream", stream),
+                ],
+            )
+            .await?;
+        let tracks = json["tracks"].as_array()?;
+        Some(parse_tracks(tracks))
+    }
     pub async fn negotiate(
         &self,
         stream: &str,
@@ -584,6 +599,19 @@ impl Media {
         }
         url.to_string()
     }
+    pub fn ts_playback(&self, stream: &str, play_token: &str) -> String {
+        let mut url = self.play_base.clone();
+        let _ = url.set_scheme(if self.play_base.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        });
+        url.set_path(&format!("rtp/{stream}.live.ts"));
+        if !play_token.is_empty() {
+            url.query_pairs_mut().append_pair("token", play_token);
+        }
+        url.to_string()
+    }
     pub fn hls_playback(&self, stream: &str, hls_token: &str) -> String {
         let mut url = self.play_base.clone();
         url.set_path(&format!("rtp/{stream}/hls.m3u8"));
@@ -592,6 +620,76 @@ impl Media {
         }
         url.to_string()
     }
+    pub fn fmp4_hls_playback(&self, stream: &str, hls_token: &str) -> String {
+        let mut url = self.play_base.clone();
+        url.set_path(&format!("rtp/{stream}/hls.fmp4.m3u8"));
+        if !hls_token.is_empty() {
+            url.query_pairs_mut().append_pair("token", hls_token);
+        }
+        url.to_string()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaTrackInfo {
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+}
+
+pub fn normalize_video_codec(codec_id: Option<i64>, name: Option<&str>) -> String {
+    if let Some(raw) = name {
+        let u = raw.trim().to_ascii_uppercase();
+        if u.contains("265") || u.contains("HEVC") || u.contains("HVC") {
+            return "H265".into();
+        }
+        if u.contains("264") || u.contains("AVC") {
+            return "H264".into();
+        }
+    }
+    match codec_id {
+        Some(0) => "H264".into(),
+        Some(1) => "H265".into(),
+        _ => String::new(),
+    }
+}
+
+pub fn parse_tracks(tracks: &[serde_json::Value]) -> MediaTrackInfo {
+    let mut info = MediaTrackInfo::default();
+    for tr in tracks {
+        let codec_type = tr["codec_type"].as_i64().unwrap_or(-1);
+        let codec_id = tr["codec_id"].as_i64();
+        let name = tr["codec_id_name"].as_str();
+        if codec_type == 0 {
+            let vc = normalize_video_codec(codec_id, name);
+            if !vc.is_empty() {
+                info.video_codec = vc;
+            }
+            if let Some(w) = tr["width"].as_u64() {
+                info.width = w as u32;
+            }
+            if let Some(h) = tr["height"].as_u64() {
+                info.height = h as u32;
+            }
+            if let Some(f) = tr["fps"].as_f64() {
+                info.fps = f as f32;
+            }
+        } else if codec_type == 1 && info.audio_codec.is_empty() {
+            info.audio_codec = name
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| match codec_id {
+                    Some(2) => "AAC".into(),
+                    Some(3) => "PCMA".into(),
+                    Some(4) => "PCMU".into(),
+                    Some(5) => "OPUS".into(),
+                    _ => String::new(),
+                });
+        }
+    }
+    info
 }
 
 pub fn rewrite_sdp_ice(sdp: &str, ice_ip: &str) -> String {
@@ -1036,6 +1134,36 @@ mod tests {
         assert!(form.contains("ssrc=0200001234"), "{form}");
         assert!(form.contains("dst_port=40000"), "{form}");
         assert!(form.contains("src_port=31004"), "{form}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn media_info_parses_h264_h265_and_builds_ts_fmp4_urls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/index/api/getMediaInfo",
+            post(|| async {
+                Json(json!({
+                    "code": 0,
+                    "tracks": [
+                        {"codec_id": 1, "codec_id_name": "H265", "codec_type": 0, "width": 2560, "height": 1440, "fps": 25.0},
+                        {"codec_id": 3, "codec_id_name": "PCMA", "codec_type": 1}
+                    ]
+                }))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr);
+        let info = node.media_info("wvp_hevc_1").await.unwrap();
+        assert_eq!(info.video_codec, "H265");
+        assert_eq!(info.audio_codec, "PCMA");
+        assert_eq!(info.width, 2560);
+        assert_eq!(info.height, 1440);
+        assert!(node.ts_playback("wvp_hevc_1", "tok1").ends_with("/rtp/wvp_hevc_1.live.ts?token=tok1"));
+        assert!(node.fmp4_hls_playback("wvp_hevc_1", "tok2").ends_with("/rtp/wvp_hevc_1/hls.fmp4.m3u8?token=tok2"));
+        assert_eq!(normalize_video_codec(Some(0), Some("H264")), "H264");
+        assert_eq!(normalize_video_codec(Some(1), Some("HEVC")), "H265");
         task.abort();
     }
 }

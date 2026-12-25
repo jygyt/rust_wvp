@@ -157,6 +157,7 @@ pub struct PositionEvent {
 
 struct Inner {
     snap_root: PathBuf,
+    events: Option<crate::events::EventBus>,
     #[cfg(test)]
     media_override: Option<Media>,
 }
@@ -165,6 +166,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             snap_root: PathBuf::from("data/snaps"),
+            events: None,
             #[cfg(test)]
             media_override: None,
         }
@@ -175,6 +177,9 @@ impl Default for Inner {
 pub struct AlarmPool(Arc<Mutex<Inner>>);
 
 impl AlarmPool {
+    pub async fn attach_events(&self, events: crate::events::EventBus) {
+        self.0.lock().await.events = Some(events);
+    }
     #[cfg(test)]
     pub async fn configure_for_test(&self, snap_root: PathBuf, media: Media) {
         let mut inner = self.0.lock().await;
@@ -238,6 +243,9 @@ impl AlarmPool {
         .ok()?;
         if inserted.rows_affected() == 0 {
             return None;
+        }
+        if let Some(bus) = self.0.lock().await.events.clone() {
+            bus.publish_alarm(&id, &channel_id, &ev);
         }
 
         // Link nearest overlapping cloud record if available.

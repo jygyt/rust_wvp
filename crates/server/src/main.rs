@@ -6,6 +6,7 @@ mod cascade;
 mod cloud_record;
 mod cluster;
 mod compat;
+mod events;
 mod gb2022;
 mod hook;
 mod jt808_gw;
@@ -54,11 +55,13 @@ struct App {
     vendor: vendor_gw::VendorPool,
     security: security::SecurityState,
     login_limiter: auth::LoginLimiter,
+    events: events::EventBus,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
     cluster: cluster::ClusterConfig,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
+    ffmpeg: transcode::FfmpegTranscodeWorker,
     transcoder: Arc<dyn transcode::TranscodeWorker>,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
@@ -106,7 +109,9 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         (Ok(k), Ok(n)) if k.len() >= 32 && !n.is_empty() => Some((k, n)),
         _ => None,
     };
+    let events = events::EventBus::default();
     let alarms = alarm::AlarmPool::default();
+    alarms.attach_events(events.clone()).await;
     let live = live::Pool::default();
     let metrics = wvp_core::obs::Metrics::default();
     let presence = sip::Shared::default();
@@ -115,6 +120,8 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         p.attach_alarm_ctx(alarms.clone(), live.clone());
         p.attach_metrics(metrics.clone());
     }
+    let ffmpeg = transcode::FfmpegTranscodeWorker::from_env();
+    let transcoder: Arc<dyn transcode::TranscodeWorker> = Arc::new(ffmpeg.clone());
     let app = App {
         db,
         auth,
@@ -132,11 +139,13 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         vendor: Default::default(),
         security: Default::default(),
         login_limiter: Default::default(),
+        events,
         talk: Default::default(),
         metrics,
         cluster: cluster::ClusterConfig::from_env(),
         hook,
-        transcoder: Arc::new(transcode::NoopTranscodeWorker),
+        ffmpeg,
+        transcoder,
     };
     auth::sync_all_permissions(&app).await?;
     Ok(app)
@@ -866,6 +875,7 @@ fn router(a: App) -> Router {
     let allowed_hosts = Arc::new(configured_allowed_hosts());
     Router::new()
         .route("/api/v1/me", get(auth::me))
+        .route("/api/v1/events", get(events::sse_stream))
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/audit-logs", get(audit::list))
         .route("/api/v1/shares", get(share::list).post(share::create))
@@ -890,6 +900,10 @@ fn router(a: App) -> Router {
         )
         .route("/api/v1/users/{username}/kick", post(auth::kick_user))
         .route("/api/v1/live-sessions/{id}/webrtc", post(live::offer))
+        .route(
+            "/api/v1/live-sessions/{id}/transcode",
+            post(transcode::start_live_transcode),
+        )
         .route(
             "/api/v1/sip/config",
             get(sip::settings::get_config).post(sip::settings::save_config),
@@ -1318,7 +1332,25 @@ fn router(a: App) -> Router {
         .route("/internal/cluster/forward", post(cluster::forward_handler))
         .with_state(a.clone())
         .merge(compat::router(a))
-        .fallback_service(tower_http::services::ServeDir::new("web/dist"))
+        .fallback_service(tower_http::services::ServeDir::new("web/dist").not_found_service(
+            axum::routing::get(|uri: axum::http::Uri| async move {
+                let p = uri.path();
+                if p.starts_with("/api/")
+                    || p.starts_with("/hooks/")
+                    || p.starts_with("/internal/")
+                    || p == "/metrics"
+                {
+                    return axum::response::IntoResponse::into_response(Code::NOT_FOUND);
+                }
+                match tokio::fs::read("web/dist/index.html").await {
+                    Ok(bytes) => axum::response::IntoResponse::into_response((
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        bytes,
+                    )),
+                    Err(_) => axum::response::IntoResponse::into_response(Code::NOT_FOUND),
+                }
+            }),
+        ))
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1422,7 +1454,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     println!("http://{http_listen}");
-    axum::serve(socket, router(app)).await?;
+    let app_shutdown = app.clone();
+    axum::serve(socket, router(app))
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("Shutting down Rust WVP gracefully...");
+            app_shutdown.vendor.shutdown_all().await;
+            app_shutdown.ffmpeg.shutdown_all().await;
+            app_shutdown.live.shutdown_all().await;
+        })
+        .await?;
     Ok(())
 }
 

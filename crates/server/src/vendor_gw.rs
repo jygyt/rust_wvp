@@ -207,6 +207,21 @@ impl VendorPool {
         }
     }
 
+    pub async fn shutdown_all(&self) {
+        let entries: Vec<RuntimeEntry> = {
+            let mut inner = self.0.lock().await;
+            inner.runtimes.drain().map(|(_, e)| e).collect()
+        };
+        for entry in entries {
+            if let Some(sup) = entry.supervisor {
+                sup.shutdown().await;
+            }
+            if let Some((_, srv)) = entry.isup {
+                srv.stop().await;
+            }
+        }
+    }
+
     async fn supervisor_for(&self, gw_id: &str) -> Option<WorkerSupervisor> {
         self.0
             .lock()

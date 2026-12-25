@@ -1,8 +1,13 @@
 import { Ptz } from "./ptz";
 import { Talk } from "./talk";
 import { connectRtc } from "./rtc";
-import { Crosshair, Mic } from "lucide-react";
-import { useEffect, useState, useRef } from "react";
+import {
+  detectBrowserCodecs,
+  normalizeCodec,
+  type VideoCodec,
+} from "./codec";
+import { Bookmark, Camera, Crosshair, Mic } from "lucide-react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import {
   Cctv,
   Maximize,
@@ -22,15 +27,31 @@ import "./live.css";
 type Device = { id: string; name: string; status: string };
 type StreamProfile = "main" | "sub";
 type ProfilePolicy = "auto" | StreamProfile;
-type PlayProtocol = "rtc" | "flv" | "hls";
+type PlayProtocol = "rtc" | "flv" | "ts" | "hls";
 type View = { channel: Channel; key: number };
 type Session = { lease: string };
 type Stream = {
   state: string;
   profile?: StreamProfile;
   url: string | null;
+  ts_url?: string | null;
   hls_url?: string | null;
+  fmp4_hls_url?: string | null;
+  video_codec?: string;
+  audio_codec?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  transcode_available?: boolean;
 };
+
+type SavedWallPreset = {
+  size: number;
+  channelIds: Record<number, string>;
+};
+
+const PRESET_STORAGE_KEY = "wvp.live.preset.v1";
+
 const errors: Record<string, string> = {
   sip_error: "设备未接听或拒绝点播",
   rtp_error: "媒体节点无法分配 RTP 端口",
@@ -38,6 +59,7 @@ const errors: Record<string, string> = {
   disconnected: "设备连接已断开",
   closing: "正在结束上一会话，请稍后重试",
 };
+
 async function post<T>(path: string, data: unknown): Promise<T> {
   const res = await fetch("/api/v1/live-sessions" + path, {
     method: "POST",
@@ -60,13 +82,15 @@ async function post<T>(path: string, data: unknown): Promise<T> {
     );
   return res.status === 204 ? (undefined as T) : await res.json();
 }
+
 function Player({
   channel,
   profile,
   muted,
   retry,
   proto,
-  onSwitchFlv,
+  onSwitchProto,
+  onSwitchSub,
   report,
 }: {
   channel: Channel;
@@ -74,17 +98,27 @@ function Player({
   muted: boolean;
   retry: () => void;
   proto: PlayProtocol;
-  onSwitchFlv: () => void;
+  onSwitchProto: (p: PlayProtocol) => void;
+  onSwitchSub: () => void;
   report: (lease: string) => void;
 }) {
+  const caps = useMemo(() => detectBrowserCodecs(), []);
   const [protocol, label] = useState("");
+  const [codec, setCodec] = useState<VideoCodec>("");
+  const [resLabel, setResLabel] = useState("");
+  const [canTranscode, setCanTranscode] = useState(false);
   const [hlsFallbackNotice, setHlsFallbackNotice] = useState(false);
+  const [hevcFallbackNotice, setHevcFallbackNotice] = useState(false);
+  const [transcodeReq, setTranscodeReq] = useState(0);
   const video = useRef<HTMLVideoElement>(null);
+  const leaseRef = useRef("");
   const [hint, set] = useState("正在申请视频流…"),
     [error, warn] = useState("");
+
   useEffect(() => {
     if (video.current) video.current.muted = muted;
   }, [muted]);
+
   useEffect(() => {
     const el = video.current!;
     let active = true,
@@ -92,11 +126,19 @@ function Player({
       timer = 0,
       firstFrame = 0;
     let hlsAttached = false;
+    let tsRetried = false;
     let player:
-      ReturnType<typeof import("mpegts.js").default.createPlayer> | undefined;
+      | ReturnType<typeof import("mpegts.js").default.createPlayer>
+      | undefined;
     let peer: RTCPeerConnection | undefined;
     let attempt: AbortController | undefined;
+
     setHlsFallbackNotice(false);
+    setHevcFallbackNotice(false);
+    setCodec("");
+    setResLabel("");
+    setCanTranscode(false);
+
     function closeRtc() {
       attempt?.abort();
       attempt = undefined;
@@ -110,10 +152,16 @@ function Player({
       el.removeAttribute("src");
       el.load();
     }
+    function closeMpeg() {
+      const old = player;
+      player = undefined;
+      old?.destroy();
+    }
     function release() {
       if (!lease) return;
       void post("/" + channel.id + "/stop", { lease }).catch(() => {});
       lease = "";
+      leaseRef.current = "";
     }
     function stop() {
       active = false;
@@ -123,9 +171,7 @@ function Player({
       release();
       closeRtc();
       closeHls();
-      const old = player;
-      player = undefined;
-      old?.destroy();
+      closeMpeg();
     }
     function fail(message: string) {
       if (active) {
@@ -147,12 +193,9 @@ function Player({
     };
     el.addEventListener("playing", playing);
     el.addEventListener("error", mediaError);
+
     function attachNativeHls(hlsUrl: string): boolean {
-      const canNative = Boolean(
-        el.canPlayType("application/vnd.apple.mpegurl") ||
-          el.canPlayType("application/x-mpegURL"),
-      );
-      if (!canNative) return false;
+      if (!caps.nativeHls) return false;
       label("HLS");
       set("正在缓冲 HLS 分片…");
       hlsAttached = true;
@@ -167,29 +210,144 @@ function Player({
       });
       return true;
     }
+
+    async function attachMpegts(
+      kind: "flv" | "mpegts",
+      playUrl: string,
+      fallbackTsUrl?: string | null,
+      detectedCodec?: VideoCodec,
+    ) {
+      label(kind === "mpegts" ? "WS-TS" : "WS-FLV");
+      set(
+        detectedCodec === "H265"
+          ? "正在硬解 H.265 视频流…"
+          : "正在解码视频流…",
+      );
+      const { default: mpeg } = await import("mpegts.js");
+      if (!active) return;
+      if (!mpeg.isSupported()) {
+        return fail("当前浏览器不支持 MSE 播放");
+      }
+      closeMpeg();
+      player = mpeg.createPlayer(
+        { type: kind, isLive: true, url: playUrl },
+        {
+          enableWorker: false,
+          enableStashBuffer: false,
+          liveBufferLatencyChasing: true,
+          autoCleanupSourceBuffer: true,
+        },
+      );
+      player.on(
+        mpeg.Events.MEDIA_INFO,
+        (info: { videoCodec?: string; width?: number; height?: number }) => {
+          if (!active) return;
+          const nc = normalizeCodec(info?.videoCodec);
+          if (nc) setCodec(nc);
+          if (info?.width && info?.height) {
+            setResLabel(`${info.width}×${info.height}`);
+          }
+        },
+      );
+      player.on(mpeg.Events.ERROR, () => {
+        if (!active) return;
+        // Enhanced FLV H.265 failed -> automatically retry once via WS-TS
+        if (kind === "flv" && !tsRetried && fallbackTsUrl) {
+          tsRetried = true;
+          closeMpeg();
+          window.clearTimeout(firstFrame);
+          void attachMpegts("mpegts", fallbackTsUrl, null, detectedCodec);
+          return;
+        }
+        if (detectedCodec === "H265" && !caps.mseH265) {
+          setHevcFallbackNotice(true);
+          return fail("当前浏览器不支持 H.265 硬件解码，可切换 H.264 子流或启用服务端转码");
+        }
+        fail("播放失败，请检查流编码（H.264/H.265）、播放鉴权或媒体节点");
+      });
+      player.attachMediaElement(el);
+      firstFrame = window.setTimeout(
+        () => fail("首帧超时，请检查设备编码（H.264/H.265）与关键帧间隔"),
+        15000,
+      );
+      player.load();
+      await el.play().catch(() => {
+        el.muted = true;
+        return el.play();
+      });
+    }
+
     async function poll() {
       try {
         const result = await post<Stream>("/" + channel.id + "/renew", {
           lease,
         });
         if (!active) return;
-        if (result.state === "ready" && (result.url || result.hls_url)) {
+        const streamCodec = normalizeCodec(result.video_codec);
+        if (streamCodec) setCodec(streamCodec);
+        if (result.width && result.height) {
+          setResLabel(`${result.width}×${result.height}`);
+        }
+        if (typeof result.transcode_available === "boolean") {
+          setCanTranscode(result.transcode_available);
+        }
+
+        if (
+          result.state === "ready" &&
+          (result.url || result.ts_url || result.hls_url)
+        ) {
           if (!player && !peer && !hlsAttached) {
-            if (proto === "hls") {
-              if (!result.hls_url) {
+            // Optional server-side H.265 -> H.264 FFmpeg transcode path
+            if (transcodeReq > 0) {
+              set("正在启动服务端 H.265 → H.264 转码…");
+              try {
+                const tr = await post<{ url: string; ts_url?: string }>(
+                  "/" + channel.id + "/transcode",
+                  { lease },
+                );
+                if (!active) return;
+                setCodec("H264");
+                await attachMpegts("flv", tr.url, tr.ts_url, "H264");
+              } catch {
+                return fail("服务端转码不可用，请确认已安装 FFmpeg 或改用 H.264 子流");
+              }
+            } else if (proto === "hls") {
+              const targetHls =
+                streamCodec === "H265" && result.fmp4_hls_url
+                  ? result.fmp4_hls_url
+                  : result.hls_url;
+              if (!targetHls) {
                 return fail("服务端未返回 HLS 地址");
               }
-              if (!attachNativeHls(result.hls_url)) {
+              if (!attachNativeHls(targetHls)) {
                 setHlsFallbackNotice(true);
                 return fail(
-                  "当前浏览器不支持原生 HLS 播放，可一键切回 WS-FLV",
+                  "当前浏览器不支持原生 HLS 播放，可一键切回 WS-FLV / WS-TS",
                 );
               }
+            } else if (proto === "ts" && result.ts_url) {
+              if (streamCodec === "H265" && !caps.mseH265) {
+                setHevcFallbackNotice(true);
+                return fail(
+                  "当前浏览器不支持 H.265 硬解，建议切 H.264 子流或使用服务端转码",
+                );
+              }
+              await attachMpegts("mpegts", result.ts_url, null, streamCodec);
             }
           }
+
+          // Smart WebRTC: for H.265 streams only attempt WebRTC if browser supports WebRTC H.265
           if (!player && !peer && !hlsAttached) {
-            if (proto === "rtc" && typeof RTCPeerConnection !== "undefined") {
-              set("正在连接 WebRTC…");
+            const allowRtc =
+              proto === "rtc" &&
+              typeof RTCPeerConnection !== "undefined" &&
+              (streamCodec !== "H265" || caps.rtcH265);
+            if (allowRtc) {
+              set(
+                streamCodec === "H265"
+                  ? "正在连接 WebRTC (H.265)…"
+                  : "正在连接 WebRTC…",
+              );
               attempt = new AbortController();
               const controller = attempt;
               const timeout = window.setTimeout(() => controller.abort(), 6500);
@@ -200,6 +358,7 @@ function Player({
                   peer,
                   (sdp) => post("/" + channel.id + "/webrtc", { lease, sdp }),
                   controller.signal,
+                  streamCodec || "H264",
                 );
                 if (!active) return;
                 label("WebRTC");
@@ -210,45 +369,35 @@ function Player({
               } catch {
                 closeRtc();
                 if (!active) return;
-                set("WebRTC 不可用，正在切换 WS-FLV…");
+                set("WebRTC 不可用，正在切换低延迟 MSE 播放…");
               } finally {
                 window.clearTimeout(timeout);
               }
             }
           }
-          if (!player && !peer && !hlsAttached && result.url) {
-            label("WS-FLV");
-            if (proto === "flv") set("正在解码…");
-            const { default: mpeg } = await import("mpegts.js");
-            if (!active) return;
-            if (!mpeg.isSupported()) {
-              if (result.hls_url && attachNativeHls(result.hls_url)) {
-                /* fell back to native HLS */
+
+          // MSE playback: prefer WS-TS for H.265 (broadest HEVC MSE support), WS-FLV for H.264
+          if (!player && !peer && !hlsAttached) {
+            if (streamCodec === "H265" && !caps.mseH265) {
+              if (caps.nativeHlsH265 && result.fmp4_hls_url) {
+                attachNativeHls(result.fmp4_hls_url);
               } else {
-                return fail("浏览器不支持 MSE 播放");
+                setHevcFallbackNotice(true);
+                return fail(
+                  "检测到 H.265 视频流，当前浏览器缺少 HEVC 硬件解码支持",
+                );
               }
-            } else {
-              player = mpeg.createPlayer(
-                { type: "flv", isLive: true, url: result.url },
-                { enableStashBuffer: false, liveBufferLatencyChasing: true },
-              );
-              player.on(mpeg.Events.ERROR, () =>
-                fail("播放失败，请检查 WS-FLV、播放鉴权或编码"),
-              );
-              player.attachMediaElement(el);
-              firstFrame = window.setTimeout(
-                () => fail("首帧超时，请检查设备编码"),
-                15000,
-              );
-              player.load();
-              await el.play().catch(() => {
-                el.muted = true;
-                return el.play();
-              });
+            } else if (streamCodec === "H265" && result.ts_url && proto !== "flv") {
+              await attachMpegts("mpegts", result.ts_url, null, "H265");
+            } else if (result.url) {
+              await attachMpegts("flv", result.url, result.ts_url, streamCodec);
+            } else if (result.ts_url) {
+              await attachMpegts("mpegts", result.ts_url, null, streamCodec);
             }
           }
         } else if (result.state !== "starting")
           return fail(errors[result.state] ?? "点播失败");
+
         if (active)
           timer = window.setTimeout(
             poll,
@@ -258,9 +407,11 @@ function Player({
         fail((e as Error).message);
       }
     }
+
     void post<Session>("", { channel_id: channel.id, profile })
       .then((s) => {
         lease = s.lease;
+        leaseRef.current = s.lease;
         if (!active) {
           release();
           return;
@@ -269,6 +420,7 @@ function Player({
         void poll();
       })
       .catch((e) => fail(e.message));
+
     window.addEventListener("pagehide", stop);
     return () => {
       window.removeEventListener("pagehide", stop);
@@ -276,14 +428,20 @@ function Player({
       el.removeEventListener("error", mediaError);
       stop();
     };
-  }, [channel.id, profile, proto]);
+  }, [channel.id, profile, proto, transcodeReq, caps]);
+
+  const badgeParts = [
+    protocol,
+    codec === "H265" ? "H.265" : codec === "H264" ? "H.264" : "",
+    resLabel,
+    profile === "sub" ? "子流" : "主流",
+  ].filter(Boolean);
+
   return (
     <>
       <video muted={muted} playsInline ref={video} />
       {!error && !hint && (
-        <span className="protocol">
-          {protocol} · {profile === "sub" ? "子流" : "主流"}
-        </span>
+        <span className="protocol">{badgeParts.join(" · ")}</span>
       )}
       {(error || hint) && (
         <div className="live-hint" role="status">
@@ -295,7 +453,20 @@ function Player({
                 重试
               </button>
               {hlsFallbackNotice && (
-                <button onClick={onSwitchFlv}>切换 WS-FLV</button>
+                <button onClick={() => onSwitchProto("flv")}>切换 WS-FLV</button>
+              )}
+              {hevcFallbackNotice && profile !== "sub" && (
+                <button onClick={onSwitchSub}>切 H.264 子流</button>
+              )}
+              {hevcFallbackNotice && canTranscode && (
+                <button
+                  onClick={() => {
+                    warn("");
+                    setTranscodeReq((n) => n + 1);
+                  }}
+                >
+                  服务端转码 H.264
+                </button>
               )}
             </div>
           )}
@@ -304,6 +475,7 @@ function Player({
     </>
   );
 }
+
 export function Live({
   devices,
   channels,
@@ -315,6 +487,7 @@ export function Live({
   initial: Channel | null;
   canPtz?: boolean;
 }) {
+  const caps = useMemo(() => detectBrowserCodecs(), []);
   const [size, layout] = useState(
     initial || matchMedia("(max-width:850px)").matches ? 1 : 4,
   );
@@ -329,17 +502,20 @@ export function Live({
   const [proto, setProto] = useState<PlayProtocol>(size === 1 ? "rtc" : "flv");
   const [profilePolicy, setProfilePolicy] = useState<ProfilePolicy>("auto");
   const [soundTile, setSoundTile] = useState<number | null>(null);
+  const [presetMsg, setPresetMsg] = useState("");
   const activeProfile: StreamProfile =
     profilePolicy === "auto" ? (size === 1 ? "main" : "sub") : profilePolicy;
   const [leases, bind] = useState<Record<number, string>>({});
   const current = views[focus];
   const serial = useRef(0);
+  const wallRef = useRef<HTMLDivElement>(null);
   const sources = new Map(devices.map((d) => [d.id, d]));
   const filtered = channels.filter((c) =>
-    (c.name + c.code + sources.get(c.device)?.name)
+    (c.name + c.code + (sources.get(c.device)?.name ?? ""))
       .toLowerCase()
       .includes(q.trim().toLowerCase()),
   );
+
   function play(i: number, channel: Channel) {
     const item = { channel, key: ++serial.current };
     update((old) => ({ ...old, [i]: item }));
@@ -348,6 +524,7 @@ export function Live({
     );
     select(ptz ? i : (empty ?? i));
   }
+
   function remove(i: number) {
     update((old) => {
       const next = { ...old };
@@ -357,6 +534,62 @@ export function Live({
     setSoundTile((cur) => (cur === i ? null : cur));
     select(i);
   }
+
+  function savePreset() {
+    const channelIds: Record<number, string> = {};
+    for (const [k, v] of Object.entries(views)) {
+      channelIds[Number(k)] = v.channel.id;
+    }
+    const payload: SavedWallPreset = { size, channelIds };
+    localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(payload));
+    setPresetMsg(`已保存 ${Object.keys(channelIds).length} 路值守预案`);
+    window.setTimeout(() => setPresetMsg(""), 2500);
+  }
+
+  function restorePreset() {
+    try {
+      const raw = localStorage.getItem(PRESET_STORAGE_KEY);
+      if (!raw) {
+        setPresetMsg("尚未保存值守预案");
+        window.setTimeout(() => setPresetMsg(""), 2500);
+        return;
+      }
+      const saved = JSON.parse(raw) as SavedWallPreset;
+      const chMap = new Map(channels.map((c) => [c.id, c]));
+      const next: Record<number, View> = {};
+      for (const [idx, cid] of Object.entries(saved.channelIds || {})) {
+        const ch = chMap.get(cid);
+        if (ch) next[Number(idx)] = { channel: ch, key: ++serial.current };
+      }
+      layout(saved.size || 4);
+      update(next);
+      select(0);
+      setPresetMsg(`已恢复 ${Object.keys(next).length} 路预案`);
+      window.setTimeout(() => setPresetMsg(""), 2500);
+    } catch {
+      setPresetMsg("预案读取失败");
+    }
+  }
+
+  function captureSnapshot(tileIndex: number) {
+    const tile = wallRef.current?.children[tileIndex];
+    const vid = tile?.querySelector("video");
+    if (!vid || vid.videoWidth === 0 || vid.videoHeight === 0) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = vid.videoWidth;
+    canvas.height = vid.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    const a = document.createElement("a");
+    a.href = canvas.toDataURL("image/png");
+    const name = views[tileIndex]?.channel.name || `tile-${tileIndex + 1}`;
+    a.download = `${name}-${Date.now()}.png`;
+    a.click();
+  }
+
+  const hevcOk = caps.mseH265 || caps.rtcH265 || caps.nativeHlsH265;
+
   return (
     <div className="live panel">
       <div className="live-tools">
@@ -369,6 +602,13 @@ export function Live({
           <PanelLeft size={16} />
         </button>
         <span>画面 {String(focus + 1).padStart(2, "0")}</span>
+        <span
+          className="session-tag mono"
+          title="浏览器原生视频解码能力检测（H.264 / H.265）"
+        >
+          H.264 {caps.mseH264 || caps.rtcH264 ? "✓" : "—"} · H.265{" "}
+          {hevcOk ? "✓" : "子流/转码"}
+        </span>
         {canPtz && (
           <button
             className="ptz-toggle"
@@ -397,9 +637,10 @@ export function Live({
           value={proto}
           onChange={(e) => setProto(e.target.value as PlayProtocol)}
         >
-          <option value="rtc">WebRTC 优先</option>
-          <option value="flv">WS-FLV</option>
-          <option value="hls">HLS 回退</option>
+          <option value="rtc">WebRTC 优先（自动适配 H.264/H.265）</option>
+          <option value="flv">WS-FLV（H.264 / Enhanced H.265）</option>
+          <option value="ts">WS-TS（H.264 / H.265 兼容模式）</option>
+          <option value="hls">HLS 回退（含 fMP4 H.265）</option>
         </select>
         <select
           className="policy"
@@ -430,13 +671,33 @@ export function Live({
                 update(retained);
                 select(0);
                 layout(n);
-                setProto((cur) => (n === 1 ? (cur === "hls" ? "hls" : "rtc") : "flv"));
+                setProto((cur) =>
+                  n === 1 ? (cur === "hls" || cur === "ts" ? cur : "rtc") : "flv",
+                );
               }}
             >
               {n}
             </button>
           ))}
         </div>
+        <Button
+          variant="outline"
+          size="sm"
+          title="保存当前分屏为本地值守预案"
+          onClick={savePreset}
+        >
+          <Bookmark size={14} />
+          存预案
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          title="恢复上次保存的分屏预案"
+          onClick={restorePreset}
+        >
+          恢复预案
+        </Button>
+        {presetMsg && <small className="text-muted-foreground">{presetMsg}</small>}
         <Button
           variant="outline"
           size="sm"
@@ -472,7 +733,15 @@ export function Live({
             )}
             {filtered.map((c) => {
               const d = sources.get(c.device);
-              const offline = d?.status !== "online" || c.status === "OFF";
+              const isExternal = [
+                "proxy",
+                "push",
+                "jt808",
+                "onvif",
+                "vendor",
+              ].includes(c.source_type ?? "");
+              const offline =
+                (!isExternal && d?.status !== "online") || c.status === "OFF";
               return (
                 <button
                   key={c.id}
@@ -484,7 +753,7 @@ export function Live({
                   <span>
                     {c.name}
                     <small>
-                      {d?.name} ·{" "}
+                      {d?.name ?? c.source_type ?? c.device} ·{" "}
                       {offline
                         ? "离线"
                         : c.status === "ON"
@@ -498,6 +767,7 @@ export function Live({
           </aside>
         )}
         <div
+          ref={wallRef}
           className="wall"
           style={{
             gridTemplateColumns:
@@ -525,7 +795,8 @@ export function Live({
                     profile={activeProfile}
                     muted={soundTile !== i}
                     proto={proto}
-                    onSwitchFlv={() => setProto("flv")}
+                    onSwitchProto={(p) => setProto(p)}
+                    onSwitchSub={() => setProfilePolicy("sub")}
                     report={(value) =>
                       bind((old) => {
                         const next = { ...old };
@@ -550,6 +821,16 @@ export function Live({
                   <span>{v?.channel.name}</span>
                   {v && (
                     <>
+                      <button
+                        title="本地抓图 PNG"
+                        aria-label="抓图"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          captureSnapshot(i);
+                        }}
+                      >
+                        <Camera size={14} />
+                      </button>
                       <button
                         title={
                           soundTile === i

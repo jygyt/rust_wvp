@@ -22,6 +22,7 @@ sa-token-plugin-axum = { version = "=0.2.1", default-features = false, features 
 sa-token-adapter = "=0.2.1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 async-trait = "0.1"
+futures-core = "0.3"
 tower-http = { version = "0.6", features = ["fs"] }
 argon2 = "0.5"
 rsip = "0.4"

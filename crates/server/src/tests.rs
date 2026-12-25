@@ -1220,8 +1220,13 @@ async fn t03_device_transport_config_hls_hook_revoke_and_h265_fallback() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tc_json["worker"], "noop");
-    assert_eq!(tc_json["available"], false);
+    let expected_worker = if a.transcoder.available() {
+        "ffmpeg"
+    } else {
+        "noop"
+    };
+    assert_eq!(tc_json["worker"], expected_worker);
+    assert_eq!(tc_json["available"], a.transcoder.available());
 
     // End-to-end ZLM on_play hook test for HLS schema + IP binding + revoke rejection.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6739,4 +6744,120 @@ async fn opt_legacy_password_upgrade_and_login_rate_limit() {
             .status(),
         429
     );
+}
+
+#[tokio::test]
+async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/h265.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    a.hook = Some(("h".repeat(32), "node-hevc".into()));
+
+    let lr = call(&a, "login", "", Some(json!({"password":"Hevc-Admin-12345","setup":true}))).await;
+    assert_eq!(lr.status(), 204);
+    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap();
+
+    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000055','H265球机')")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-hevc','34020000001320000055','34020000001320000055','4K主通道','34020000001320000055','ON',1)")
+        .execute(&a.db)
+        .await
+        .unwrap();
+
+    let media = zlm::Media::local("127.0.0.1:19999".parse().unwrap());
+    let (lease, stream) = a
+        .live
+        .seed_ready_for_test("ch-hevc", admin_tok, "admin", media)
+        .await;
+
+    // 1. ZLM on_stream_changed carries H.265 + PCMA track metadata
+    let hook_req = Request::builder()
+        .method("POST")
+        .uri("/hooks/zlm/on_stream_changed")
+        .header("content-type", "application/json")
+        .header("x-wvp-hook", "h".repeat(32))
+        .body(Body::from(
+            json!({
+                "mediaServerId": "node-hevc",
+                "app": "rtp",
+                "stream": stream,
+                "schema": "rtmp",
+                "vhost": "__defaultVhost__",
+                "regist": true,
+                "tracks": [
+                    {"codec_id": 1, "codec_id_name": "H265", "codec_type": 0, "width": 2560, "height": 1440, "fps": 25.0},
+                    {"codec_id": 3, "codec_id_name": "PCMA", "codec_type": 1}
+                ]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(router(a.clone()).oneshot(hook_req).await.unwrap().status(), 200);
+
+    // 2. Renew returns H265 metadata, WS-FLV, WS-TS, HLS, and fMP4 HLS URLs
+    let rn = call(&a, "live-sessions/ch-hevc/renew", &admin, Some(json!({"lease": lease}))).await;
+    assert_eq!(rn.status(), 200);
+    let rnv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rn.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rnv["video_codec"], "H265");
+    assert_eq!(rnv["audio_codec"], "PCMA");
+    assert_eq!(rnv["width"], 2560);
+    assert_eq!(rnv["height"], 1440);
+    assert!(rnv["url"].as_str().unwrap().contains(".live.flv?token="));
+    assert!(rnv["ts_url"].as_str().unwrap().contains(".live.ts?token="));
+    assert!(rnv["fmp4_hls_url"].as_str().unwrap().contains("/hls.fmp4.m3u8?token="));
+
+    // 3. Transcoded `{stream}_h264` alias is authorized by on_publish and on_play
+    let play_tok = rnv["ts_url"]
+        .as_str()
+        .unwrap()
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let h264_stream = format!("{stream}_h264");
+    let pub_req = Request::builder()
+        .method("POST")
+        .uri("/hooks/zlm/on_publish")
+        .header("content-type", "application/json")
+        .header("x-wvp-hook", "h".repeat(32))
+        .body(Body::from(
+            json!({
+                "mediaServerId": "node-hevc",
+                "app": "rtp",
+                "stream": h264_stream,
+                "vhost": "__defaultVhost__",
+                "params": format!("token={play_tok}")
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let pub_res = router(a.clone()).oneshot(pub_req).await.unwrap();
+    let pub_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pub_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pub_v["code"], 0);
+    assert!(
+        a.live
+            .authorize_play_request(&h264_stream, &play_tok, "sess-h264", "ts", "127.0.0.1")
+            .await
+    );
+
+    // 4. SSE /api/v1/events enforces authentication and serves text/event-stream
+    assert_eq!(call(&a, "events", "", None).await.status(), 401);
+    let sse = call(&a, "events", &admin, None).await;
+    assert_eq!(sse.status(), 200);
+    let ct = sse
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/event-stream"), "{ct}");
 }
