@@ -3253,6 +3253,8 @@ name = "wvp-sip"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "roxmltree",
+ "serde",
 ]
 
 [[package]]
