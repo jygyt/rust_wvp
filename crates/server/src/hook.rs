@@ -109,9 +109,15 @@ pub async fn play(
     }
     let allowed = match param(&event.params, "token") {
         Some(tok) => {
-            a.live
-                .authorize_play_request(&event.stream, tok, &event.id, &event.schema, &event.ip)
-                .await
+            if event.stream.starts_with("wvp_pb_") {
+                a.record
+                    .authorize_play_request(&event.stream, tok, &event.id)
+                    .await
+            } else {
+                a.live
+                    .authorize_play_request(&event.stream, tok, &event.id, &event.schema, &event.ip)
+                    .await
+            }
         }
         None => false,
     };

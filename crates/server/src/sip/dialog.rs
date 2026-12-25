@@ -94,7 +94,7 @@ impl Presence {
         }
         if !first.starts_with("SIP/2.0 ")
             || !h.get("from")?.ends_with(&route.tag)
-            || !(cseq == "1 INVITE" || cseq.ends_with(" BYE"))
+            || !(cseq == "1 INVITE" || cseq.ends_with(" BYE") || cseq.ends_with(" INFO"))
         {
             return None;
         }
@@ -142,6 +142,7 @@ pub struct Dialog {
     to: String,
     uri: String,
     target: String,
+    cseq: u32,
     ack: Option<String>,
     ended: bool,
 }
@@ -179,6 +180,7 @@ impl Dialog {
             platform,
             uri: uri.clone(),
             target: uri,
+            cseq: 1,
             ack: None,
             ended: false,
         })
@@ -193,7 +195,11 @@ impl Dialog {
             remote_target: self.target.clone(),
             peer_addr: self.peer.addr.to_string(),
             transport: self.peer.protocol().to_owned(),
-            cseq: if established { 2 } else { 1 },
+            cseq: if established {
+                self.cseq.max(2)
+            } else {
+                self.cseq
+            },
         }
     }
     pub async fn recover_bye(shared: &Shared, record: &Snapshot) -> bool {
@@ -287,17 +293,25 @@ impl Dialog {
         let uri = if original { &self.uri } else { &self.target };
         let proto = self.peer.protocol();
         let branch = if original { "INVITE" } else { method };
-        let seq = if method == "BYE" { 2 } else { 1 };
+        let seq = if method == "BYE" {
+            self.cseq.max(1).saturating_add(1)
+        } else if method == "INFO" {
+            self.cseq
+        } else {
+            1
+        };
         let fields = if method == "INVITE" {
             format!(
                 "Contact: <sip:{platform}@{local}>\r\nSubject: {channel}:{ssrc},{platform}:0\r\nContent-Type: application/sdp\r\n"
             )
+        } else if method == "INFO" {
+            "Content-Type: Application/MANSRTSP\r\n".to_owned()
         } else {
             String::new()
         };
         let len = body.len();
         format!(
-            "{method} {uri} SIP/2.0\r\nVia: SIP/2.0/{proto} {local};branch=z9hG4bK{call}{branch};rport\r\nMax-Forwards: 70\r\nFrom: {from}\r\nTo: {to}\r\nCall-ID: {call}\r\nCSeq: {seq} {method}\r\n{fields}Content-Length: {len}\r\n\r\n{body}"
+            "{method} {uri} SIP/2.0\r\nVia: SIP/2.0/{proto} {local};branch=z9hG4bK{call}{branch}{seq};rport\r\nMax-Forwards: 70\r\nFrom: {from}\r\nTo: {to}\r\nCall-ID: {call}\r\nCSeq: {seq} {method}\r\n{fields}Content-Length: {len}\r\n\r\n{body}"
         )
     }
     async fn send(&self, raw: String) -> bool {
@@ -329,6 +343,58 @@ impl Dialog {
         rtp_mode: crate::zlm::RtpMode,
         sub_stream: bool,
     ) -> InviteOutcome {
+        let profile_attr = if sub_stream {
+            "a=streamnumber:1\r\n"
+        } else {
+            ""
+        };
+        self.invite_sdp(ip, port, ssrc, rtp_mode, "Play", 0, 0, profile_attr)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invite_record(
+        &mut self,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        ssrc: &str,
+        rtp_mode: crate::zlm::RtpMode,
+        is_download: bool,
+        start_epoch: i64,
+        end_epoch: i64,
+        download_speed: u8,
+    ) -> InviteOutcome {
+        let (session_name, extra) = if is_download {
+            (
+                "Download",
+                format!("a=downloadspeed:{}\r\n", download_speed.clamp(1, 8)),
+            )
+        } else {
+            ("Playback", String::new())
+        };
+        self.invite_sdp(
+            ip,
+            port,
+            ssrc,
+            rtp_mode,
+            session_name,
+            start_epoch,
+            end_epoch,
+            &extra,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn invite_sdp(
+        &mut self,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        ssrc: &str,
+        rtp_mode: crate::zlm::RtpMode,
+        session_name: &str,
+        start_epoch: i64,
+        end_epoch: i64,
+        extra_attrs: &str,
+    ) -> InviteOutcome {
         let (proto, tcp_attrs) = match rtp_mode {
             crate::zlm::RtpMode::Udp => ("RTP/AVP", ""),
             crate::zlm::RtpMode::TcpPassive => {
@@ -338,13 +404,13 @@ impl Dialog {
                 ("TCP/RTP/AVP", "a=setup:active\r\na=connection:new\r\n")
             }
         };
-        let profile_attr = if sub_stream {
-            "a=streamnumber:1\r\n"
+        let uri_attr = if session_name == "Play" {
+            String::new()
         } else {
-            ""
+            format!("u={}:0\r\n", self.channel)
         };
         let body = format!(
-            "v=0\r\no={} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} {proto} 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\n{tcp_attrs}{profile_attr}y={ssrc}\r\n",
+            "v=0\r\no={} 0 0 IN IP4 {ip}\r\ns={session_name}\r\n{uri_attr}c=IN IP4 {ip}\r\nt={start_epoch} {end_epoch}\r\nm=video {port} {proto} 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\n{tcp_attrs}{extra_attrs}y={ssrc}\r\n",
             self.platform
         );
         let request = self.request("INVITE", &body, ssrc, true);
@@ -377,6 +443,11 @@ impl Dialog {
             established: false,
             remote_rtp: None,
         }
+    }
+    pub async fn send_info(&mut self, body: &str) -> bool {
+        self.cseq = self.cseq.saturating_add(1);
+        let pkt = self.request("INFO", body, "", false);
+        self.send(pkt).await
     }
     pub async fn poll(&mut self) -> bool {
         while let Ok(r) = self.rx.try_recv() {

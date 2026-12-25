@@ -7,6 +7,7 @@ import { PublicShare } from "./public-share";
 import { ShareDialog } from "./shares";
 import { SipLogsDrawer } from "./sip-logs-drawer";
 import { Live } from "./live";
+import { Records } from "./records";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -455,7 +456,11 @@ function Devices({
   const [tab, view] = useState("overview"),
     [initial, choose] = useState<Channel | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
-    needChannels = tab === "catalog" || tab === "live" || tab === "access",
+    needChannels =
+      tab === "catalog" ||
+      tab === "live" ||
+      tab === "records" ||
+      tab === "access",
     [channels, setChannels] = useState<Channel[]>([]),
     [feedback, notice] = useState(""),
     [statusFilter, setStatusFilter] = useState("all"),
@@ -604,13 +609,15 @@ function Devices({
               ? "运行概览"
               : tab === "live"
                 ? "实时监控"
-                : tab === "access"
-                  ? "访问权限"
-                  : tab === "audit"
-                    ? "审计日志"
-                    : tab === "catalog"
-                      ? "通道目录"
-                      : "国标设备"}
+                : tab === "records"
+                  ? "录像回放"
+                  : tab === "access"
+                    ? "访问权限"
+                    : tab === "audit"
+                      ? "审计日志"
+                      : tab === "catalog"
+                        ? "通道目录"
+                        : "国标设备"}
           </h1>
           <div className="flex flex-wrap gap-2 justify-end">
             {canPlay && (
@@ -673,6 +680,14 @@ function Devices({
               实时监控
             </button>
           )}
+          {canPlay && (
+            <button
+              aria-pressed={tab === "records"}
+              onClick={() => view("records")}
+            >
+              录像回放
+            </button>
+          )}
           {canUsers && (
             <button
               aria-pressed={tab === "access"}
@@ -717,6 +732,8 @@ function Devices({
             devices={rows ?? []}
             channels={channels}
           />
+        ) : tab === "records" && canPlay ? (
+          <Records devices={rows ?? []} channels={channels} />
         ) : tab === "live" && canPlay ? (
           <>
             {error && (

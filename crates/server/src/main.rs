@@ -2,6 +2,7 @@ mod audit;
 mod auth;
 mod hook;
 mod live;
+mod record;
 mod share;
 mod sip;
 mod store;
@@ -28,6 +29,7 @@ struct App {
     auth: SaTokenState,
     presence: sip::Shared,
     live: live::Pool,
+    record: record::RecordPool,
     talk: talk::TalkPool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
@@ -75,6 +77,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+        ("active_dialogs", "session_kind", "TEXT NOT NULL DEFAULT 'live'"),
     ] {
         ensure_column(&db, table, col, def).await?;
     }
@@ -96,6 +99,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         presence: Default::default(),
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live: Default::default(),
+        record: Default::default(),
         talk: Default::default(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
@@ -774,6 +778,32 @@ fn router(a: App) -> Router {
         .route("/api/v1/channels/{id}/talk/webrtc", post(talk::offer))
         .route("/api/v1/channels/{id}/talk/renew", post(talk::renew))
         .route("/api/v1/channels/{id}/talk/stop", post(talk::stop))
+        .route(
+            "/api/v1/channels/{id}/records/query",
+            post(record::query_records),
+        )
+        .route(
+            "/api/v1/channels/{id}/playback/start",
+            post(record::playback_start),
+        )
+        .route(
+            "/api/v1/channels/{id}/playback/renew",
+            post(record::playback_renew),
+        )
+        .route(
+            "/api/v1/channels/{id}/playback/control",
+            post(record::playback_control),
+        )
+        .route(
+            "/api/v1/channels/{id}/playback/stop",
+            post(record::playback_stop),
+        )
+        .route("/api/v1/channels/{id}/downloads", post(record::download_start))
+        .route("/api/v1/downloads", get(record::download_list))
+        .route(
+            "/api/v1/downloads/{id}/cancel",
+            post(record::download_cancel),
+        )
         .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))

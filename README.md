@@ -96,7 +96,15 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 - H.265 转码与回退策略抽象位于 `crates/server/src/transcode.rs`（`GET /api/v1/media/transcode-policy`），按「H.264 子码流 → 独立 FFmpeg 转码 Worker → 客户端软解」顺序决策。
 - POST /api/v1/live-sessions 接收 `channel_id` 与可选 `profile`（`"main"` 或 `"sub"`，默认 `"main"`），返回 `lease`；GET /api/v1/live-sessions 按调用者权限返回活跃源流与观看租约，POST /api/v1/live-sessions/{channel_id}/revoke 可按 viewer ID 单独断开指定观看者而不影响同通道其他观看者（对应顶部「活跃会话」弹窗）。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，最后一个租约释放后宽限 10 秒再拆流。
 - 活跃 SIP Dialog 关键元组持久化保存在 SQLite 的 `active_dialogs` 表中；控制服务异常退出并重启后，启动阶段（以及首次通过「SIP 设置」启动监听时）会自动扫描遗留的 `wvp_` 命名空间记录，向设备发送合法 `BYE`（UDP 支持短时重传）并调用 ZLM `closeRtpServer` 回收端口。
-- 限制：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；对于无状态 `hls` 协议，`on_play` 执行 30 秒有限窗口 + 首次来源 IP 绑定鉴权，租约停止、过期或撤权后立即拒绝后续分片/播放列表请求。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。录像回放与 PostgreSQL 尚未实现。
+- **限制**：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；对于无状态 `hls` 协议，`on_play` 执行 30 秒有限窗口 + 首次来源 IP 绑定鉴权，租约停止、过期或撤权后立即拒绝后续分片/播放列表请求。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。PostgreSQL 尚未实现。
+
+## 设备录像检索、回放与下载
+
+管理端「录像回放」页支持跨日检索设备录像、可视化时间轴（区分有录像与缺口、点击定位）、播放/暂停/0.5x–4.0x 倍速/拖动定位以及下载任务管理：
+
+- `POST /api/v1/channels/{id}/records/query`：下发 GB/T 28181 `RecordInfo` 查询并按 `(device_id, SN)` 合并分批响应（支持跨日、空片段、`SumNum` 去重与 8 秒静默超时部分返回）。
+- `POST /api/v1/channels/{id}/playback/start`、`/renew`、`/control`、`/stop`：独立 `Playback` 会话（`1` 开头 10 位 SSRC、`s=Playback`、`t=start end`），持久化至 `active_dialogs`（`session_kind='playback'`）；通过 SIP `INFO` 发送 `MANSRTSP/1.0` `PAUSE` / `PLAY` / `Scale`（0.5x–4.0x）/ `Range: npt=...-` 流控指令，结束时发送 `BYE` 并调用 ZLM `closeRtpServer`。
+- `POST /api/v1/channels/{id}/downloads`、`GET /api/v1/downloads`、`POST /api/v1/downloads/{task_id}/cancel`：独立 `Download` 会话（`s=Download`、`a=downloadspeed:{speed}`），任务状态落库至 `download_tasks`，取消即发送 `BYE` 并回收 RTP 端口。
 - 验证：`cargo test --locked` 在回环地址覆盖 SIP、ZLM 管理与回调接口、同角色防越权联检、主子码流隔离及崩溃恢复，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC/子码流兼容性、双浏览器观看撤权与重启后的端口和对话回收。
 
 ## 低延迟播放与云台

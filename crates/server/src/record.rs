@@ -1,0 +1,793 @@
+//! GB/T 28181 device RecordInfo search, independent Playback/Download sessions, and MANSRTSP INFO control.
+use crate::{
+    App, Code, audit, auth, internal, sip, token,
+    zlm::{Media, RtpMode},
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
+
+const PB_TTL: Duration = Duration::from_secs(60);
+
+enum SessionCmd {
+    Info(String),
+    Stop,
+}
+
+struct PlaybackSession {
+    channel_id: String,
+    owner: String,
+    stream: String,
+    ssrc: String,
+    phase: &'static str,
+    paused: bool,
+    scale: f64,
+    media: Option<Media>,
+    expires: Instant,
+    tokens: Vec<(String, Instant)>,
+    sessions: HashSet<String>,
+    cmd_tx: mpsc::Sender<SessionCmd>,
+}
+
+struct DownloadSession {
+    cmd_tx: mpsc::Sender<SessionCmd>,
+}
+
+#[derive(Default)]
+struct Inner {
+    playbacks: HashMap<String, PlaybackSession>,
+    downloads: HashMap<String, DownloadSession>,
+    #[cfg(test)]
+    media_override: Option<Media>,
+}
+
+#[derive(Default, Clone)]
+pub struct RecordPool(Arc<Mutex<Inner>>);
+
+fn rand_hex() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+async fn save_record_dialog(
+    db: &SqlitePool,
+    channel: &str,
+    stream: &str,
+    ssrc: &str,
+    port: u16,
+    kind: &str,
+    snap: &sip::DialogSnapshot,
+) {
+    let _ = sqlx::query(
+        "INSERT OR REPLACE INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,session_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
+    )
+    .bind(&snap.call_id)
+    .bind(channel)
+    .bind(&snap.device_id)
+    .bind(&snap.channel_code)
+    .bind(stream)
+    .bind(ssrc)
+    .bind(i64::from(port))
+    .bind(&snap.from_header)
+    .bind(&snap.to_header)
+    .bind(&snap.remote_target)
+    .bind(&snap.peer_addr)
+    .bind(&snap.transport)
+    .bind(i64::from(snap.cseq))
+    .bind(kind)
+    .execute(db)
+    .await;
+}
+
+impl RecordPool {
+    #[cfg(test)]
+    pub async fn set_media_override_for_test(&self, media: Media) {
+        self.0.lock().await.media_override = Some(media);
+    }
+
+    async fn resolve_media(&self, rtp_mode: Option<RtpMode>, strict: Option<bool>) -> Option<Media> {
+        #[cfg(test)]
+        {
+            if let Some(m) = self.0.lock().await.media_override.clone() {
+                return Some(m.with_overrides(rtp_mode, strict));
+            }
+        }
+        Media::load()
+            .await
+            .map(|m| m.with_overrides(rtp_mode, strict))
+    }
+
+    pub async fn authorize_play_request(
+        &self,
+        stream: &str,
+        play_token: &str,
+        session_id: &str,
+    ) -> bool {
+        let mut inner = self.0.lock().await;
+        let now = Instant::now();
+        let Some(s) = inner
+            .playbacks
+            .values_mut()
+            .find(|s| s.stream == stream && s.expires > now && s.phase == "ready")
+        else {
+            return false;
+        };
+        s.tokens.retain(|(_, exp)| *exp > now);
+        if let Some(pos) = s
+            .tokens
+            .iter()
+            .position(|(t, _)| bool::from(t.as_bytes().ct_eq(play_token.as_bytes())))
+        {
+            s.tokens.remove(pos);
+            if !session_id.is_empty() {
+                s.sessions.insert(session_id.to_owned());
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct QueryInput {
+    start_time: String,
+    end_time: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+pub async fn query_records(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<QueryInput>,
+) -> Result<Json<Value>, Code> {
+    auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let (device_id, code): (String, String) =
+        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+            .bind(&channel_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
+    let (sn, rx) =
+        sip::record::begin_query(&a.presence, &device_id, &code, &p.start_time, &p.end_time)
+            .await?;
+    let wait = Duration::from_millis(p.timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
+    match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(res)) => Ok(Json(json!({
+            "sn": sn,
+            "items": res.items,
+            "complete": res.complete,
+            "partial": res.partial,
+            "total": res.total,
+        }))),
+        _ => {
+            a.presence.write().await.record_queries_cleanup(&device_id, sn);
+            Ok(Json(json!({
+                "sn": sn,
+                "items": [],
+                "complete": false,
+                "partial": false,
+                "total": 0,
+            })))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlaybackStart {
+    start_time: String,
+    end_time: String,
+}
+
+pub async fn playback_start(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<PlaybackStart>,
+) -> Result<Json<Value>, Code> {
+    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let owner = token(&h)?;
+    let start_epoch = sip::record::iso_to_epoch(&p.start_time).ok_or(Code::BAD_REQUEST)?;
+    let end_epoch = sip::record::iso_to_epoch(&p.end_time).ok_or(Code::BAD_REQUEST)?;
+    if end_epoch <= start_epoch {
+        return Err(Code::BAD_REQUEST);
+    }
+    let (device_id, code): (String, String) =
+        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+            .bind(&channel_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
+    let domain = a
+        .presence
+        .read()
+        .await
+        .ssrc_domain(&device_id)
+        .ok_or(Code::CONFLICT)?;
+    let (dev_rtp_mode, dev_strict_ssrc): (String, Option<i64>) =
+        sqlx::query_as("SELECT rtp_mode,strict_ssrc FROM devices WHERE id=?")
+            .bind(&device_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .unwrap_or_default();
+    let media = a
+        .record
+        .resolve_media(
+            RtpMode::parse(&dev_rtp_mode),
+            dev_strict_ssrc.map(|v| v != 0),
+        )
+        .await
+        .ok_or(Code::SERVICE_UNAVAILABLE)?;
+
+    let stream = format!("wvp_pb_{}", rand_hex());
+    let ssrc = format!("1{domain}{:04}", rand::random::<u32>() % 10000);
+    let lease = rand_hex();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCmd>(16);
+
+    a.record.0.lock().await.playbacks.insert(
+        lease.clone(),
+        PlaybackSession {
+            channel_id: channel_id.clone(),
+            owner: owner.as_str().to_owned(),
+            stream: stream.clone(),
+            ssrc: ssrc.clone(),
+            phase: "starting",
+            paused: false,
+            scale: 1.0,
+            media: Some(media.clone()),
+            expires: Instant::now() + PB_TTL,
+            tokens: Vec::new(),
+            sessions: HashSet::new(),
+            cmd_tx,
+        },
+    );
+
+    let pool = a.record.clone();
+    let db = a.db.clone();
+    let presence = a.presence.clone();
+    let lease_c = lease.clone();
+    let stream_c = stream.clone();
+    let ssrc_c = ssrc.clone();
+    let ch_c = channel_id.clone();
+
+    tokio::spawn(async move {
+        let Some(mut dialog) = sip::Dialog::create(&presence, &device_id, &code, &stream_c).await
+        else {
+            if let Some(s) = pool.0.lock().await.playbacks.get_mut(&lease_c) {
+                s.phase = "sip_error";
+            }
+            return;
+        };
+        let port = media.open(&stream_c, &ssrc_c).await;
+        let mut established = false;
+        let mut failure = "rtp_error";
+        if let Some(port) = port {
+            save_record_dialog(
+                &db,
+                &ch_c,
+                &stream_c,
+                &ssrc_c,
+                port,
+                "playback",
+                &dialog.snapshot(false),
+            )
+            .await;
+            let outcome = dialog
+                .invite_record(
+                    media.ip,
+                    port,
+                    &ssrc_c,
+                    media.rtp_mode,
+                    false,
+                    start_epoch,
+                    end_epoch,
+                    1,
+                )
+                .await;
+            established = outcome.established;
+            if established {
+                let snap = dialog.snapshot(true);
+                let _ = sqlx::query(
+                    "UPDATE active_dialogs SET to_header=?,remote_target=?,cseq=?,established=1,updated=CURRENT_TIMESTAMP WHERE call_id=?",
+                )
+                .bind(&snap.to_header)
+                .bind(&snap.remote_target)
+                .bind(i64::from(snap.cseq))
+                .bind(&snap.call_id)
+                .execute(&db)
+                .await;
+                if media.rtp_mode == RtpMode::TcpActive {
+                    if let Some((dst_ip, dst_port)) = outcome.remote_rtp {
+                        if !media.connect_rtp(&stream_c, &dst_ip, dst_port).await {
+                            established = false;
+                        }
+                    } else {
+                        established = false;
+                    }
+                }
+            } else {
+                failure = "sip_error";
+            }
+        }
+        if established {
+            let mut ready = false;
+            let mut next = Instant::now();
+            let start = Instant::now();
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(SessionCmd::Info(body)) => {
+                                let _ = dialog.send_info(&body).await;
+                            }
+                            Some(SessionCmd::Stop) | None => {
+                                failure = "closing";
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                        let expired = pool.0.lock().await.playbacks.get(&lease_c).is_none_or(|s| s.expires <= Instant::now());
+                        if expired {
+                            failure = "closing";
+                            break;
+                        }
+                        if !dialog.poll().await {
+                            failure = "disconnected";
+                            break;
+                        }
+                        if Instant::now() >= next {
+                            if media.online(&stream_c).await == Some(true) {
+                                if !ready {
+                                    ready = true;
+                                    if let Some(s) = pool.0.lock().await.playbacks.get_mut(&lease_c) {
+                                        s.phase = "ready";
+                                    }
+                                }
+                                next = Instant::now() + Duration::from_secs(5);
+                            } else if !ready && start.elapsed() >= Duration::from_secs(15) {
+                                failure = "media_timeout";
+                                break;
+                            } else {
+                                next = Instant::now() + Duration::from_millis(400);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(s) = pool.0.lock().await.playbacks.get_mut(&lease_c) {
+            s.phase = failure;
+        }
+        dialog.finish(established, port.is_some()).await;
+        if port.is_some() {
+            let _ = media.close(&stream_c).await;
+            let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=?")
+                .bind(&stream_c)
+                .execute(&db)
+                .await;
+        }
+        pool.0.lock().await.playbacks.remove(&lease_c);
+    });
+
+    audit::record(
+        &a.db,
+        &actor,
+        "record.playback.start",
+        &channel_id,
+        &format!("stream={stream} range={}..{}", p.start_time, p.end_time),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "lease": lease,
+        "stream": stream,
+        "ssrc": ssrc,
+        "start_epoch": start_epoch,
+        "end_epoch": end_epoch,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct LeaseOnly {
+    lease: String,
+}
+
+pub async fn playback_renew(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<LeaseOnly>,
+) -> Result<Json<Value>, Code> {
+    auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let owner = token(&h)?;
+    let mut inner = a.record.0.lock().await;
+    let now = Instant::now();
+    let Some(s) = inner.playbacks.get_mut(&p.lease) else {
+        return Err(Code::NOT_FOUND);
+    };
+    if s.channel_id != channel_id || s.owner != owner.as_str() {
+        return Err(Code::FORBIDDEN);
+    }
+    s.expires = now + PB_TTL;
+    let (url, hls_url) = if s.phase == "ready" {
+        let tok = rand_hex();
+        s.tokens.push((tok.clone(), now + Duration::from_secs(30)));
+        let ws = s.media.as_ref().map(|m| m.playback(&s.stream, &tok));
+        let hls = s.media.as_ref().map(|m| m.hls_playback(&s.stream, &tok));
+        (ws, hls)
+    } else {
+        (None, None)
+    };
+    Ok(Json(json!({
+        "state": s.phase,
+        "url": url,
+        "hls_url": hls_url,
+        "paused": s.paused,
+        "scale": s.scale,
+        "ssrc": s.ssrc,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PlaybackControlInput {
+    lease: String,
+    action: String,
+    #[serde(default)]
+    scale: Option<f64>,
+    #[serde(default)]
+    offset_secs: Option<u64>,
+}
+
+pub async fn playback_control(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<PlaybackControlInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let owner = token(&h)?;
+    let cmd_tx = {
+        let mut inner = a.record.0.lock().await;
+        let Some(s) = inner.playbacks.get_mut(&p.lease) else {
+            return Err(Code::NOT_FOUND);
+        };
+        if s.channel_id != channel_id || s.owner != owner.as_str() {
+            return Err(Code::FORBIDDEN);
+        }
+        let body = sip::record::format_mansrtsp(&p.action, p.scale, p.offset_secs, 1)?;
+        match p.action.as_str() {
+            "pause" => s.paused = true,
+            "play" => s.paused = false,
+            "scale" => {
+                s.paused = false;
+                s.scale = p.scale.unwrap_or(1.0);
+            }
+            "seek" => s.paused = false,
+            _ => {}
+        }
+        s.expires = Instant::now() + PB_TTL;
+        let _ = body;
+        s.cmd_tx.clone()
+    };
+    let body = sip::record::format_mansrtsp(&p.action, p.scale, p.offset_secs, 2)?;
+    cmd_tx
+        .send(SessionCmd::Info(body))
+        .await
+        .map_err(|_| Code::CONFLICT)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "record.playback.control",
+        &channel_id,
+        &format!("action={}", p.action),
+    )
+    .await;
+    Ok(Code::ACCEPTED)
+}
+
+pub async fn playback_stop(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<LeaseOnly>,
+) -> Result<Code, Code> {
+    let caller = auth::account(&a, &h).await?;
+    let owner = token(&h)?;
+    let target = {
+        let inner = a.record.0.lock().await;
+        inner
+            .playbacks
+            .get(&p.lease)
+            .filter(|s| s.channel_id == channel_id && s.owner == owner.as_str())
+            .map(|s| s.cmd_tx.clone())
+    };
+    if let Some(tx) = target {
+        let _ = tx.send(SessionCmd::Stop).await;
+        audit::record(&a.db, &caller, "record.playback.stop", &channel_id, "").await;
+    }
+    Ok(Code::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct DownloadStartInput {
+    start_time: String,
+    end_time: String,
+    #[serde(default = "default_dl_speed")]
+    speed: u8,
+    #[serde(default)]
+    file_size: i64,
+}
+fn default_dl_speed() -> u8 {
+    4
+}
+
+pub async fn download_start(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<DownloadStartInput>,
+) -> Result<(Code, Json<Value>), Code> {
+    let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let start_epoch = sip::record::iso_to_epoch(&p.start_time).ok_or(Code::BAD_REQUEST)?;
+    let end_epoch = sip::record::iso_to_epoch(&p.end_time).ok_or(Code::BAD_REQUEST)?;
+    if end_epoch <= start_epoch || !(1..=8).contains(&p.speed) {
+        return Err(Code::BAD_REQUEST);
+    }
+    let (device_id, code): (String, String) =
+        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+            .bind(&channel_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
+    let domain = a
+        .presence
+        .read()
+        .await
+        .ssrc_domain(&device_id)
+        .ok_or(Code::CONFLICT)?;
+    let media = a
+        .record
+        .resolve_media(None, None)
+        .await
+        .ok_or(Code::SERVICE_UNAVAILABLE)?;
+
+    let task_id = format!("{:016x}", rand::random::<u64>());
+    let stream = format!("wvp_dl_{}", rand_hex());
+    let ssrc = format!("1{domain}{:04}", rand::random::<u32>() % 10000);
+    sqlx::query(
+        "INSERT INTO download_tasks(id,channel_id,device_id,stream_id,ssrc,start_time,end_time,speed,status,progress,file_size,created_by) VALUES(?,?,?,?,?,?,?,?,'downloading',0,?,?)",
+    )
+    .bind(&task_id)
+    .bind(&channel_id)
+    .bind(&device_id)
+    .bind(&stream)
+    .bind(&ssrc)
+    .bind(&p.start_time)
+    .bind(&p.end_time)
+    .bind(i64::from(p.speed))
+    .bind(p.file_size.max(0))
+    .bind(&actor)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCmd>(8);
+    a.record.0.lock().await.downloads.insert(
+        task_id.clone(),
+        DownloadSession { cmd_tx },
+    );
+
+    let pool = a.record.clone();
+    let db = a.db.clone();
+    let presence = a.presence.clone();
+    let tid = task_id.clone();
+    let st = stream.clone();
+    let ssrc_c = ssrc.clone();
+    let speed = p.speed;
+    let ch_c = channel_id.clone();
+    tokio::spawn(async move {
+        let Some(mut dialog) = sip::Dialog::create(&presence, &device_id, &code, &st).await else {
+            let _ = sqlx::query(
+                "UPDATE download_tasks SET status='failed',error='device_offline',updated=CURRENT_TIMESTAMP WHERE id=?",
+            )
+            .bind(&tid)
+            .execute(&db)
+            .await;
+            pool.0.lock().await.downloads.remove(&tid);
+            return;
+        };
+        let port = media.open(&st, &ssrc_c).await;
+        let mut established = false;
+        if let Some(port) = port {
+            save_record_dialog(
+                &db,
+                &ch_c,
+                &st,
+                &ssrc_c,
+                port,
+                "download",
+                &dialog.snapshot(false),
+            )
+            .await;
+            let outcome = dialog
+                .invite_record(
+                    media.ip,
+                    port,
+                    &ssrc_c,
+                    media.rtp_mode,
+                    true,
+                    start_epoch,
+                    end_epoch,
+                    speed,
+                )
+                .await;
+            established = outcome.established;
+            if established {
+                let snap = dialog.snapshot(true);
+                let _ = sqlx::query(
+                    "UPDATE active_dialogs SET to_header=?,remote_target=?,cseq=?,established=1,updated=CURRENT_TIMESTAMP WHERE call_id=?",
+                )
+                .bind(&snap.to_header)
+                .bind(&snap.remote_target)
+                .bind(i64::from(snap.cseq))
+                .bind(&snap.call_id)
+                .execute(&db)
+                .await;
+            }
+        }
+        let mut final_status = if established { "completed" } else { "failed" };
+        if established {
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        if matches!(cmd, Some(SessionCmd::Stop) | None) {
+                            final_status = "cancelled";
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if !dialog.poll().await {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        dialog.finish(established, port.is_some()).await;
+        if port.is_some() {
+            let _ = media.close(&st).await;
+            let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=?")
+                .bind(&st)
+                .execute(&db)
+                .await;
+        }
+        let _ = sqlx::query(
+            "UPDATE download_tasks SET status=?,progress=CASE WHEN ?='completed' THEN 100 ELSE progress END,updated=CURRENT_TIMESTAMP WHERE id=? AND status<>'cancelled'",
+        )
+        .bind(final_status)
+        .bind(final_status)
+        .bind(&tid)
+        .execute(&db)
+        .await;
+        pool.0.lock().await.downloads.remove(&tid);
+    });
+
+    audit::record(
+        &a.db,
+        &actor,
+        "record.download.start",
+        &channel_id,
+        &format!("task={task_id} speed={}x", p.speed),
+    )
+    .await;
+
+    Ok((
+        Code::CREATED,
+        Json(json!({
+            "id": task_id,
+            "channel_id": channel_id,
+            "stream": stream,
+            "ssrc": ssrc,
+            "speed": p.speed,
+            "status": "downloading",
+        })),
+    ))
+}
+
+pub async fn download_list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
+    let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
+    let (all_ch, allowed_ch) =
+        auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    let rows = sqlx::query(
+        "SELECT d.id,d.channel_id,c.name AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.rowid DESC LIMIT 100",
+    )
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let ch: String = r.get("channel_id");
+        let creator: String = r.get("created_by");
+        if !is_mgr && creator != user && !(all_ch || allowed_ch.contains(&ch)) {
+            continue;
+        }
+        out.push(json!({
+            "id": r.get::<String, _>("id"),
+            "channel_id": ch,
+            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
+            "start_time": r.get::<String, _>("start_time"),
+            "end_time": r.get::<String, _>("end_time"),
+            "speed": r.get::<i64, _>("speed"),
+            "status": r.get::<String, _>("status"),
+            "progress": r.get::<f64, _>("progress"),
+            "file_size": r.get::<i64, _>("file_size"),
+            "created_by": creator,
+            "error": r.get::<String, _>("error"),
+            "created": r.get::<String, _>("created"),
+        }));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn download_cancel(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Result<Code, Code> {
+    let caller = auth::account(&a, &h).await?;
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT channel_id,created_by FROM download_tasks WHERE id=?")
+            .bind(&task_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?;
+    let Some((ch, creator)) = row else {
+        return Err(Code::NOT_FOUND);
+    };
+    let ok = (creator == caller && auth::authorize(&a, &h, "live:play", &ch).await.is_ok())
+        || auth::authorize(&a, &h, "user:manage", "*").await.is_ok()
+        || auth::authorize(&a, &h, "device:add", &ch).await.is_ok();
+    if !ok {
+        return Err(Code::FORBIDDEN);
+    }
+    sqlx::query("UPDATE download_tasks SET status='cancelled',updated=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(&task_id)
+        .execute(&a.db)
+        .await
+        .map_err(internal)?;
+    let tx = a
+        .record
+        .0
+        .lock()
+        .await
+        .downloads
+        .get(&task_id)
+        .map(|d| d.cmd_tx.clone());
+    if let Some(tx) = tx {
+        let _ = tx.send(SessionCmd::Stop).await;
+    }
+    audit::record(&a.db, &caller, "record.download.cancel", &task_id, &ch).await;
+    Ok(Code::NO_CONTENT)
+}

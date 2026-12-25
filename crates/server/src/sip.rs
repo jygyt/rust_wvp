@@ -3,6 +3,7 @@ mod catalog;
 mod dialog;
 mod info;
 pub mod ptz;
+pub mod record;
 pub mod settings;
 pub mod talk;
 pub use dialog::{Dialog, Snapshot as DialogSnapshot};
@@ -176,6 +177,7 @@ pub struct Presence {
     routes: HashMap<String, dialog::Route>,
     pending_broadcasts: HashMap<(String, String), talk::PendingBroadcast>,
     broadcast_calls: HashMap<String, talk::ActiveBroadcast>,
+    record_queries: HashMap<(String, u32), record::RecordBatch>,
     sync: HashMap<String, &'static str>,
     info_queue: std::collections::HashSet<String>,
     subscribe_queue: std::collections::HashSet<String>,
@@ -282,6 +284,9 @@ impl Presence {
     }
     pub fn is_subscribed(&self, id: &str) -> bool {
         self.status(id) == "online" && self.subscribed.get(id).copied().unwrap_or(false)
+    }
+    pub fn record_queries_cleanup(&mut self, device: &str, sn: u32) {
+        self.record_queries.remove(&(device.to_owned(), sn));
     }
     pub fn transport(&self, id: &str) -> Option<&'static str> {
         self.devices.get(id)?.as_ref().map(|r| r.peer.protocol())
@@ -434,6 +439,9 @@ impl Registrar {
                     return Some(reply(code, ""));
                 }
                 if let Some(code) = self.receive_preset_query(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
+                if let Some(code) = self.receive_record_info(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
                 return Some(reply("400 Bad Request", ""));

@@ -52,7 +52,7 @@
   - 前端：实时监控右侧面板新增「语音对讲」控件（检测安全上下文、申请麦克风、展示当前占用者与静音/挂断按钮）。
   - 验收：回环模拟 `Broadcast` 双向流程、排他占用 409 冲突返回与断开清理测试全通过。
 
-- [ ] **T06 设备录像检索、时间轴回放（SIP `INFO` 流控）与下载（A06 完整）**
+- [x] **T06 设备录像检索、时间轴回放（SIP `INFO` 流控）与下载（A06 完整）**
   - 后端：SIP `RecordInfo` 分批检索（支持跨日、空片段、静默超时合并）；独立 `Playback`（`1` 开头 SSRC、`s=Playback`、`t=start end`）与 `Download`（`s=Download`、`a=downloadspeed`）会话状态机与持久化回收；SIP `INFO` 发送 MANSRTSP `PLAY` / `PAUSE` / `Scale`（0.5x~4x）/ `Range` Seek 控制；下载任务进度查询与取消回收。
   - 前端：新增「录像回放」页，支持日期选择、设备录像检索、可视化时间轴（区分有录像/缺口）、播放/暂停/倍速/拖动定位与下载任务列表。
   - 验收：跨日检索、空片段、暂停/倍速/Seek SIP `INFO` 报文格式与会话结束 `BYE` + `closeRtpServer` 全通过。

@@ -1859,3 +1859,281 @@ async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
     sip_task.abort();
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t06_playback_sip_info_control_download_and_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t06.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+
+    // Mock ZLM for openRtpServer / isMediaOnline / closeRtpServer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_addr = listener.local_addr().unwrap();
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel(32);
+    let mock_zlm = Router::new().route(
+        "/index/api/{method}",
+        post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+            let zlm_tx = zlm_tx.clone();
+            async move {
+                zlm_tx.send((method.clone(), body)).await.unwrap();
+                Json(match method.as_str() {
+                    "openRtpServer" => json!({"code":0,"port":32010}),
+                    "isMediaOnline" => json!({"code":0,"online":true}),
+                    "closeRtpServer" => json!({"code":0,"hit":1}),
+                    _ => json!({"code":0}),
+                })
+            }
+        }),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+    a.record
+        .set_media_override_for_test(zlm::Media::local(zlm_addr))
+        .await;
+
+    let (sip_state, ipc, sip_task) = sip::tests::camera_on_db(a.db.clone()).await;
+    a.presence = sip_state;
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let ch_id: String = sqlx::query_scalar(
+        "SELECT channel_id FROM channels WHERE device_id='34020000001320000001' LIMIT 1",
+    )
+    .fetch_one(&a.db)
+    .await
+    .unwrap();
+
+    // Helper: reply 200 OK to an incoming SIP request.
+    let ok_for = |req: &str| {
+        let mut out = String::from("SIP/2.0 200 OK\r\n");
+        for name in ["Via:", "From:", "To:", "Call-ID:", "CSeq:"] {
+            let line = req.lines().find(|s| s.starts_with(name)).unwrap();
+            out.push_str(line);
+            if name == "To:" && !line.contains(";tag=") {
+                out.push_str(";tag=recdev");
+            }
+            out.push_str("\r\n");
+        }
+        out.push_str("Content-Length: 0\r\n\r\n");
+        out
+    };
+
+    // 1. Start Playback session -> verify 1-prefixed SSRC, s=Playback, t=start end.
+    let pb_res = call(
+        &a,
+        &format!("channels/{ch_id}/playback/start"),
+        &admin,
+        Some(json!({"start_time":"2026-12-25T08:00:00","end_time":"2026-12-25T09:00:00"})),
+    )
+    .await;
+    assert_eq!(pb_res.status(), 200);
+    let pb: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pb_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let lease = pb["lease"].as_str().unwrap().to_owned();
+    let ssrc = pb["ssrc"].as_str().unwrap().to_owned();
+    let stream = pb["stream"].as_str().unwrap().to_owned();
+    assert!(ssrc.starts_with('1'), "playback SSRC must start with 1: {ssrc}");
+
+    let mut buf = [0u8; 4096];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let invite = std::str::from_utf8(&buf[..n]).unwrap().to_owned();
+    assert!(invite.starts_with("INVITE "), "{invite}");
+    assert!(invite.contains("s=Playback\r\n"), "{invite}");
+    assert!(invite.contains(&format!("y={ssrc}\r\n")), "{invite}");
+    assert!(invite.contains("t="), "{invite}");
+    assert!(!invite.contains("t=0 0\r\n"), "{invite}");
+    ipc.send(ok_for(&invite).as_bytes()).await.unwrap();
+    // Receive ACK.
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("ACK "));
+
+    // Verify renew reports playback url once ZLM online.
+    let mut ready = false;
+    for _ in 0..10 {
+        let rr = call(
+            &a,
+            &format!("channels/{ch_id}/playback/renew"),
+            &admin,
+            Some(json!({"lease":lease})),
+        )
+        .await;
+        let rj: Value = serde_json::from_slice(
+            &axum::body::to_bytes(rr.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        if rj["state"] == "ready" && rj["url"].is_string() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    assert!(ready, "playback should become ready");
+
+    // 2. SIP INFO MANSRTSP: PAUSE, PLAY, Scale 2.0, Range Seek 120.
+    for (payload, expected) in [
+        (json!({"lease":lease,"action":"pause"}), "PAUSE MANSRTSP/1.0"),
+        (json!({"lease":lease,"action":"play"}), "Range: npt=now-"),
+        (json!({"lease":lease,"action":"scale","scale":2.0}), "Scale: 2.0"),
+        (json!({"lease":lease,"action":"seek","offset_secs":120}), "Range: npt=120-"),
+    ] {
+        let res = call(
+            &a,
+            &format!("channels/{ch_id}/playback/control"),
+            &admin,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(res.status(), 202);
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let info = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(info.starts_with("INFO "), "{info}");
+        assert!(info.contains("Application/MANSRTSP"), "{info}");
+        assert!(info.contains(expected), "expected {expected} in {info}");
+    }
+
+    // Invalid scale must return 400.
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/playback/control"),
+            &admin,
+            Some(json!({"lease":lease,"action":"scale","scale":16.0})),
+        )
+        .await
+        .status(),
+        400
+    );
+
+    // 3. Stop playback -> BYE + closeRtpServer.
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/playback/stop"),
+            &admin,
+            Some(json!({"lease":lease})),
+        )
+        .await
+        .status(),
+        204
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let bye = std::str::from_utf8(&buf[..n]).unwrap().to_owned();
+    assert!(bye.starts_with("BYE "), "{bye}");
+    ipc.send(ok_for(&bye).as_bytes()).await.unwrap();
+
+    let mut closed_pb = false;
+    for _ in 0..20 {
+        if let Ok(Some((m, body))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), zlm_rx.recv()).await
+            && m == "closeRtpServer"
+            && body.contains(&stream)
+        {
+            closed_pb = true;
+            break;
+        }
+    }
+    assert!(closed_pb, "expected closeRtpServer for playback stream {stream}");
+
+    // 4. Download task -> s=Download + a=downloadspeed:4 -> list -> cancel -> BYE + closeRtpServer.
+    let dl_res = call(
+        &a,
+        &format!("channels/{ch_id}/downloads"),
+        &admin,
+        Some(json!({"start_time":"2026-12-25T10:00:00","end_time":"2026-12-25T10:10:00","speed":4,"file_size":4096})),
+    )
+    .await;
+    assert_eq!(dl_res.status(), 201);
+    let dl: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dl_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let dl_id = dl["id"].as_str().unwrap().to_owned();
+    let dl_ssrc = dl["ssrc"].as_str().unwrap().to_owned();
+    let dl_stream = dl["stream"].as_str().unwrap().to_owned();
+    assert!(dl_ssrc.starts_with('1'));
+
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let dl_inv = std::str::from_utf8(&buf[..n]).unwrap().to_owned();
+    assert!(dl_inv.contains("s=Download\r\n"), "{dl_inv}");
+    assert!(dl_inv.contains("a=downloadspeed:4\r\n"), "{dl_inv}");
+    ipc.send(ok_for(&dl_inv).as_bytes()).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap(); // ACK
+
+    let list_res = call(&a, "downloads", &admin, None).await;
+    assert_eq!(list_res.status(), 200);
+    let list_text = String::from_utf8(
+        axum::body::to_bytes(list_res.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(list_text.contains(&dl_id), "{list_text}");
+
+    assert_eq!(
+        call(&a, &format!("downloads/{dl_id}/cancel"), &admin, Some(json!({})))
+            .await
+            .status(),
+        204
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let dl_bye = std::str::from_utf8(&buf[..n]).unwrap().to_owned();
+    assert!(dl_bye.starts_with("BYE "), "{dl_bye}");
+    ipc.send(ok_for(&dl_bye).as_bytes()).await.unwrap();
+
+    let mut closed_dl = false;
+    for _ in 0..20 {
+        if let Ok(Some((m, body))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), zlm_rx.recv()).await
+            && m == "closeRtpServer"
+            && body.contains(&dl_stream)
+        {
+            closed_dl = true;
+            break;
+        }
+    }
+    assert!(closed_dl, "expected closeRtpServer for download stream {dl_stream}");
+
+    sip_task.abort();
+    zlm_srv.abort();
+}

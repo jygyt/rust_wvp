@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS active_dialogs(
   transport TEXT NOT NULL,
   cseq INTEGER NOT NULL,
   established INTEGER NOT NULL DEFAULT 0,
+  session_kind TEXT NOT NULL DEFAULT 'live',
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS applied_changes(name TEXT PRIMARY KEY);
@@ -149,4 +150,21 @@ CREATE TABLE IF NOT EXISTS channel_presets(
   name TEXT NOT NULL DEFAULT '',
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY(channel_id, preset_id)
+);
+CREATE TABLE IF NOT EXISTS download_tasks(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  stream_id TEXT NOT NULL,
+  ssrc TEXT NOT NULL,
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  speed INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'starting',
+  progress REAL NOT NULL DEFAULT 0,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL,
+  error TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

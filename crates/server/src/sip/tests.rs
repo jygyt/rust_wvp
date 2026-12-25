@@ -591,3 +591,136 @@ async fn t02_register_date_info_status_and_catalog_notify() {
         .unwrap();
     assert_eq!(remaining, 1);
 }
+
+#[tokio::test]
+async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
+    let (mut service, _db, state) = fixture().await;
+    let peer = Peer {
+        addr: "127.0.0.1:5061".parse().unwrap(),
+        connection: None,
+    };
+    let challenge = service
+        .process(register(1, 3600, "").as_bytes(), peer)
+        .await
+        .unwrap();
+    service
+        .process(register(2, 3600, &sign(&challenge, PW)).as_bytes(), peer)
+        .await
+        .unwrap();
+
+    // 1. Multi-page cross-day RecordInfo query (SumNum=2 across 2 packets with duplicate dedup).
+    let (sn, rx) = record::begin_query(
+        &state,
+        ID,
+        A,
+        "2026-12-24T23:00:00",
+        "2026-12-25T02:00:00",
+    )
+    .await
+    .unwrap();
+    let p1 = format!(
+        "<Response><CmdType>RecordInfo</CmdType><SN>{sn}</SN><DeviceID>{A}</DeviceID><SumNum>2</SumNum><RecordList Num=\"1\"><Item><DeviceID>{A}</DeviceID><Name>cam-a</Name><FilePath>/rec/1.mp4</FilePath><StartTime>2026-12-24T23:10:00</StartTime><EndTime>2026-12-24T23:55:00</EndTime><Type>all</Type><FileSize>102400</FileSize></Item></RecordList></Response>"
+    );
+    let p2 = format!(
+        "<Response><CmdType>RecordInfo</CmdType><SN>{sn}</SN><DeviceID>{A}</DeviceID><SumNum>2</SumNum><RecordList Num=\"2\"><Item><DeviceID>{A}</DeviceID><Name>cam-a</Name><FilePath>/rec/1.mp4</FilePath><StartTime>2026-12-24T23:10:00</StartTime><EndTime>2026-12-24T23:55:00</EndTime><Type>all</Type><FileSize>102400</FileSize></Item><Item><DeviceID>{A}</DeviceID><Name>cam-a</Name><FilePath>/rec/2.mp4</FilePath><StartTime>2026-12-25T00:05:00</StartTime><EndTime>2026-12-25T01:00:00</EndTime><Type>alarm</Type><FileSize>204800</FileSize></Item></RecordList></Response>"
+    );
+    assert!(
+        service
+            .process(
+                packet("MESSAGE", sn, "Content-Type: Application/MANSCDP+xml\r\n", &p1).as_bytes(),
+                peer
+            )
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    assert!(
+        service
+            .process(
+                packet("MESSAGE", sn + 1, "Content-Type: Application/MANSCDP+xml\r\n", &p2)
+                    .as_bytes(),
+                peer
+            )
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let res = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(res.complete && !res.partial);
+    assert_eq!(res.items.len(), 2);
+    assert_eq!(res.items[0].file_path, "/rec/1.mp4");
+    assert_eq!(res.items[1].file_path, "/rec/2.mp4");
+    assert!(res.items[1].start_epoch > res.items[0].end_epoch);
+
+    // 2. Empty segment response (SumNum=0).
+    let (sn_empty, rx_empty) = record::begin_query(
+        &state,
+        ID,
+        A,
+        "2026-12-20T00:00:00",
+        "2026-12-20T23:59:59",
+    )
+    .await
+    .unwrap();
+    let empty_xml = format!(
+        "<Response><CmdType>RecordInfo</CmdType><SN>{sn_empty}</SN><DeviceID>{A}</DeviceID><SumNum>0</SumNum><RecordList Num=\"0\"></RecordList></Response>"
+    );
+    assert!(
+        service
+            .process(
+                packet(
+                    "MESSAGE",
+                    sn_empty,
+                    "Content-Type: Application/MANSCDP+xml\r\n",
+                    &empty_xml
+                )
+                .as_bytes(),
+                peer
+            )
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let empty_res = tokio::time::timeout(Duration::from_secs(2), rx_empty)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(empty_res.complete && empty_res.items.is_empty());
+
+    // 3. Silence timeout merges partial results cleanly.
+    let (sn_part, rx_part) = record::begin_query(
+        &state,
+        ID,
+        A,
+        "2026-12-21T00:00:00",
+        "2026-12-21T23:59:59",
+    )
+    .await
+    .unwrap();
+    let part_xml = format!(
+        "<Response><CmdType>RecordInfo</CmdType><SN>{sn_part}</SN><DeviceID>{A}</DeviceID><SumNum>3</SumNum><RecordList Num=\"1\"><Item><DeviceID>{A}</DeviceID><FilePath>/rec/p.mp4</FilePath><StartTime>2026-12-21T08:00:00</StartTime><EndTime>2026-12-21T08:30:00</EndTime></Item></RecordList></Response>"
+    );
+    service
+        .process(
+            packet(
+                "MESSAGE",
+                sn_part,
+                "Content-Type: Application/MANSCDP+xml\r\n",
+                &part_xml,
+            )
+            .as_bytes(),
+            peer,
+        )
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::resume();
+    service.poll_catalogs().await;
+    let part_res = rx_part.await.unwrap();
+    assert!(part_res.partial && !part_res.complete);
+    assert_eq!(part_res.items.len(), 1);
+}

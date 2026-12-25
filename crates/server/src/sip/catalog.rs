@@ -380,6 +380,7 @@ impl Registrar {
                     subscribed.insert(id, true);
                 }
             }
+            record::flush_expired_queries(&mut state, now);
         }
         for id in expired {
             self.finish(&id, false).await;
