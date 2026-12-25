@@ -1,0 +1,685 @@
+//! ONVIF device discovery, enrollment into unified `channel_id` + virtual 20-digit GB IDs,
+//! RTSP-to-ZLM media ingest, PTZ/Imaging/Device management, and Replay URI endpoints.
+
+use crate::{App, Code, audit, auth, internal, stream, zlm::Media};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Mutex;
+use wvp_adapter_onvif::{
+    OnvifClient, UtcDateTime, WS_DISCOVERY_MULTICAST, discover as ws_discover,
+    inject_rtsp_credentials,
+};
+
+#[derive(Default)]
+struct Inner {
+    #[cfg(test)]
+    media_override: Option<Media>,
+}
+
+#[derive(Default, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct OnvifPool(Arc<Mutex<Inner>>);
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn rand_hex16() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+fn rand_hex32() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+fn valid_http_xaddr(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 300 {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(s) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+}
+
+fn virtual_gb_device_id(seed: u64) -> String {
+    // 20-digit GB device code prefixed with 8200000000 for ONVIF gateways
+    format!("8200000000{:010}", seed % 10_000_000_000)
+}
+
+fn virtual_gb_channel_code(dev_id: &str, idx: usize) -> String {
+    let prefix = &dev_id[..10.min(dev_id.len())];
+    format!("{prefix}132{:07}", (idx + 1) % 10_000_000)
+}
+
+impl OnvifPool {
+    #[cfg(test)]
+    pub async fn configure_media_for_test(&self, media: Media) {
+        self.0.lock().await.media_override = Some(media);
+    }
+
+    async fn resolve_media(&self, a: &App) -> Option<Media> {
+        #[cfg(test)]
+        {
+            if let Some(m) = self.0.lock().await.media_override.clone() {
+                return Some(m);
+            }
+        }
+        if let Some(m) = a.media.select_media(&a.db, &a.live, "lan", None, None).await {
+            return Some(m);
+        }
+        Media::load().await
+    }
+
+    pub async fn ensure_stream_for_live(
+        &self,
+        a: &App,
+        channel_id: &str,
+    ) -> Result<(String, Media), Code> {
+        let row: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT p.stream_id,p.rtsp_uri,d.username,d.password FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
+        )
+        .bind(channel_id)
+        .fetch_optional(&a.db)
+        .await
+        .map_err(internal)?;
+        let Some((stream_id, rtsp_uri, user, pass)) = row else {
+            return Err(Code::NOT_FOUND);
+        };
+        if rtsp_uri.is_empty() {
+            return Err(Code::CONFLICT);
+        }
+        let media = self
+            .resolve_media(a)
+            .await
+            .ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let pull_url = inject_rtsp_credentials(&rtsp_uri, &user, &pass);
+        if media
+            .add_stream_proxy(&stream_id, &pull_url, 0, true, false)
+            .await
+            .is_none()
+        {
+            return Err(Code::BAD_GATEWAY);
+        }
+        Ok((stream_id, media))
+    }
+
+    pub async fn stop_channel_live(&self, a: &App, channel_id: &str) {
+        let stream_id: Option<String> =
+            sqlx::query_scalar("SELECT stream_id FROM onvif_profiles WHERE channel_id=?")
+                .bind(channel_id)
+                .fetch_optional(&a.db)
+                .await
+                .ok()
+                .flatten();
+        if let (Some(st), Some(media)) = (stream_id, self.resolve_media(a).await) {
+            let key = format!("__defaultVhost__/rtp/{st}");
+            let _ = media.del_stream_proxy(&key).await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DiscoverInput {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+pub async fn discover_route(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<DiscoverInput>,
+) -> Result<Json<Value>, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let target: SocketAddr = p
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(WS_DISCOVERY_MULTICAST)
+        .parse()
+        .map_err(|_| Code::BAD_REQUEST)?;
+    let timeout = Duration::from_millis(p.timeout_ms.unwrap_or(1200).clamp(150, 5000));
+    let devices = ws_discover(target, timeout)
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "onvif.discover",
+        &target.to_string(),
+        &format!("found={}", devices.len()),
+    )
+    .await;
+    Ok(Json(json!({"devices": devices})))
+}
+
+pub async fn list_devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+    let rows = sqlx::query(
+        "SELECT id,name,xaddr,username,manufacturer,model,firmware,serial_number,gb_device_id,status,last_seen,created FROM onvif_devices ORDER BY created DESC, rowid DESC",
+    )
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let id: String = r.get("id");
+        let prof_rows = sqlx::query(
+            "SELECT id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding FROM onvif_profiles WHERE onvif_device_id=? ORDER BY rowid ASC",
+        )
+        .bind(&id)
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
+        let mut profiles = Vec::new();
+        for pr in prof_rows {
+            let ch_id: String = pr.get("channel_id");
+            if !(all_ch || allowed.contains(&ch_id)) {
+                continue;
+            }
+            let rtsp_raw: String = pr.get("rtsp_uri");
+            profiles.push(json!({
+                "id": pr.get::<String, _>("id"),
+                "channel_id": ch_id,
+                "profile_token": pr.get::<String, _>("profile_token"),
+                "video_source_token": pr.get::<String, _>("video_source_token"),
+                "name": pr.get::<String, _>("name"),
+                "rtsp_uri": stream::redact_url(&rtsp_raw),
+                "stream_id": pr.get::<String, _>("stream_id"),
+                "width": pr.get::<i64, _>("width"),
+                "height": pr.get::<i64, _>("height"),
+                "encoding": pr.get::<String, _>("encoding"),
+            }));
+        }
+        if !all_ch && profiles.is_empty() {
+            continue;
+        }
+        out.push(json!({
+            "id": id,
+            "name": r.get::<String, _>("name"),
+            "xaddr": r.get::<String, _>("xaddr"),
+            "username": r.get::<String, _>("username"),
+            "manufacturer": r.get::<String, _>("manufacturer"),
+            "model": r.get::<String, _>("model"),
+            "firmware": r.get::<String, _>("firmware"),
+            "serial_number": r.get::<String, _>("serial_number"),
+            "gb_device_id": r.get::<String, _>("gb_device_id"),
+            "status": r.get::<String, _>("status"),
+            "last_seen": r.get::<Option<i64>, _>("last_seen"),
+            "created": r.get::<String, _>("created"),
+            "profiles": profiles,
+        }));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+#[derive(Deserialize)]
+pub struct EnrollInput {
+    pub xaddr: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+pub async fn enroll_device(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<EnrollInput>,
+) -> Result<(Code, Json<Value>), Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let xaddr = p.xaddr.trim();
+    if !valid_http_xaddr(xaddr) || p.username.len() > 128 || p.password.len() > 128 {
+        return Err(Code::BAD_REQUEST);
+    }
+    let client = OnvifClient::new(xaddr, p.username.trim(), &p.password);
+    let info = client
+        .get_device_information()
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    let caps = client
+        .get_capabilities()
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    let (media_ep, use_m2) = if !caps.media2_xaddr.is_empty() {
+        (caps.media2_xaddr.clone(), true)
+    } else if !caps.media_xaddr.is_empty() {
+        (caps.media_xaddr.clone(), false)
+    } else {
+        (xaddr.to_owned(), false)
+    };
+    let profiles = client
+        .get_profiles(&media_ep, use_m2)
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    if profiles.is_empty() {
+        return Err(Code::UNPROCESSABLE_ENTITY);
+    }
+
+    let mut profile_uris = Vec::with_capacity(profiles.len());
+    for pr in &profiles {
+        let uri = client
+            .get_stream_uri(&media_ep, &pr.token, use_m2)
+            .await
+            .unwrap_or_default();
+        profile_uris.push(uri);
+    }
+
+    let id = format!("onvif-{}", rand_hex16());
+    let gb_dev_id = virtual_gb_device_id(rand::random::<u64>());
+    let display_name = if !p.name.trim().is_empty() {
+        p.name.trim().to_owned()
+    } else if !info.model.is_empty() {
+        format!("{} {}", info.manufacturer, info.model).trim().to_owned()
+    } else {
+        id.clone()
+    };
+    let now = now_epoch();
+
+    let mut tx = a.db.begin().await.map_err(internal)?;
+    let ins = sqlx::query(
+        "INSERT INTO onvif_devices(id,name,xaddr,username,password,manufacturer,model,firmware,serial_number,media_xaddr,ptz_xaddr,imaging_xaddr,recording_xaddr,replay_xaddr,gb_device_id,status,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'online',?) ON CONFLICT(xaddr) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(&display_name)
+    .bind(xaddr)
+    .bind(p.username.trim())
+    .bind(&p.password)
+    .bind(&info.manufacturer)
+    .bind(&info.model)
+    .bind(&info.firmware)
+    .bind(&info.serial_number)
+    .bind(&media_ep)
+    .bind(&caps.ptz_xaddr)
+    .bind(&caps.imaging_xaddr)
+    .bind(&caps.recording_xaddr)
+    .bind(&caps.replay_xaddr)
+    .bind(&gb_dev_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if ins.rows_affected() == 0 {
+        return Err(Code::CONFLICT);
+    }
+    sqlx::query(
+        "INSERT INTO devices(id,name,manufacturer,model,firmware,max_channels,source_type,network_zone) VALUES(?,?,?,?,?,?,'onvif','lan')",
+    )
+    .bind(&gb_dev_id)
+    .bind(&display_name)
+    .bind(&info.manufacturer)
+    .bind(&info.model)
+    .bind(&info.firmware)
+    .bind(profiles.len() as i64)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+
+    let mut created_profiles = Vec::new();
+    for (idx, (pr, uri)) in profiles.iter().zip(profile_uris.iter()).enumerate() {
+        let pid = rand_hex16();
+        let ch_id = rand_hex32();
+        let code = virtual_gb_channel_code(&gb_dev_id, idx);
+        let stream_id = format!("wvp_onvif_{pid}");
+        let ch_name = format!("{display_name}-{}", pr.name);
+        sqlx::query(
+            "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,'','','onvif','ON',1)",
+        )
+        .bind(&ch_id)
+        .bind(&gb_dev_id)
+        .bind(&code)
+        .bind(&ch_name)
+        .bind(&gb_dev_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO onvif_profiles(id,onvif_device_id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(&pid)
+        .bind(&id)
+        .bind(&ch_id)
+        .bind(&pr.token)
+        .bind(&pr.video_source_token)
+        .bind(&pr.name)
+        .bind(uri)
+        .bind(&stream_id)
+        .bind(i64::from(pr.width))
+        .bind(i64::from(pr.height))
+        .bind(&pr.encoding)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        created_profiles.push(json!({
+            "id": pid,
+            "channel_id": ch_id,
+            "code": code,
+            "profile_token": pr.token,
+            "name": pr.name,
+            "stream_id": stream_id,
+            "rtsp_uri": stream::redact_url(uri),
+        }));
+    }
+    tx.commit().await.map_err(internal)?;
+
+    audit::record(
+        &a.db,
+        &actor,
+        "onvif.device.add",
+        &id,
+        &format!("xaddr={xaddr} profiles={}", created_profiles.len()),
+    )
+    .await;
+    Ok((
+        Code::CREATED,
+        Json(json!({
+            "id": id,
+            "name": display_name,
+            "gb_device_id": gb_dev_id,
+            "manufacturer": info.manufacturer,
+            "model": info.model,
+            "firmware": info.firmware,
+            "profiles": created_profiles,
+        })),
+    ))
+}
+
+pub async fn delete_device(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let gb_dev_id: Option<String> =
+        sqlx::query_scalar("SELECT gb_device_id FROM onvif_devices WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?;
+    let Some(gb_dev_id) = gb_dev_id else {
+        return Err(Code::NOT_FOUND);
+    };
+    let ch_ids: Vec<String> =
+        sqlx::query_scalar("SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?")
+            .bind(&id)
+            .fetch_all(&a.db)
+            .await
+            .map_err(internal)?;
+    for ch in &ch_ids {
+        a.onvif.stop_channel_live(&a, ch).await;
+        a.live.revoke_channel(ch).await;
+    }
+    let mut tx = a.db.begin().await.map_err(internal)?;
+    sqlx::query("DELETE FROM onvif_devices WHERE id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("DELETE FROM channels WHERE device_id=?")
+        .bind(&gb_dev_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("DELETE FROM devices WHERE id=?")
+        .bind(&gb_dev_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit::record(&a.db, &actor, "onvif.device.delete", &id, "").await;
+    Ok(Code::NO_CONTENT)
+}
+
+async fn load_device_client(db: &SqlitePool, id: &str) -> Result<OnvifClient, Code> {
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT xaddr,username,password FROM onvif_devices WHERE id=?")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .map_err(internal)?;
+    let Some((xaddr, user, pass)) = row else {
+        return Err(Code::NOT_FOUND);
+    };
+    Ok(OnvifClient::new(xaddr, user, pass))
+}
+
+pub async fn sync_time(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let client = load_device_client(&a.db, &id).await?;
+    client
+        .set_system_date_and_time(UtcDateTime::now())
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    audit::record(&a.db, &actor, "onvif.device.sync_time", &id, "").await;
+    Ok(Code::OK)
+}
+
+pub async fn reboot(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let client = load_device_client(&a.db, &id).await?;
+    let msg = client.system_reboot().await.map_err(|_| Code::BAD_GATEWAY)?;
+    audit::record(&a.db, &actor, "onvif.device.reboot", &id, &msg).await;
+    Ok(Json(json!({"message": msg})))
+}
+
+#[derive(Deserialize)]
+pub struct ResetInput {
+    #[serde(default)]
+    pub hard: bool,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+pub async fn factory_reset(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(p): Json<ResetInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    if !p.confirm {
+        return Err(Code::BAD_REQUEST);
+    }
+    let client = load_device_client(&a.db, &id).await?;
+    client
+        .set_system_factory_default(p.hard)
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "onvif.device.reset",
+        &id,
+        if p.hard { "hard" } else { "soft" },
+    )
+    .await;
+    Ok(Code::OK)
+}
+
+#[derive(Deserialize)]
+pub struct PtzInput {
+    pub action: String,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub tilt: f32,
+    #[serde(default)]
+    pub zoom: f32,
+    #[serde(default)]
+    pub preset_token: String,
+    #[serde(default)]
+    pub preset_name: String,
+}
+
+pub async fn ptz_control(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<PtzInput>,
+) -> Result<Json<Value>, Code> {
+    let actor = auth::authorize(&a, &h, "ptz:control", &channel_id).await?;
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT d.xaddr,d.username,d.password,d.ptz_xaddr,p.profile_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
+    )
+    .bind(&channel_id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some((xaddr, user, pass, ptz_ep, token)) = row else {
+        return Err(Code::NOT_FOUND);
+    };
+    let client = OnvifClient::new(xaddr, user, pass);
+    let mut result = json!({"ok": true});
+    match p.action.trim() {
+        "continuous" => client
+            .ptz_continuous_move(&ptz_ep, &token, p.pan, p.tilt, p.zoom)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "absolute" => client
+            .ptz_absolute_move(&ptz_ep, &token, p.pan, p.tilt, p.zoom)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "relative" => client
+            .ptz_relative_move(&ptz_ep, &token, p.pan, p.tilt, p.zoom)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "stop" => client
+            .ptz_stop(&ptz_ep, &token)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "presets" => {
+            let list = client
+                .ptz_get_presets(&ptz_ep, &token)
+                .await
+                .map_err(|_| Code::BAD_GATEWAY)?;
+            result = json!({"presets": list});
+        }
+        "preset_goto" => client
+            .ptz_goto_preset(&ptz_ep, &token, &p.preset_token)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "preset_set" => {
+            let tok = client
+                .ptz_set_preset(&ptz_ep, &token, &p.preset_name)
+                .await
+                .map_err(|_| Code::BAD_GATEWAY)?;
+            result = json!({"preset_token": tok});
+        }
+        "preset_remove" => client
+            .ptz_remove_preset(&ptz_ep, &token, &p.preset_token)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        _ => return Err(Code::BAD_REQUEST),
+    }
+    audit::record(&a.db, &actor, "onvif.ptz", &channel_id, &p.action).await;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+pub struct ImagingInput {
+    pub action: String,
+    #[serde(default)]
+    pub value: f32,
+}
+
+pub async fn imaging_control(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<ImagingInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "ptz:control", &channel_id).await?;
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT d.xaddr,d.username,d.password,d.imaging_xaddr,p.video_source_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
+    )
+    .bind(&channel_id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some((xaddr, user, pass, img_ep, vs_tok)) = row else {
+        return Err(Code::NOT_FOUND);
+    };
+    let client = OnvifClient::new(xaddr, user, pass);
+    match p.action.trim() {
+        "focus_move" => client
+            .imaging_move_focus(&img_ep, &vs_tok, p.value)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "focus_stop" => client
+            .imaging_stop_focus(&img_ep, &vs_tok)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        "iris" => client
+            .imaging_set_iris(&img_ep, &vs_tok, p.value)
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?,
+        _ => return Err(Code::BAD_REQUEST),
+    }
+    audit::record(&a.db, &actor, "onvif.imaging", &channel_id, &p.action).await;
+    Ok(Code::OK)
+}
+
+pub async fn list_replay(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+) -> Result<Json<Value>, Code> {
+    auth::authorize(&a, &h, "live:play", &channel_id).await?;
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT d.xaddr,d.username,d.password,d.recording_xaddr,d.replay_xaddr FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
+    )
+    .bind(&channel_id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some((xaddr, user, pass, rec_ep, rep_ep)) = row else {
+        return Err(Code::NOT_FOUND);
+    };
+    let client = OnvifClient::new(xaddr, user, pass);
+    let recs = client
+        .get_recordings(&rec_ep)
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
+    let mut out = Vec::with_capacity(recs.len());
+    for rec in recs {
+        let uri = client
+            .get_replay_uri(&rep_ep, &rec.token)
+            .await
+            .unwrap_or_default();
+        out.push(json!({
+            "token": rec.token,
+            "source_name": rec.source_name,
+            "replay_uri": stream::redact_url(&uri),
+        }));
+    }
+    Ok(Json(json!({"recordings": out})))
+}

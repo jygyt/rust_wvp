@@ -437,3 +437,40 @@ CREATE TABLE IF NOT EXISTS device_gb2022_ops(
   device_alarm_json TEXT NOT NULL DEFAULT '{}',
   updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS onvif_devices(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  xaddr TEXT NOT NULL UNIQUE,
+  username TEXT NOT NULL DEFAULT '',
+  password TEXT NOT NULL DEFAULT '',
+  manufacturer TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  firmware TEXT NOT NULL DEFAULT '',
+  serial_number TEXT NOT NULL DEFAULT '',
+  media_xaddr TEXT NOT NULL DEFAULT '',
+  ptz_xaddr TEXT NOT NULL DEFAULT '',
+  imaging_xaddr TEXT NOT NULL DEFAULT '',
+  recording_xaddr TEXT NOT NULL DEFAULT '',
+  replay_xaddr TEXT NOT NULL DEFAULT '',
+  gb_device_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'online',
+  last_seen BIGINT,
+  created TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS onvif_profiles(
+  id TEXT PRIMARY KEY,
+  onvif_device_id TEXT NOT NULL REFERENCES onvif_devices(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL UNIQUE REFERENCES channels(channel_id) ON DELETE CASCADE,
+  profile_token TEXT NOT NULL,
+  video_source_token TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  rtsp_uri TEXT NOT NULL DEFAULT '',
+  stream_id TEXT NOT NULL UNIQUE,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  encoding TEXT NOT NULL DEFAULT '',
+  UNIQUE(onvif_device_id, profile_token)
+);

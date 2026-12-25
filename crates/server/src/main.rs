@@ -10,6 +10,7 @@ mod hook;
 mod jt808_gw;
 mod live;
 mod media_pool;
+mod onvif_gw;
 mod record;
 mod s3_archive;
 mod share;
@@ -46,6 +47,7 @@ struct App {
     alarms: alarm::AlarmPool,
     cascade: cascade::CascadePool,
     jt808: jt808_gw::Jt808Pool,
+    onvif: onvif_gw::OnvifPool,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
     cluster: cluster::ClusterConfig,
@@ -106,6 +108,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         alarms,
         cascade: Default::default(),
         jt808: Default::default(),
+        onvif: Default::default(),
         talk: Default::default(),
         metrics,
         cluster: cluster::ClusterConfig::from_env(),
@@ -1090,6 +1093,36 @@ fn router(a: App) -> Router {
         .route(
             "/api/v1/jt808/terminals/{id}/upload",
             post(jt808_gw::file_upload),
+        )
+        .route("/api/v1/onvif/discover", post(onvif_gw::discover_route))
+        .route(
+            "/api/v1/onvif/devices",
+            get(onvif_gw::list_devices).post(onvif_gw::enroll_device),
+        )
+        .route(
+            "/api/v1/onvif/devices/{id}/delete",
+            post(onvif_gw::delete_device),
+        )
+        .route(
+            "/api/v1/onvif/devices/{id}/sync-time",
+            post(onvif_gw::sync_time),
+        )
+        .route("/api/v1/onvif/devices/{id}/reboot", post(onvif_gw::reboot))
+        .route(
+            "/api/v1/onvif/devices/{id}/reset",
+            post(onvif_gw::factory_reset),
+        )
+        .route(
+            "/api/v1/onvif/channels/{id}/ptz",
+            post(onvif_gw::ptz_control),
+        )
+        .route(
+            "/api/v1/onvif/channels/{id}/imaging",
+            post(onvif_gw::imaging_control),
+        )
+        .route(
+            "/api/v1/onvif/channels/{id}/replay",
+            get(onvif_gw::list_replay),
         )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))

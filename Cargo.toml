@@ -6,6 +6,7 @@ members = [
     "crates/media",
     "crates/cascade",
     "crates/adapters/jt808",
+    "crates/adapters/onvif",
     "crates/compat-wvp",
     "crates/server",
 ]

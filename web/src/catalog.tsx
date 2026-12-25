@@ -363,6 +363,9 @@ export function Catalog({
                       {c.source_type === "jt808" && (
                         <span className="session-tag">部标808</span>
                       )}
+                      {c.source_type === "onvif" && (
+                        <span className="session-tag">ONVIF</span>
+                      )}
                     </td>
                     <td className="mono">{c.code}</td>
                     <td>
@@ -372,11 +375,15 @@ export function Catalog({
                           ? "推流通道"
                           : c.source_type === "jt808"
                             ? `车载808 (${c.device})`
-                            : (source?.name ?? c.device)}
+                            : c.source_type === "onvif"
+                              ? `ONVIF (${c.device})`
+                              : (source?.name ?? c.device)}
                     </td>
                     <td className="mono">{groupMeta || "—"}</td>
                     <td>
-                      {c.source_type === "proxy" || c.source_type === "jt808"
+                      {c.source_type === "proxy" ||
+                      c.source_type === "jt808" ||
+                      c.source_type === "onvif"
                         ? { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[c.status]
                         : c.source_type === "push"
                           ? { ON: "推流中", OFF: "等待推流", UNKNOWN: "未知" }[

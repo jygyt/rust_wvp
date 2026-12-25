@@ -3173,6 +3173,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wvp-adapter-onvif"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rand 0.8.8",
+ "reqwest",
+ "roxmltree",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "wvp-cascade"
 version = "0.1.0"
 dependencies = [
@@ -3240,6 +3252,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "wvp-adapter-jt808",
+ "wvp-adapter-onvif",
  "wvp-cascade",
  "wvp-compat-wvp",
  "wvp-core",

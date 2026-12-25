@@ -5585,3 +5585,236 @@ async fn t19_gb2022_ops_upgrade_sd_config_and_reverse_keyframe_playback() {
         400
     );
 }
+
+#[tokio::test]
+async fn t20_onvif_discover_enroll_live_ptz_imaging_time_and_cascade() {
+    use tokio::net::{TcpListener, UdpSocket};
+
+    // 1. Loopback WS-Discovery responder
+    let disc_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let disc_addr = disc_sock.local_addr().unwrap();
+
+    // 2. Loopback ONVIF SOAP server
+    let soap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let soap_base = format!("http://{}", soap_listener.local_addr().unwrap());
+    let soap_xaddr = format!("{soap_base}/onvif/device_service");
+    let soap_xaddr_disc = soap_xaddr.clone();
+    let disc_srv = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        if let Ok((n, src)) = disc_sock.recv_from(&mut buf).await
+            && std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .contains("NetworkVideoTransmitter")
+        {
+            let reply = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"><s:Body><d:ProbeMatches><d:ProbeMatch><a:EndpointReference><a:Address>urn:uuid:onvif-e2e-1</a:Address></a:EndpointReference><d:Scopes>onvif://www.onvif.org/name/WestGate</d:Scopes><d:XAddrs>{soap_xaddr_disc}</d:XAddrs></d:ProbeMatch></d:ProbeMatches></s:Body></s:Envelope>"#
+            );
+            let _ = disc_sock.send_to(reply.as_bytes(), src).await;
+        }
+    });
+
+    let soap_hits = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let hits_c = soap_hits.clone();
+    let xaddr_c = soap_xaddr.clone();
+    let soap_app = Router::new().route(
+        "/onvif/device_service",
+        post(move |body: String| {
+            let hits = hits_c.clone();
+            let ep = xaddr_c.clone();
+            async move {
+                assert!(body.contains("PasswordDigest"));
+                hits.lock().await.push(body.clone());
+                if body.contains("GetDeviceInformation") {
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetDeviceInformationResponse><Manufacturer>TestCam</Manufacturer><Model>OV-4K</Model><FirmwareVersion>V3.0</FirmwareVersion><SerialNumber>OV999</SerialNumber><HardwareId>H1</HardwareId></GetDeviceInformationResponse></s:Body></s:Envelope>"#.to_owned()
+                } else if body.contains("GetCapabilities") {
+                    format!(
+                        r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetCapabilitiesResponse><Capabilities><Media><XAddr>{ep}</XAddr></Media><PTZ><XAddr>{ep}</XAddr></PTZ><Imaging><XAddr>{ep}</XAddr></Imaging><Extension><Recording><XAddr>{ep}</XAddr></Recording><Replay><XAddr>{ep}</XAddr></Replay></Extension></Capabilities></GetCapabilitiesResponse></s:Body></s:Envelope>"#
+                    )
+                } else if body.contains("GetProfiles") {
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetProfilesResponse><Profiles token="main_prof"><Name>Main</Name><VideoSourceConfiguration><SourceToken>vs_main</SourceToken></VideoSourceConfiguration><VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>1920</Width><Height>1080</Height></Resolution></VideoEncoderConfiguration></Profiles></GetProfilesResponse></s:Body></s:Envelope>"#.to_owned()
+                } else if body.contains("GetStreamUri") {
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetStreamUriResponse><MediaUri><Uri>rtsp://127.0.0.1:554/onvif_live</Uri></MediaUri></GetStreamUriResponse></s:Body></s:Envelope>"#.to_owned()
+                } else if body.contains("GetRecordings") {
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetRecordingsResponse><RecordingItem><RecordingToken>rec_ov1</RecordingToken><Configuration><Source><Name>OVTrack</Name></Source></Configuration></RecordingItem></GetRecordingsResponse></s:Body></s:Envelope>"#.to_owned()
+                } else if body.contains("GetReplayUri") {
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetReplayUriResponse><Uri>rtsp://admin:secret@127.0.0.1:554/replay/rec_ov1</Uri></GetReplayUriResponse></s:Body></s:Envelope>"#.to_owned()
+                } else {
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><Ok/></s:Body></s:Envelope>"#.to_owned()
+                }
+            }
+        }),
+    );
+    let soap_srv = tokio::spawn(async move {
+        let _ = axum::serve(soap_listener, soap_app).await;
+    });
+
+    // 3. Loopback ZLM mock verifying addStreamProxy on live start
+    let zlm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_url = format!("http://{}", zlm_listener.local_addr().unwrap());
+    let zlm_proxy_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let zlm_flag = zlm_proxy_called.clone();
+    let zlm_app = Router::new()
+        .route(
+            "/index/api/addStreamProxy",
+            post(move || {
+                let f = zlm_flag.clone();
+                async move {
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({"code": 0, "data": {"key": "__defaultVhost__/rtp/mock"}}))
+                }
+            }),
+        )
+        .route(
+            "/index/api/delStreamProxy",
+            post(|| async { Json(json!({"code": 0})) }),
+        )
+        .route(
+            "/index/api/isMediaOnline",
+            post(|| async { Json(json!({"code": 0, "online": true})) }),
+        );
+    let zlm_srv = tokio::spawn(async move {
+        let _ = axum::serve(zlm_listener, zlm_app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/onvif.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+    let media = zlm::Media::from_config(
+        &zlm_url,
+        "sec",
+        true,
+        Some(std::net::Ipv4Addr::LOCALHOST),
+        zlm::RtpMode::Udp,
+        false,
+    )
+    .unwrap();
+    a.onvif.configure_media_for_test(media).await;
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Onvif-Admin-12345","setup":true})),
+    )
+    .await;
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Discover via loopback UDP
+    let dr = call(
+        &a,
+        "onvif/discover",
+        &admin,
+        Some(json!({"target": disc_addr.to_string(), "timeout_ms": 400})),
+    )
+    .await;
+    assert_eq!(dr.status(), 200);
+    let dv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(dr.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(dv["devices"][0]["xaddrs"][0], soap_xaddr);
+
+    // Enroll ONVIF device
+    let er = call(
+        &a,
+        "onvif/devices",
+        &admin,
+        Some(json!({"xaddr": soap_xaddr, "name": "西门摄像机", "username": "admin", "password": "onvif-secret-pw"})),
+    )
+    .await;
+    assert_eq!(er.status(), 201);
+    let ev: Value =
+        serde_json::from_slice(&axum::body::to_bytes(er.into_body(), 8192).await.unwrap()).unwrap();
+    let onvif_id = ev["id"].as_str().unwrap().to_owned();
+    let ch_id = ev["profiles"][0]["channel_id"].as_str().unwrap().to_owned();
+
+    // List hides password
+    let lr = call(&a, "onvif/devices", &admin, None).await;
+    assert_eq!(lr.status(), 200);
+    let lb = String::from_utf8(axum::body::to_bytes(lr.into_body(), 16384).await.unwrap().to_vec())
+        .unwrap();
+    assert!(!lb.contains("onvif-secret-pw"));
+
+    // Start live preview via unified /api/v1/live-sessions -> triggers ZLM addStreamProxy
+    let sr = call(&a, "live-sessions", &admin, Some(json!({"channel_id": ch_id}))).await;
+    assert_eq!(sr.status(), 200);
+    assert!(zlm_proxy_called.load(std::sync::atomic::Ordering::SeqCst));
+
+    // PTZ + Imaging + Time Sync + Replay URI redaction + Cascade binding
+    assert_eq!(
+        call(
+            &a,
+            &format!("onvif/channels/{ch_id}/ptz"),
+            &admin,
+            Some(json!({"action": "continuous", "pan": 0.5, "tilt": 0.0, "zoom": 0.0})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("onvif/channels/{ch_id}/imaging"),
+            &admin,
+            Some(json!({"action": "focus_move", "value": 0.3})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(&a, &format!("onvif/devices/{onvif_id}/sync-time"), &admin, Some(json!({})))
+            .await
+            .status(),
+        200
+    );
+    let rep = call(&a, &format!("onvif/channels/{ch_id}/replay"), &admin, None).await;
+    assert_eq!(rep.status(), 200);
+    let rep_str = String::from_utf8(axum::body::to_bytes(rep.into_body(), 8192).await.unwrap().to_vec()).unwrap();
+    assert!(rep_str.contains("rec_ov1"));
+    assert!(!rep_str.contains("admin:secret@"));
+
+    // Cascade binding works directly with ONVIF unified channel_id
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms",
+            &admin,
+            Some(json!({
+                "id": "plat-ov",
+                "name": "上级级联",
+                "server_id": "11000000002000000010",
+                "server_domain": "1100000000",
+                "server_ip": "127.0.0.1",
+                "server_port": 5998,
+                "local_id": "34020000002000000001",
+                "local_domain": "3402000000",
+                "password": "pw",
+                "enabled": false
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        call(
+            &a,
+            "cascade/platforms/plat-ov/channels",
+            &admin,
+            Some(json!({"items":[{"channel_id": ch_id, "mapped_code": "11000000001320008201", "mapped_name": "西门ONVIF"}]})),
+        )
+        .await
+        .status(),
+        200
+    );
+
+    disc_srv.abort();
+    soap_srv.abort();
+    zlm_srv.abort();
+}

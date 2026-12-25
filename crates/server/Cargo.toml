@@ -10,6 +10,7 @@ wvp-sip = { path = "../sip" }
 wvp-media = { path = "../media" }
 wvp-cascade = { path = "../cascade" }
 wvp-adapter-jt808 = { path = "../adapters/jt808" }
+wvp-adapter-onvif = { path = "../adapters/onvif" }
 wvp-compat-wvp = { path = "../compat-wvp" }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }

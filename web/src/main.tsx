@@ -14,6 +14,7 @@ import { OfflineMap } from "./map";
 import { MediaNodes } from "./media-nodes";
 import { Cascade } from "./cascade";
 import { Jt808Panel } from "./jt808";
+import { OnvifDiscoverDialog, OnvifPanel } from "./onvif-dialog";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -374,14 +375,15 @@ function Devices({
   const canSip = permissions.includes("sip:configure");
   const canUsers = permissions.includes("user:manage");
   const [tab, view] = useState("overview"),
-    [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808">("gb28181"),
+    [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808" | "onvif">("gb28181"),
+    [onvifOpen, setOnvifOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
       tab === "catalog" ||
       tab === "streams" ||
       tab === "cascade" ||
-      (tab === "devices" && deviceProto === "jt808") ||
+      (tab === "devices" && deviceProto !== "gb28181") ||
       tab === "live" ||
       tab === "records" ||
       tab === "access",
@@ -791,7 +793,23 @@ function Devices({
                 >
                   车载部标 JT/T 808
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={deviceProto === "onvif"}
+                  onClick={() => setDeviceProto("onvif")}
+                >
+                  ONVIF 摄像机
+                </button>
               </div>
+              {canAdd && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setOnvifOpen(true)}
+                >
+                  ONVIF 发现与接入
+                </Button>
+              )}
             </div>
             {deviceProto === "jt808" ? (
               <Jt808Panel
@@ -802,6 +820,18 @@ function Devices({
                   choose(channel);
                   view("live");
                 }}
+                onChanged={() => void load()}
+              />
+            ) : deviceProto === "onvif" ? (
+              <OnvifPanel
+                canAdd={canAdd}
+                canPlay={canPlay}
+                channels={channels}
+                onPlay={(channel) => {
+                  choose(channel);
+                  view("live");
+                }}
+                onOpenDiscover={() => setOnvifOpen(true)}
                 onChanged={() => void load()}
               />
             ) : (
@@ -979,7 +1009,15 @@ function Devices({
             )}
           </div>
         )}
-        <SipLogsDrawer
+        <OnvifDiscoverDialog
+        open={onvifOpen}
+        onClose={() => setOnvifOpen(false)}
+        onEnrolled={() => {
+          setDeviceProto("onvif");
+          void load();
+        }}
+      />
+      <SipLogsDrawer
           device={diagDevice}
           canAdd={canAdd}
           onRefreshDevices={() => void load()}
