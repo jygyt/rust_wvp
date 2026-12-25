@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 type DeviceLite = {
@@ -411,14 +412,18 @@ export function OfflineMap({
       </div>
 
       {notice && (
-        <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
       {error && (
-        <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-          {error}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void loadAll()} className="mb-0">
+            {error}
+          </Banner>
+        </div>
       )}
 
       <div

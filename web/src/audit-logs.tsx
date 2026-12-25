@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 export type AuditRow = {
@@ -160,13 +161,12 @@ export function AuditLogs() {
       </div>
 
       {error && (
-        <p className="audit-msg" role="alert">
-          {error}
-          {updated ? `（保留 ${updated} 快照）` : ""}{" "}
-          <button type="button" onClick={() => void load()}>
-            重试
-          </button>
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+            {updated ? `（保留 ${updated} 快照）` : ""}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll audit-scroll">
@@ -181,49 +181,57 @@ export function AuditLogs() {
             </tr>
           </thead>
           <tbody>
-            {!rows
-              ? [1, 2, 3, 4].map((i) => (
-                  <tr key={i}>
-                    {[1, 2, 3, 4, 5].map((j) => (
-                      <td key={j}>
-                        <div className="skeleton" />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              : rows.map((row) => (
-                  <tr key={row.id}>
-                    <td className="mono">{formatAuditTime(row.created)}</td>
-                    <td>{row.actor}</td>
-                    <td>
-                      {ACTION_LABELS[row.action] ?? row.action}
-                      <span className="session-tag mono">{row.action}</span>
-                    </td>
-                    <td className="mono">{row.target}</td>
-                    <td>{row.detail || "—"}</td>
-                  </tr>
-                ))}
+            {!rows ? (
+              <TableSkeleton cols={5} rows={5} />
+            ) : (
+              rows.map((row) => (
+                <tr key={row.id}>
+                  <td className="mono text-xs text-muted-foreground">
+                    {formatAuditTime(row.created)}
+                  </td>
+                  <td className="font-medium">{row.actor}</td>
+                  <td>
+                    {ACTION_LABELS[row.action] ?? row.action}
+                    <span className="session-tag mono">{row.action}</span>
+                  </td>
+                  <td className="mono text-xs text-muted-foreground">
+                    {row.target}
+                  </td>
+                  <td className="text-xs text-muted-foreground">
+                    {row.detail || "—"}
+                  </td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
 
       {rows && rows.length === 0 && (
-        <div className="empty audit-empty">
-          <ShieldCheck size={24} />
-          {hasFilter ? "没有符合筛选条件的审计记录" : "暂无审计记录"}
-          {hasFilter && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setActor("");
-                setAction("");
-              }}
-            >
-              清空筛选
-            </Button>
-          )}
-        </div>
+        <EmptyState
+          compact
+          icon={<ShieldCheck size={20} />}
+          title={hasFilter ? "没有符合筛选条件的审计记录" : "暂无审计记录"}
+          description={
+            hasFilter
+              ? "可清空操作者或动作筛选条件查看全部日志。"
+              : "登录、权限调整、设备登记与控制动作都会自动归档在此。"
+          }
+          action={
+            hasFilter ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setActor("");
+                  setAction("");
+                }}
+              >
+                清空筛选
+              </Button>
+            ) : undefined
+          }
+        />
       )}
 
       <footer>

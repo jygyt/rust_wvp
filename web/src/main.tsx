@@ -1,16 +1,21 @@
-import { lazy, Suspense, useEffect, useState, useRef } from "react";
+import { lazy, Suspense, useEffect, useState, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
 import { ShareDialog } from "./shares";
 import { SipLogsDrawer } from "./sip-logs-drawer";
 import { Catalog, phases, type Channel } from "./catalog";
-import { CommandPalette, type NavItem } from "./command-palette";
+import { CommandPalette, type NavItem, type QuickAction } from "./command-palette";
+import {
+  Banner,
+  EmptyState,
+  PageHeader,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 
 const OnvifDiscoverDialog = lazy(() =>
   import("./onvif-dialog").then((m) => ({ default: m.OnvifDiscoverDialog })),
 );
-
 const AccessControl = lazy(() =>
   import("./access-control").then((m) => ({ default: m.AccessControl })),
 );
@@ -57,6 +62,7 @@ const SecurityPanel = lazy(() =>
 const AiDrawer = lazy(() =>
   import("./ai-drawer").then((m) => ({ default: m.AiDrawer })),
 );
+
 import {
   Scan,
   Video,
@@ -86,24 +92,41 @@ import {
   PanelLeft,
   Bell,
   HelpCircle,
+  LayoutDashboard,
+  MonitorPlay,
+  History,
+  MapPin,
+  FolderTree,
+  Radio,
+  Network,
+  ShieldCheck,
+  KeyRound,
+  Car,
+  Cpu,
+  Radar,
+  Download,
+  ChevronRight,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import "@fontsource/ibm-plex-sans/latin-500.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./style.css";
+
 type Me = {
   user: string | null;
   setup: boolean;
   permissions?: string[];
   roles?: string[];
 };
+
 const statuses = {
   online: [CircleCheck, "在线"],
   offline: [CircleOff, "离线"],
   pending: [Clock3, "等待注册"],
   unconfigured: [Settings2, "未配置"],
 } as const;
+
 type Device = {
   id: string;
   name: string;
@@ -128,15 +151,22 @@ type Device = {
   info_updated?: string | null;
   status_updated?: string | null;
 };
+
+type NavDef = NavItem & {
+  icon: typeof LayoutDashboard;
+  subtitle: string;
+};
+
 function Status({ status }: { status: Device["status"] }) {
   const [Icon, label] = statuses[status] ?? statuses.unconfigured;
   return (
     <span className={"presence " + status}>
-      <Icon size={15} />
+      <Icon size={13} />
       {label}
     </span>
   );
 }
+
 async function api<T>(path: string, data?: unknown): Promise<T> {
   const res = await fetch(
     "/api/v1/" + path,
@@ -172,18 +202,20 @@ async function api<T>(path: string, data?: unknown): Promise<T> {
   const text = await res.text();
   return (text ? JSON.parse(text) : undefined) as T;
 }
+
 function Brand() {
   return (
     <div className="brand">
       <span>
-        <Scan size={32} />
-        <Video size={16} fill="currentColor" />
+        <Scan size={20} />
+        <Video size={10} fill="currentColor" />
       </span>
       WVP <i />
-      视频管理平台
+      <em className="brand-sub not-italic">视频管理平台</em>
     </div>
   );
 }
+
 function Theme() {
   const [theme, set] = useState(localStorage.theme || "system");
   useEffect(() => {
@@ -198,25 +230,27 @@ function Theme() {
     return () => query.removeEventListener("change", apply);
   }, [theme]);
   return (
-    <div className="themes">
+    <div className="themes" role="group" aria-label="外观主题">
       {[Monitor, Sun, Moon].map((Icon, i) => {
         const value = ["system", "light", "dark"][i];
-        const name = ["跟随系统", "浅色", "深色"][i];
+        const name = ["跟随系统", "浅色主题", "深色主题"][i];
         return (
           <button
             key={value}
+            type="button"
             title={name}
             aria-label={name}
             aria-pressed={theme === value}
             onClick={() => set(value)}
           >
-            <Icon size={16} />
+            <Icon size={14} />
           </button>
         );
       })}
     </div>
   );
 }
+
 function Blueprint() {
   return (
     <svg className="plan" viewBox="0 0 600 440" aria-hidden="true">
@@ -225,14 +259,10 @@ function Blueprint() {
           <path
             d="M0 0L64 36M64 0L0 36"
             stroke="#91c3ff"
-            strokeOpacity=".19"
+            strokeOpacity=".16"
             fill="none"
           />
         </pattern>
-        <linearGradient id="beam" x2="0" y2="1">
-          <stop stopColor="#76e9ff" stopOpacity=".6" />
-          <stop offset="1" stopColor="#439dff" stopOpacity=".04" />
-        </linearGradient>
       </defs>
       <rect y="36" width="600" height="404" fill="url(#grid)" />
       {[
@@ -253,28 +283,28 @@ function Blueprint() {
           strokeWidth=".9"
           strokeLinejoin="round"
         >
-          <path d={"M-41 0v" + h + "l41 23 41 -23v-" + h} fill="#123c87" />
-          <path d={"M0 23v" + h + "l41 -23v-" + h} fill="#0b285c" />
-          <path d="M-41 0L0 -23 41 0 0 23Z" fill="#2456a6" />
+          <path d={"M-41 0v" + h + "l41 23 41 -23v-" + h} fill="#163266" />
+          <path d={"M0 23v" + h + "l41 -23v-" + h} fill="#10254c" />
+          <path d="M-41 0L0 -23 41 0 0 23Z" fill="#21498a" />
           {Array.from({ length: Math.floor(h / 11) }, (_, k) => (
             <path
               key={k}
               d={"M-34 " + (10 + k * 11) + "l28 16m12 0l28 -16"}
-              strokeOpacity=".56"
+              strokeOpacity=".48"
               strokeDasharray="5 3"
             />
           ))}
           {[1, 4, 5].includes(i) && (
             <>
-              <path d="M0 0V-40" strokeDasharray="2 2" stroke="#70faff" />
+              <path d="M0 0V-40" strokeDasharray="2 2" stroke="#93c5fd" />
               <circle
                 cy="-40"
-                r="9"
-                fill="#59faff"
+                r="8"
+                fill="#93c5fd"
                 fillOpacity=".15"
-                stroke="#59faff"
+                stroke="#93c5fd"
               />
-              <circle cy="-40" r="3" fill="white" />
+              <circle cy="-40" r="2.5" fill="#e2edff" />
             </>
           )}
         </g>
@@ -284,22 +314,22 @@ function Blueprint() {
         cy="301"
         rx="84"
         ry="43"
-        stroke="#62daff"
+        stroke="#93c5fd"
         strokeDasharray="5 5"
-        fill="#24aef9"
-        fillOpacity=".14"
+        fill="#3b82f6"
+        fillOpacity=".1"
       />
-      <path d="M290 174L210 301Q294 390 378 301L311 174" fill="url(#beam)" />
-      <g transform="translate(300 144)" stroke="#bbecff" strokeWidth="2">
-        <path d="M-54 -12v25a54 27 0 0 0 108 0v-25" fill="#3276ce" />
-        <ellipse cy="-12" rx="54" ry="26" fill="#7dbbff" />
-        <path d="M-40 27a40 40 0 0 0 80 0q-40 21 -80 0" fill="#092356" />
-        <circle cx="12" cy="51" r="10" fill="#1563c2" />
-        <circle cx="12" cy="51" r="4" fill="#84fcff" />
+      <g transform="translate(300 144)" stroke="#bfdbfe" strokeWidth="1.6">
+        <path d="M-54 -12v25a54 27 0 0 0 108 0v-25" fill="#2554a3" />
+        <ellipse cy="-12" rx="54" ry="26" fill="#4f83d1" />
+        <path d="M-40 27a40 40 0 0 0 80 0q-40 21 -80 0" fill="#0d2247" />
+        <circle cx="12" cy="51" r="10" fill="#1d4ed8" />
+        <circle cx="12" cy="51" r="3.5" fill="#dbeafe" />
       </g>
     </svg>
   );
 }
+
 function Access({ setup }: { setup: boolean }) {
   const [show, toggle] = useState(false),
     [error, fail] = useState(""),
@@ -349,7 +379,7 @@ function Access({ setup }: { setup: boolean }) {
           </p>
           <label>
             {setup ? "管理员账户" : "登录账户"}
-            <div>
+            <div className="entry-field">
               <UserRound />
               <Input
                 name="username"
@@ -367,7 +397,7 @@ function Access({ setup }: { setup: boolean }) {
           {(setup ? ["password", "repeat"] : ["password"]).map((name, i) => (
             <label key={name}>
               {i ? "确认密码" : setup ? "设置密码" : "密码"}
-              <div>
+              <div className="entry-field">
                 <LockKeyhole />
                 <Input
                   name={name}
@@ -387,19 +417,24 @@ function Access({ setup }: { setup: boolean }) {
                 {!i && (
                   <button
                     aria-label={show ? "隐藏密码" : "显示密码"}
+                    title={show ? "隐藏密码" : "显示密码"}
                     type="button"
                     onClick={() => toggle(!show)}
                   >
-                    {show ? <EyeOff /> : <Eye />}
+                    {show ? <EyeOff size={15} /> : <Eye size={15} />}
                   </button>
                 )}
               </div>
             </label>
           ))}
-          {error && <p role="alert">{error}</p>}
-          <Button disabled={busy} className="w-full mt-6 h-11">
+          {error && (
+            <Banner variant="error" className="mt-4 mb-0">
+              {error}
+            </Banner>
+          )}
+          <Button disabled={busy} className="w-full mt-6 h-10">
             {busy ? "请稍候…" : setup ? "创建管理员" : "登录"}
-            <ArrowRight />
+            <ArrowRight size={15} />
           </Button>
         </form>
         <footer>WVP Rust · v0.1.0</footer>
@@ -407,6 +442,7 @@ function Access({ setup }: { setup: boolean }) {
     </main>
   );
 }
+
 const VALID_TABS = new Set([
   "overview",
   "live",
@@ -448,6 +484,8 @@ function Devices({
     ),
     [cmdkOpen, setCmdkOpen] = useState(false),
     [helpOpen, setHelpOpen] = useState(false),
+    [sipSignal, setSipSignal] = useState(0),
+    [sessionsSignal, setSessionsSignal] = useState(0),
     [liveAlarm, setLiveAlarm] = useState<{
       id: string;
       device_id: string;
@@ -455,7 +493,9 @@ function Devices({
       description: string;
       alarm_time: string;
     } | null>(null),
-    [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808" | "onvif" | "vendor">("gb28181"),
+    [deviceProto, setDeviceProto] = useState<
+      "gb28181" | "jt808" | "onvif" | "vendor"
+    >("gb28181"),
     [onvifOpen, setOnvifOpen] = useState(false),
     [aiOpen, setAiOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
@@ -471,6 +511,7 @@ function Devices({
       tab === "access",
     [channels, setChannels] = useState<Channel[]>([]),
     [feedback, notice] = useState(""),
+    [feedbackKind, setFeedbackKind] = useState<"success" | "error">("success"),
     [statusFilter, setStatusFilter] = useState("all"),
     [selectedDeviceIdx, setSelectedDeviceIdx] = useState(0),
     [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set()),
@@ -482,36 +523,48 @@ function Devices({
     [shareChannelId, setShareChannelId] = useState<string | undefined>(
       undefined,
     );
+
   async function sync(id: string) {
     notice("");
     try {
       await api("devices/" + id + "/catalog", {});
+      setFeedbackKind("success");
+      notice("已下发目录同步请求");
       await load();
     } catch (e) {
+      setFeedbackKind("error");
       notice((e as Error).message);
     }
   }
+
   const [rows, set] = useState<Device[]>(),
     [q, search] = useState(""),
     [error, fail] = useState(""),
     [issue, warn] = useState("");
   const modal = useRef<HTMLDialogElement>(null),
     input = useRef<HTMLInputElement>(null);
+
   function view(next: string) {
     setTab(next);
     const target = "/" + next;
     if (window.location.pathname !== target) {
       window.history.pushState(null, "", target);
     }
+    if (matchMedia("(max-width:900px)").matches) {
+      setSidebarOpen(false);
+    }
   }
+
   useEffect(() => {
     const onPop = () => setTab(tabFromPath());
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
   useEffect(() => {
     localStorage.setItem("wvp.sidebar", sidebarOpen ? "1" : "0");
   }, [sidebarOpen]);
+
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/v1/events");
@@ -538,8 +591,10 @@ function Devices({
     });
     return () => es.close();
   }, []);
+
   const [updated, stamp] = useState("");
   const request = useRef(0);
+
   async function load() {
     const seq = ++request.current;
     try {
@@ -556,6 +611,7 @@ function Devices({
       if (seq === request.current) fail((e as Error).message);
     }
   }
+
   useEffect(() => {
     load();
     function key(e: KeyboardEvent) {
@@ -580,6 +636,7 @@ function Devices({
         }
       } else if (e.key === "Escape") {
         setHelpOpen(false);
+        setAiOpen(false);
       }
     }
     window.addEventListener("keydown", key);
@@ -595,6 +652,13 @@ function Devices({
       window.removeEventListener("keydown", key);
     };
   }, [needChannels]);
+
+  const issueCount =
+    rows?.filter(
+      (d) => d.status === "offline" || ["partial", "failed"].includes(d.sync),
+    ).length ?? 0;
+  const onlineCount = rows?.filter((d) => d.status === "online").length ?? 0;
+
   const results = rows?.filter((d) => {
     const matchText = (d.id + d.name)
       .toLowerCase()
@@ -605,11 +669,20 @@ function Devices({
       return d.status === "offline" || ["partial", "failed"].includes(d.sync);
     return d.status === statusFilter;
   });
+
   const diagDevice =
     (diagDeviceId && rows?.find((d) => d.id === diagDeviceId)) || null;
+
   useEffect(() => {
     function nav(e: KeyboardEvent) {
-      if (tab !== "devices" || modal.current?.open || diagDeviceId || shareOpen)
+      if (
+        tab !== "devices" ||
+        deviceProto !== "gb28181" ||
+        modal.current?.open ||
+        diagDeviceId ||
+        shareOpen ||
+        cmdkOpen
+      )
         return;
       const target = e.target as HTMLElement | null;
       if (
@@ -634,7 +707,8 @@ function Devices({
     }
     window.addEventListener("keydown", nav);
     return () => window.removeEventListener("keydown", nav);
-  }, [tab, results, selectedDeviceIdx, diagDeviceId, shareOpen]);
+  }, [tab, deviceProto, results, selectedDeviceIdx, diagDeviceId, shareOpen, cmdkOpen]);
+
   async function copyDeviceId(id: string) {
     try {
       await navigator.clipboard.writeText(id);
@@ -644,6 +718,7 @@ function Devices({
       /* ignore */
     }
   }
+
   async function runBatchConfig(payload: Record<string, unknown>) {
     const ids = Array.from(selectedIds);
     if (!ids.length) return;
@@ -652,764 +727,1087 @@ function Devices({
     try {
       await api("devices/batch-config", { device_ids: ids, ...payload });
       setSelectedIds(new Set());
+      setFeedbackKind("success");
       notice(`已批量更新 ${ids.length} 台设备配置`);
       await load();
     } catch (e) {
+      setFeedbackKind("error");
       notice((e as Error).message);
     } finally {
       setBatchBusy(false);
     }
   }
-  function open() {
+
+  function openAddDevice() {
     warn("");
     modal.current?.showModal();
   }
-  const navItems: NavItem[] = [
-    { id: "overview", label: "运行概览", group: "值守监控" },
+
+  const navDefs: NavDef[] = [
+    {
+      id: "overview",
+      label: "运行概览",
+      group: "值守监控",
+      icon: LayoutDashboard,
+      subtitle: "优先定位离线设备、同步异常与关键运行态势",
+    },
     ...(canPlay
       ? [
-          { id: "live", label: "实时监控", group: "值守监控" },
-          { id: "records", label: "录像回放", group: "值守监控" },
+          {
+            id: "live",
+            label: "实时监控",
+            group: "值守监控",
+            icon: MonitorPlay,
+            subtitle: "1/4/9/16 分屏实时预览、主子码流切换、云台与双向语音对讲",
+          },
+          {
+            id: "records",
+            label: "录像回放",
+            group: "值守监控",
+            icon: History,
+            subtitle: "设备录像检索、可视化时间轴流控、云端录制计划与 S3 归档",
+          },
         ]
       : []),
-    { id: "alarms", label: "告警中心", group: "值守监控" },
-    { id: "map", label: "电子地图", group: "值守监控" },
-    { id: "devices", label: "设备接入", group: "接入管理" },
-    { id: "catalog", label: "通道目录", group: "接入管理" },
-    { id: "streams", label: "推拉流管理", group: "接入管理" },
-    { id: "media", label: "媒体节点", group: "互联与媒体" },
-    { id: "cascade", label: "国标级联", group: "互联与媒体" },
+    {
+      id: "alarms",
+      label: "告警中心",
+      group: "值守监控",
+      icon: Bell,
+      subtitle: "国标告警订阅接收、联动快照回看与批量处置",
+    },
+    {
+      id: "map",
+      label: "电子地图",
+      group: "值守监控",
+      icon: MapPin,
+      subtitle: "离线瓦片点位状态、GPS 轨迹回放与坐标系切换",
+    },
+    {
+      id: "devices",
+      label: "设备接入",
+      group: "接入管理",
+      icon: Cctv,
+      subtitle: "统一管理 GB/T 28181、JT/T 808、ONVIF 与厂商 SDK/ISUP 设备",
+    },
+    {
+      id: "catalog",
+      label: "通道目录",
+      group: "接入管理",
+      icon: FolderTree,
+      subtitle: "按设备、行政区划或业务分组检索通道并发起预览/分享",
+    },
+    {
+      id: "streams",
+      label: "推拉流管理",
+      group: "接入管理",
+      icon: Radio,
+      subtitle: "RTSP/RTMP 拉流代理、推流鉴权密钥与转国标编号绑定",
+    },
+    {
+      id: "media",
+      label: "媒体节点",
+      group: "互联与媒体",
+      icon: Server,
+      subtitle: "ZLMediaKit 节点池容量探测、多网域路由与一键基线下发",
+    },
+    {
+      id: "cascade",
+      label: "国标级联",
+      group: "互联与媒体",
+      icon: Network,
+      subtitle: "多上级平台注册互联、通道编号映射与网闸端口适配",
+    },
     ...(canUsers
       ? [
-          { id: "access", label: "访问权限", group: "系统与安全" },
-          { id: "audit", label: "审计日志", group: "系统与安全" },
+          {
+            id: "access",
+            label: "访问权限",
+            group: "系统与安全",
+            icon: ShieldCheck,
+            subtitle: "多用户与同角色动作 + 通道范围联检，保存前核验变更影响",
+          },
+          {
+            id: "audit",
+            label: "审计日志",
+            group: "系统与安全",
+            icon: FileText,
+            subtitle: "检索登录、权限变更、设备配置、云台控制与分享撤销记录",
+          },
         ]
       : []),
     ...(canUsers || canSip
-      ? [{ id: "security", label: "安全与国密", group: "系统与安全" }]
+      ? [
+          {
+            id: "security",
+            label: "安全与国密",
+            group: "系统与安全",
+            icon: KeyRound,
+            subtitle: "GB 35114 A 级国密证书签发、VKEK 协商与国网 B 接口配置",
+          },
+        ]
       : []),
   ];
-  const navGroups = Array.from(new Set(navItems.map((n) => n.group)));
+
+  const navGroups = Array.from(new Set(navDefs.map((n) => n.group)));
+  const currentNav = navDefs.find((n) => n.id === tab) ?? navDefs[0];
+
+  const quickActions: QuickAction[] = [
+    ...(canAdd
+      ? [
+          {
+            id: "add-device",
+            label: "登记国标设备",
+            hint: "设备接入 · 新增 GB/T 28181",
+            run: openAddDevice,
+          },
+          {
+            id: "onvif-discover",
+            label: "ONVIF 局域网发现",
+            hint: "设备接入 · 探测并接入摄像机",
+            run: () => {
+              setDeviceProto("onvif");
+              view("devices");
+              setOnvifOpen(true);
+            },
+          },
+        ]
+      : []),
+    ...(canSip
+      ? [
+          {
+            id: "sip-settings",
+            label: "打开 SIP 接入设置",
+            hint: "全局设置 · 网卡监听与设备密码",
+            run: () => setSipSignal((n) => n + 1),
+          },
+        ]
+      : []),
+    ...(canPlay
+      ? [
+          {
+            id: "live-sessions",
+            label: "查看活跃观看会话",
+            hint: "全局运维 · 源流复用与单连接踢流",
+            run: () => setSessionsSignal((n) => n + 1),
+          },
+          {
+            id: "share-manager",
+            label: "管理免登录分享链接",
+            hint: "全局运维 · 创建或撤销分享令牌",
+            run: () => {
+              setShareChannelId(undefined);
+              setShareOpen(true);
+            },
+          },
+        ]
+      : []),
+    {
+      id: "ai-assistant",
+      label: "打开 AI 值守助手",
+      hint: "智能排障 · 多轮诊断与受控操作",
+      run: () => setAiOpen(true),
+    },
+  ];
+
+  // Contextual right-side actions for PageHeader (strictly scoped to current view)
+  let pageActions: ReactNode = null;
+  if (tab === "overview") {
+    pageActions = (
+      <>
+        {canPlay && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              choose(null);
+              view("live");
+            }}
+          >
+            <MonitorPlay size={14} />
+            实时监控
+          </Button>
+        )}
+        {canAdd && (
+          <Button size="sm" onClick={openAddDevice}>
+            <Plus size={14} />
+            添加设备
+          </Button>
+        )}
+      </>
+    );
+  } else if (tab === "devices" && canAdd) {
+    pageActions = (
+      <>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setOnvifOpen(true)}
+        >
+          <Radar size={14} />
+          ONVIF 发现
+        </Button>
+        <Button size="sm" onClick={openAddDevice}>
+          <Plus size={14} />
+          添加国标设备
+        </Button>
+      </>
+    );
+  }
+
   return (
     <>
       <header className="bar">
-        <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label="折叠或展开导航栏"
+        <div className="bar-left">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={sidebarOpen ? "收起导航栏" : "展开导航栏"}
             aria-pressed={sidebarOpen}
+            title={sidebarOpen ? "收起导航栏" : "展开导航栏"}
             onClick={() => setSidebarOpen((v) => !v)}
           >
             <PanelLeft size={16} />
-          </Button>
+          </button>
           <Brand />
+          <nav className="bar-crumb" aria-label="当前位置">
+            <span>{currentNav.group}</span>
+            <ChevronRight size={13} />
+            <strong>{currentNav.label}</strong>
+          </nav>
         </div>
-        <div className="flex items-center gap-2">
+
+        <button
+          type="button"
+          className="bar-search"
+          onClick={() => setCmdkOpen(true)}
+          title="全局搜索与快捷跳转 (Ctrl/⌘ K)"
+        >
+          <Search size={14} />
+          <span>搜索页面、设备、通道或操作…</span>
+          <kbd>⌘K</kbd>
+        </button>
+
+        <div className="bar-right">
+          {canSip && (
+            <SipSettings
+              devices={rows ?? []}
+              reload={load}
+              openSignal={sipSignal}
+              triggerVariant="ghost"
+              triggerSize="sm"
+            />
+          )}
+          {canPlay && (
+            <LiveSessions
+              channels={channels}
+              openSignal={sessionsSignal}
+              triggerVariant="ghost"
+              triggerSize="sm"
+            />
+          )}
+          {canPlay && (
+            <Button
+              size="sm"
+              variant="ghost"
+              title="管理免登录通道分享链接"
+              onClick={() => {
+                setShareChannelId(undefined);
+                setShareOpen(true);
+              }}
+            >
+              <Link2 size={14} />
+              <span className="hidden xl:inline">分享</span>
+            </Button>
+          )}
+          <span className="bar-divider" aria-hidden="true" />
           <Button
             size="sm"
-            variant="outline"
-            onClick={() => setCmdkOpen(true)}
-            title="全局搜索与跳转 (Ctrl/⌘ K)"
+            variant={aiOpen ? "default" : "outline"}
+            onClick={() => setAiOpen((v) => !v)}
+            title="打开或关闭 AI 智能值守助手"
           >
-            <Search size={14} />
-            搜索
-            <kbd className="mono text-xs opacity-70 ml-1">⌘K</kbd>
+            <Bot size={14} />
+            <span className="hidden md:inline">AI 助手</span>
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
+          <button
+            type="button"
+            className="icon-btn"
             aria-label="快捷键帮助"
-            title="快捷键帮助 (?)"
+            title="键盘快捷键 (?)"
             onClick={() => setHelpOpen((v) => !v)}
           >
             <HelpCircle size={15} />
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setAiOpen((v) => !v)}
-          >
-            <Bot size={15} />
-            AI 助手
-          </Button>
+          </button>
           <Theme />
-          <Button
-            variant="ghost"
+          <button
+            type="button"
+            className="bar-user"
+            title={`当前账户 ${user}，点击退出登录`}
             onClick={() =>
               api("logout", {})
                 .then(() => location.reload())
                 .catch((e) => fail(e.message))
             }
           >
-            {user}
-            <LogOut />
-          </Button>
+            <UserRound size={14} />
+            <span className="hidden sm:inline">{user}</span>
+            <LogOut size={13} className="opacity-70" />
+          </button>
         </div>
       </header>
-      <div className={"shell" + (sidebarOpen ? "" : " collapsed")}>
+
+      <div className="shell">
         {sidebarOpen && (
-          <aside className="side-nav" aria-label="主导航">
-            {navGroups.map((grp) => (
-              <div key={grp} className="side-group">
-                <div className="side-group-title">{grp}</div>
-                {navItems
-                  .filter((n) => n.group === grp)
-                  .map((n) => (
+          <div
+            className="side-backdrop"
+            aria-hidden="true"
+            onClick={() => setSidebarOpen(false)}
+          />
+        )}
+        <aside
+          className={"side-nav" + (sidebarOpen ? "" : " rail")}
+          aria-label="主导航"
+        >
+          {navGroups.map((grp) => (
+            <div key={grp} className="side-group">
+              <div className="side-group-title">{grp}</div>
+              {navDefs
+                .filter((n) => n.group === grp)
+                .map((n) => {
+                  const Icon = n.icon;
+                  const showDevBadge = n.id === "devices" && rows !== undefined;
+                  return (
                     <button
                       key={n.id}
                       type="button"
                       className={"side-item" + (tab === n.id ? " active" : "")}
+                      title={!sidebarOpen ? `${n.group} · ${n.label}` : undefined}
+                      aria-label={n.label}
                       aria-current={tab === n.id ? "page" : undefined}
                       onClick={() => {
                         if (n.id === "live") choose(null);
                         view(n.id);
                       }}
                     >
-                      {n.label}
+                      <Icon size={16} />
+                      <span className="side-item-label">{n.label}</span>
+                      {showDevBadge && (
+                        <span
+                          className={
+                            "side-item-badge" + (issueCount > 0 ? " warn" : "")
+                          }
+                          title={
+                            issueCount > 0
+                              ? `${issueCount} 台异常 / ${rows.length} 台总计`
+                              : `${onlineCount} 台在线 / ${rows.length} 台总计`
+                          }
+                        >
+                          {issueCount > 0 ? `${issueCount} 异常` : rows.length}
+                        </span>
+                      )}
                     </button>
-                  ))}
-              </div>
-            ))}
-          </aside>
-        )}
-      <main className="devices">
-        {liveAlarm && (
-          <div className="sse-alarm-bar" role="alert">
-            <Bell size={15} />
-            <span>
-              <strong>实时告警</strong>：{liveAlarm.description}（
-              <span className="mono">{liveAlarm.device_id}</span>
-              {liveAlarm.alarm_time ? ` · ${liveAlarm.alarm_time}` : ""}）
-            </span>
-            <div className="flex-1" />
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                view("alarms");
-                setLiveAlarm(null);
-              }}
-            >
-              查看告警
-            </Button>
-            <button
-              type="button"
-              aria-label="忽略告警提示"
-              onClick={() => setLiveAlarm(null)}
-            >
-              <X size={15} />
-            </button>
-          </div>
-        )}
-        <div className="row">
-          <h1>
-            {tab === "overview"
-              ? "运行概览"
-              : tab === "live"
-                ? "实时监控"
-                : tab === "records"
-                  ? "录像回放"
-                  : tab === "access"
-                    ? "访问权限"
-                    : tab === "audit"
-                      ? "审计日志"
-                      : tab === "catalog"
-                        ? "通道目录"
-                        : tab === "streams"
-                          ? "推拉流管理"
-                          : tab === "alarms"
-                            ? "告警中心"
-                            : tab === "map"
-                              ? "电子地图"
-                              : tab === "media"
-                                ? "媒体节点"
-                                : tab === "cascade"
-                                  ? "国标级联"
-                                  : tab === "security"
-                                    ? "安全与国密"
-                                    : "国标设备"}
-          </h1>
-          <div className="flex flex-wrap gap-2 justify-end">
-            {canPlay && (
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setShareChannelId(undefined);
-                  setShareOpen(true);
-                }}
-              >
-                <Link2 />
-                分享管理
-              </Button>
-            )}
-            {canPlay && <LiveSessions channels={channels} />}
-            {canSip && <SipSettings devices={rows ?? []} reload={load} />}
-            <Button variant="outline" onClick={() => view("media")}>
-              <Server />
-              媒体节点
-            </Button>
-            {canAdd && (
-              <Button onClick={open}>
-                <Plus />
-                添加设备
-              </Button>
-            )}
-          </div>
-        </div>
-        <p>
-          GB/T 28181 ·{" "}
-          {rows
-            ? `${rows.filter((d) => d.status === "online").length} / ${rows.length} 台在线`
-            : "—"}{" "}
-          {updated && ` · 上次更新 ${updated}`}
-        </p>
-        {feedback && <p role="alert">{feedback}</p>}
-        <Suspense fallback={<div className="empty">正在加载视图模块…</div>}>
-        {tab === "overview" ? (
-          <Overview
-            canUsers={canUsers}
-            canPlay={canPlay}
-            canAdd={canAdd}
-            onDrillDevices={(filter) => {
-              setStatusFilter(filter);
-              setSelectedDeviceIdx(0);
-              view("devices");
-            }}
-            onOpenSipLogs={(d) => setDiagDeviceId(d.id)}
-            onOpenAudit={() => view("audit")}
-            onOpenLive={() => {
-              choose(null);
-              view("live");
-            }}
-            onAddDevice={open}
-          />
-        ) : tab === "audit" && canUsers ? (
-          <AuditLogs />
-        ) : tab === "security" && (canUsers || canSip) ? (
-          <SecurityPanel
-            devices={rows ?? []}
-            canUsers={canUsers}
-            canAdd={canAdd}
-            onRefreshDevices={() => void load()}
-          />
-        ) : tab === "access" && canUsers ? (
-          <AccessControl
-            currentUser={user}
-            devices={rows ?? []}
-            channels={channels}
-          />
-        ) : tab === "records" && canPlay ? (
-          <Records
-            devices={rows ?? []}
-            channels={channels}
-            canManagePlans={canAdd}
-          />
-        ) : tab === "live" && canPlay ? (
-          <>
-            {error && (
-              <p role="alert">
-                {error}，目录未更新。<button onClick={load}>重试</button>
-              </p>
-            )}
-            <Live
-              devices={rows ?? []}
-              channels={channels}
-              initial={initial}
-              canPtz={canPtz}
-            />
-          </>
-        ) : tab === "cascade" ? (
-          <Cascade canAdd={canAdd} channels={channels} />
-        ) : tab === "media" ? (
-          <MediaNodes canAdd={canAdd} />
-        ) : tab === "alarms" ? (
-          <Alarms
-            devices={rows ?? []}
-            canAdd={canAdd}
-            onOpenRecords={() => view("records")}
-            onRefreshDevices={() => void load()}
-          />
-        ) : tab === "map" ? (
-          <OfflineMap
-            devices={rows ?? []}
-            canAdd={canAdd}
-            onRefreshDevices={() => void load()}
-          />
-        ) : tab === "streams" ? (
-          <Streams
-            canAdd={canAdd}
-            canPlay={canPlay}
-            channels={channels}
-            onPlay={(channel) => {
-              choose(channel);
-              view("live");
-            }}
-            onChanged={() => void load()}
-          />
-        ) : tab === "catalog" ? (
-          <>
-            {error && (
-              <p role="alert">
-                {error}，目录未更新。<button onClick={load}>重试</button>
-              </p>
-            )}
-            <Catalog
-              devices={rows ?? []}
-              channels={channels}
-              sync={sync}
-              canSync={canAdd}
-              canPlay={canPlay}
-              play={(channel) => {
-                choose(channel);
-                view("live");
-              }}
-              share={(channel) => {
-                setShareChannelId(channel.id);
-                setShareOpen(true);
-              }}
-              reload={() => void load()}
-            />
-          </>
-        ) : (
-          <div className="panel">
-            <div className="px-4 pt-3 pb-2 border-b flex flex-wrap items-center gap-2">
-              <div className="filter-chips" role="group" aria-label="接入协议切换">
-                <button
-                  type="button"
-                  aria-pressed={deviceProto === "gb28181"}
-                  onClick={() => setDeviceProto("gb28181")}
-                >
-                  国标 GB/T 28181 ({rows?.length ?? "—"})
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={deviceProto === "jt808"}
-                  onClick={() => setDeviceProto("jt808")}
-                >
-                  车载部标 JT/T 808
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={deviceProto === "onvif"}
-                  onClick={() => setDeviceProto("onvif")}
-                >
-                  ONVIF 摄像机
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={deviceProto === "vendor"}
-                  onClick={() => setDeviceProto("vendor")}
-                >
-                  厂商 SDK / ISUP
-                </button>
-              </div>
-              {canAdd && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setOnvifOpen(true)}
-                >
-                  ONVIF 发现与接入
-                </Button>
-              )}
+                  );
+                })}
             </div>
-            {deviceProto === "jt808" ? (
-              <Jt808Panel
-                canAdd={canAdd}
-                canPlay={canPlay}
-                channels={channels}
-                onPlay={(channel) => {
-                  choose(channel);
-                  view("live");
-                }}
-                onChanged={() => void load()}
-              />
-            ) : deviceProto === "onvif" ? (
-              <OnvifPanel
-                canAdd={canAdd}
-                canPlay={canPlay}
-                channels={channels}
-                onPlay={(channel) => {
-                  choose(channel);
-                  view("live");
-                }}
-                onOpenDiscover={() => setOnvifOpen(true)}
-                onChanged={() => void load()}
-              />
-            ) : deviceProto === "vendor" ? (
-              <VendorSdkPanel
-                canAdd={canAdd}
-                canPlay={canPlay}
-                channels={channels}
-                onPlay={(channel) => {
-                  choose(channel);
-                  view("live");
-                }}
-                onChanged={() => void load()}
-              />
-            ) : (
-              <>
-            <div className="filter-bar">
-              <div className="search-box">
-                <Search size={15} />
-                <Input
-                  aria-label="搜索设备"
-                  ref={input}
-                  value={q}
-                  onChange={(e) => {
-                    search(e.target.value);
-                    setSelectedDeviceIdx(0);
-                  }}
-                  placeholder="搜索设备名称或编号"
-                />
+          ))}
+          <div className="side-footer">
+            <div className="side-footer-row">
+              <span>国标在线</span>
+              <strong className="mono">
+                {rows ? `${onlineCount} / ${rows.length}` : "—"}
+              </strong>
+            </div>
+            {updated && (
+              <div className="side-footer-row">
+                <span>上次同步</span>
+                <span className="mono">{updated}</span>
               </div>
-              <div className="filter-chips" role="group" aria-label="状态筛选">
-                {(
-                  [
-                    ["all", "全部"],
-                    ["issues", "异常"],
-                    ["online", "在线"],
-                    ["offline", "离线"],
-                    ["pending", "等待注册"],
-                    ["unconfigured", "未配置"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    aria-pressed={statusFilter === key}
-                    onClick={() => {
-                      setStatusFilter(key);
-                      setSelectedDeviceIdx(0);
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <kbd>Ctrl K · J/K · Enter</kbd>
+            )}
+          </div>
+        </aside>
+
+        <main className="devices">
+          {liveAlarm && (
+            <div className="sse-alarm-bar" role="alert">
+              <Bell size={15} />
+              <span>
+                <strong>实时告警</strong>：{liveAlarm.description}（
+                <span className="mono">{liveAlarm.device_id}</span>
+                {liveAlarm.alarm_time ? ` · ${liveAlarm.alarm_time}` : ""}）
+              </span>
+              <div className="flex-1" />
               <Button
                 size="sm"
                 variant="outline"
                 onClick={() => {
-                  window.location.href = "/api/v1/devices/export";
+                  view("alarms");
+                  setLiveAlarm(null);
                 }}
               >
-                导出 CSV
+                查看告警
               </Button>
-            </div>
-            {canAdd && selectedIds.size > 0 && (
-              <div className="filter-bar border-t">
-                <span className="text-sm font-medium">
-                  已选 {selectedIds.size} 台设备
-                </span>
-                <select
-                  className="policy"
-                  aria-label="批量目标网域"
-                  value={batchZone}
-                  onChange={(e) => setBatchZone(e.target.value)}
-                >
-                  <option value="lan">内网 (lan)</option>
-                  <option value="wan">公网 (wan)</option>
-                  <option value="vpn">专网 (vpn)</option>
-                  <option value="gatekeeper">网闸 (gatekeeper)</option>
-                </select>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={batchBusy}
-                  onClick={() => void runBatchConfig({ network_zone: batchZone })}
-                >
-                  批量设网域
-                </Button>
-                <select
-                  className="policy"
-                  aria-label="批量传输模式"
-                  value={batchRtp}
-                  onChange={(e) => setBatchRtp(e.target.value)}
-                >
-                  <option value="udp">UDP</option>
-                  <option value="tcp_passive">TCP 被动</option>
-                  <option value="tcp_active">TCP 主动</option>
-                </select>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={batchBusy}
-                  onClick={() => void runBatchConfig({ rtp_mode: batchRtp })}
-                >
-                  批量设传输
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setSelectedIds(new Set())}
-                >
-                  取消选择
-                </Button>
-              </div>
-            )}
-            {error && (
-              <p role="alert">
-                {error}，设备状态未更新。<button onClick={load}>重试</button>
-              </p>
-            )}
-            {(!error || rows) && (
-              <div className="scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      {canAdd && (
-                        <th style={{ width: 34 }}>
-                          <input
-                            type="checkbox"
-                            aria-label="全选当前设备"
-                            checked={
-                              Boolean(results?.length) &&
-                              results!.every((d) => selectedIds.has(d.id))
-                            }
-                            onChange={(e) => {
-                              if (e.target.checked && results) {
-                                setSelectedIds(new Set(results.map((d) => d.id)));
-                              } else {
-                                setSelectedIds(new Set());
-                              }
-                            }}
-                          />
-                        </th>
-                      )}
-                      <th>设备名称</th>
-                      <th>国标编号</th>
-                      <th>登记时间</th>
-                      <th>接入状态</th>
-                      <th>目录同步</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {!rows
-                      ? [1, 2, 3].map((i) => (
-                          <tr key={i}>
-                            {(canAdd ? [1, 2, 3, 4, 5, 6, 7] : [1, 2, 3, 4, 5, 6]).map(
-                              (j) => (
-                                <td key={j}>
-                                  <div className="skeleton" />
-                                </td>
-                              ),
-                            )}
-                          </tr>
-                        ))
-                      : results?.map((d, idx) => (
-                          <tr
-                            key={d.id}
-                            className={
-                              idx === selectedDeviceIdx
-                                ? "row-selected"
-                                : undefined
-                            }
-                            onClick={() => setSelectedDeviceIdx(idx)}
-                          >
-                            {canAdd && (
-                              <td onClick={(e) => e.stopPropagation()}>
-                                <input
-                                  type="checkbox"
-                                  aria-label={`选择设备 ${d.name}`}
-                                  checked={selectedIds.has(d.id)}
-                                  onChange={(e) => {
-                                    setSelectedIds((prev) => {
-                                      const next = new Set(prev);
-                                      if (e.target.checked) next.add(d.id);
-                                      else next.delete(d.id);
-                                      return next;
-                                    });
-                                  }}
-                                />
-                              </td>
-                            )}
-                            <td>
-                              <Cctv size={16} />
-                              {d.name}
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="copy-id mono"
-                                title="复制国标编号"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void copyDeviceId(d.id);
-                                }}
-                              >
-                                {d.id}
-                                {copiedId === d.id ? (
-                                  <Check size={13} />
-                                ) : (
-                                  <Copy size={13} />
-                                )}
-                              </button>
-                            </td>
-                            <td>
-                              {new Date(
-                                d.created.replace(" ", "T") + "Z",
-                              ).toLocaleString("zh-CN", { hour12: false })}
-                            </td>
-                            <td>
-                              <Status status={d.status} /> {d.transport}
-                            </td>
-                            <td>{phases[d.sync]}</td>
-                            <td>
-                              <div className="ov-row-actions">
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={
-                                    !canAdd ||
-                                    d.status !== "online" ||
-                                    ["queued", "syncing"].includes(d.sync)
-                                  }
-                                  onClick={() => sync(d.id)}
-                                >
-                                  同步目录
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() => setDiagDeviceId(d.id)}
-                                >
-                                  <FileText size={14} />
-                                  详情/信令
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            {!error && results?.length === 0 && (
-              <div className="empty">
-                <Server />
-                {rows?.length ? "未找到匹配设备" : "暂无可见设备档案"}
-                {!rows?.length && (
-                  <span>
-                    {canAdd
-                      ? "先登记设备，再在 SIP 设置中配置接入密码。"
-                      : "请联系管理员为您所在角色分配设备或通道范围。"}
-                  </span>
-                )}
-                {(rows?.length || canAdd) && (
-                  <Button
-                    variant="outline"
-                    onClick={
-                      rows?.length
-                        ? () => {
-                            search("");
-                            setStatusFilter("all");
-                          }
-                        : open
-                    }
-                  >
-                    {rows?.length ? "清空筛选" : "登记第一台设备"}
-                  </Button>
-                )}
-              </div>
-            )}
-            <footer>共 {results?.length ?? "—"} 台设备</footer>
-              </>
-            )}
-          </div>
-        )}
-        <Suspense fallback={null}>
-          {onvifOpen && (
-            <OnvifDiscoverDialog
-              open={onvifOpen}
-              onClose={() => setOnvifOpen(false)}
-              onEnrolled={() => {
-                setDeviceProto("onvif");
-                void load();
-              }}
-            />
-          )}
-        </Suspense>
-        <SipLogsDrawer
-          device={diagDevice}
-          canAdd={canAdd}
-          onRefreshDevices={() => void load()}
-          onClose={() => setDiagDeviceId(null)}
-        />
-        <AiDrawer
-          open={aiOpen}
-          canConfig={canUsers || canSip}
-          activeTab={tab}
-          activeDeviceId={diagDevice?.id ?? results?.[selectedDeviceIdx]?.id ?? ""}
-          onClose={() => setAiOpen(false)}
-          onNavigate={(t) => view(t)}
-        />
-        </Suspense>
-        {canPlay && (
-          <ShareDialog
-            open={shareOpen}
-            initialChannelId={shareChannelId}
-            channels={channels}
-            onClose={() => setShareOpen(false)}
-          />
-        )}
-        <dialog ref={modal} aria-label="添加设备">
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const form = e.currentTarget;
-              try {
-                await api("devices", Object.fromEntries(new FormData(form)));
-                modal.current?.close();
-                form.reset();
-                load();
-              } catch (err) {
-                warn((err as Error).message);
-              }
-            }}
-          >
-            <div className="row">
-              <h1>添加设备</h1>
               <button
                 type="button"
-                aria-label="关闭"
-                onClick={() => modal.current?.close()}
+                aria-label="忽略告警提示"
+                onClick={() => setLiveAlarm(null)}
               >
-                <X />
+                <X size={15} />
               </button>
             </div>
-            <label>
-              设备名称
-              <Input
-                name="name"
-                required
-                maxLength={80}
-                placeholder="例如，北门入口"
+          )}
+
+          <PageHeader
+            title={currentNav.label}
+            subtitle={currentNav.subtitle}
+            actions={pageActions}
+          />
+
+          {feedback && (
+            <Banner
+              variant={feedbackKind}
+              onDismiss={() => notice("")}
+            >
+              {feedback}
+            </Banner>
+          )}
+
+          <Suspense
+            fallback={
+              <div className="panel">
+                <div className="ov-skel-list">
+                  {[1, 2, 3, 4].map((i) => (
+                    <div key={i} className="skeleton" />
+                  ))}
+                </div>
+              </div>
+            }
+          >
+            {tab === "overview" ? (
+              <Overview
+                canUsers={canUsers}
+                canPlay={canPlay}
+                canAdd={canAdd}
+                onDrillDevices={(filter) => {
+                  setDeviceProto("gb28181");
+                  setStatusFilter(filter);
+                  setSelectedDeviceIdx(0);
+                  view("devices");
+                }}
+                onOpenSipLogs={(d) => setDiagDeviceId(d.id)}
+                onOpenAudit={() => view("audit")}
+                onOpenLive={() => {
+                  choose(null);
+                  view("live");
+                }}
+                onAddDevice={openAddDevice}
               />
-            </label>
-            <label>
-              国标编号
-              <Input
-                name="id"
-                inputMode="numeric"
-                pattern="[0-9]{20}"
-                required
-                maxLength={20}
-                placeholder="20 位数字"
+            ) : tab === "audit" && canUsers ? (
+              <AuditLogs />
+            ) : tab === "security" && (canUsers || canSip) ? (
+              <SecurityPanel
+                devices={rows ?? []}
+                canUsers={canUsers}
+                canAdd={canAdd}
+                onRefreshDevices={() => void load()}
               />
-            </label>
-            {issue && <p role="alert">{issue}</p>}
-            <Button className="mt-6 w-full">保存设备</Button>
-          </form>
-        </dialog>
-      </main>
+            ) : tab === "access" && canUsers ? (
+              <AccessControl
+                currentUser={user}
+                devices={rows ?? []}
+                channels={channels}
+              />
+            ) : tab === "records" && canPlay ? (
+              <Records
+                devices={rows ?? []}
+                channels={channels}
+                canManagePlans={canAdd}
+              />
+            ) : tab === "live" && canPlay ? (
+              <>
+                {error && (
+                  <Banner variant="error" onRetry={() => void load()}>
+                    {error}，目录未更新。
+                  </Banner>
+                )}
+                <Live
+                  devices={rows ?? []}
+                  channels={channels}
+                  initial={initial}
+                  canPtz={canPtz}
+                />
+              </>
+            ) : tab === "cascade" ? (
+              <Cascade canAdd={canAdd} channels={channels} />
+            ) : tab === "media" ? (
+              <MediaNodes canAdd={canAdd} />
+            ) : tab === "alarms" ? (
+              <Alarms
+                devices={rows ?? []}
+                canAdd={canAdd}
+                onOpenRecords={() => view("records")}
+                onRefreshDevices={() => void load()}
+              />
+            ) : tab === "map" ? (
+              <OfflineMap
+                devices={rows ?? []}
+                canAdd={canAdd}
+                onRefreshDevices={() => void load()}
+              />
+            ) : tab === "streams" ? (
+              <Streams
+                canAdd={canAdd}
+                canPlay={canPlay}
+                channels={channels}
+                onPlay={(channel) => {
+                  choose(channel);
+                  view("live");
+                }}
+                onChanged={() => void load()}
+              />
+            ) : tab === "catalog" ? (
+              <>
+                {error && (
+                  <Banner variant="error" onRetry={() => void load()}>
+                    {error}，目录未更新。
+                  </Banner>
+                )}
+                <Catalog
+                  devices={rows ?? []}
+                  channels={channels}
+                  sync={sync}
+                  canSync={canAdd}
+                  canPlay={canPlay}
+                  play={(channel) => {
+                    choose(channel);
+                    view("live");
+                  }}
+                  share={(channel) => {
+                    setShareChannelId(channel.id);
+                    setShareOpen(true);
+                  }}
+                  reload={() => void load()}
+                />
+              </>
+            ) : (
+              <div className="panel">
+                <div className="proto-tabs">
+                  <div
+                    className="proto-tabs-list"
+                    role="tablist"
+                    aria-label="接入协议切换"
+                  >
+                    <button
+                      type="button"
+                      className="proto-tab"
+                      aria-pressed={deviceProto === "gb28181"}
+                      onClick={() => setDeviceProto("gb28181")}
+                    >
+                      <Cctv size={14} />
+                      国标 GB/T 28181
+                      <span className="proto-tab-count">
+                        {rows?.length ?? "—"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="proto-tab"
+                      aria-pressed={deviceProto === "jt808"}
+                      onClick={() => setDeviceProto("jt808")}
+                    >
+                      <Car size={14} />
+                      车载部标 JT/T 808
+                    </button>
+                    <button
+                      type="button"
+                      className="proto-tab"
+                      aria-pressed={deviceProto === "onvif"}
+                      onClick={() => setDeviceProto("onvif")}
+                    >
+                      <Radar size={14} />
+                      ONVIF 摄像机
+                    </button>
+                    <button
+                      type="button"
+                      className="proto-tab"
+                      aria-pressed={deviceProto === "vendor"}
+                      onClick={() => setDeviceProto("vendor")}
+                    >
+                      <Cpu size={14} />
+                      厂商 SDK / ISUP
+                    </button>
+                  </div>
+                </div>
+
+                {deviceProto === "jt808" ? (
+                  <Jt808Panel
+                    canAdd={canAdd}
+                    canPlay={canPlay}
+                    channels={channels}
+                    onPlay={(channel) => {
+                      choose(channel);
+                      view("live");
+                    }}
+                    onChanged={() => void load()}
+                  />
+                ) : deviceProto === "onvif" ? (
+                  <OnvifPanel
+                    canAdd={canAdd}
+                    canPlay={canPlay}
+                    channels={channels}
+                    onPlay={(channel) => {
+                      choose(channel);
+                      view("live");
+                    }}
+                    onOpenDiscover={() => setOnvifOpen(true)}
+                    onChanged={() => void load()}
+                  />
+                ) : deviceProto === "vendor" ? (
+                  <VendorSdkPanel
+                    canAdd={canAdd}
+                    canPlay={canPlay}
+                    channels={channels}
+                    onPlay={(channel) => {
+                      choose(channel);
+                      view("live");
+                    }}
+                    onChanged={() => void load()}
+                  />
+                ) : (
+                  <>
+                    <div className="filter-bar">
+                      <div
+                        className="filter-chips"
+                        role="group"
+                        aria-label="状态筛选"
+                      >
+                        {(
+                          [
+                            ["all", "全部"],
+                            ["issues", "异常"],
+                            ["online", "在线"],
+                            ["offline", "离线"],
+                            ["pending", "等待注册"],
+                            ["unconfigured", "未配置"],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            aria-pressed={statusFilter === key}
+                            onClick={() => {
+                              setStatusFilter(key);
+                              setSelectedDeviceIdx(0);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="search-box ml-auto">
+                        <Search size={14} />
+                        <Input
+                          aria-label="搜索设备"
+                          ref={input}
+                          value={q}
+                          onChange={(e) => {
+                            search(e.target.value);
+                            setSelectedDeviceIdx(0);
+                          }}
+                          placeholder="搜索设备名称或 20 位编号"
+                        />
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          window.location.href = "/api/v1/devices/export";
+                        }}
+                      >
+                        <Download size={13} />
+                        导出 CSV
+                      </Button>
+                    </div>
+
+                    {canAdd && selectedIds.size > 0 && (
+                      <div className="batch-bar">
+                        <strong className="font-medium text-foreground">
+                          已选 {selectedIds.size} 台设备
+                        </strong>
+                        <select
+                          className="policy h-8 text-xs"
+                          aria-label="批量目标网域"
+                          value={batchZone}
+                          onChange={(e) => setBatchZone(e.target.value)}
+                        >
+                          <option value="lan">内网 (lan)</option>
+                          <option value="wan">公网 (wan)</option>
+                          <option value="vpn">专网 (vpn)</option>
+                          <option value="gatekeeper">网闸 (gatekeeper)</option>
+                        </select>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void runBatchConfig({ network_zone: batchZone })
+                          }
+                        >
+                          应用网域
+                        </Button>
+                        <select
+                          className="policy h-8 text-xs"
+                          aria-label="批量传输模式"
+                          value={batchRtp}
+                          onChange={(e) => setBatchRtp(e.target.value)}
+                        >
+                          <option value="udp">UDP</option>
+                          <option value="tcp_passive">TCP 被动</option>
+                          <option value="tcp_active">TCP 主动</option>
+                        </select>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void runBatchConfig({ rtp_mode: batchRtp })
+                          }
+                        >
+                          应用传输
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setSelectedIds(new Set())}
+                        >
+                          取消选择
+                        </Button>
+                      </div>
+                    )}
+
+                    {error && (
+                      <div className="px-4 pt-3">
+                        <Banner
+                          variant="error"
+                          onRetry={() => void load()}
+                          className="mb-0"
+                        >
+                          {error}，设备状态未更新。
+                        </Banner>
+                      </div>
+                    )}
+
+                    {(!error || rows) && (
+                      <div className="scroll">
+                        <table>
+                          <thead>
+                            <tr>
+                              {canAdd && (
+                                <th style={{ width: 38 }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label="全选当前设备"
+                                    checked={
+                                      Boolean(results?.length) &&
+                                      results!.every((d) =>
+                                        selectedIds.has(d.id),
+                                      )
+                                    }
+                                    onChange={(e) => {
+                                      if (e.target.checked && results) {
+                                        setSelectedIds(
+                                          new Set(results.map((d) => d.id)),
+                                        );
+                                      } else {
+                                        setSelectedIds(new Set());
+                                      }
+                                    }}
+                                  />
+                                </th>
+                              )}
+                              <th>设备名称</th>
+                              <th>国标编号</th>
+                              <th>接入状态</th>
+                              <th>目录同步</th>
+                              <th>登记时间</th>
+                              <th className="text-right">操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {!rows ? (
+                              <TableSkeleton cols={canAdd ? 7 : 6} rows={4} />
+                            ) : (
+                              results?.map((d, idx) => (
+                                <tr
+                                  key={d.id}
+                                  className={
+                                    idx === selectedDeviceIdx
+                                      ? "row-selected"
+                                      : undefined
+                                  }
+                                  onClick={() => setSelectedDeviceIdx(idx)}
+                                >
+                                  {canAdd && (
+                                    <td onClick={(e) => e.stopPropagation()}>
+                                      <input
+                                        type="checkbox"
+                                        aria-label={`选择设备 ${d.name}`}
+                                        checked={selectedIds.has(d.id)}
+                                        onChange={(e) => {
+                                          setSelectedIds((prev) => {
+                                            const next = new Set(prev);
+                                            if (e.target.checked)
+                                              next.add(d.id);
+                                            else next.delete(d.id);
+                                            return next;
+                                          });
+                                        }}
+                                      />
+                                    </td>
+                                  )}
+                                  <td>
+                                    <div className="flex items-center gap-2">
+                                      <Cctv
+                                        size={15}
+                                        className="text-muted-foreground shrink-0"
+                                      />
+                                      <span className="font-medium">
+                                        {d.name}
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className="copy-id mono"
+                                      title="点击复制 20 位国标编号"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void copyDeviceId(d.id);
+                                      }}
+                                    >
+                                      {d.id}
+                                      {copiedId === d.id ? (
+                                        <Check size={12} />
+                                      ) : (
+                                        <Copy size={12} />
+                                      )}
+                                    </button>
+                                  </td>
+                                  <td>
+                                    <div className="flex items-center gap-1.5">
+                                      <Status status={d.status} />
+                                      {d.transport && (
+                                        <span className="mono text-[11px] text-muted-foreground">
+                                          {d.transport}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="text-xs text-muted-foreground">
+                                    {phases[d.sync]}
+                                  </td>
+                                  <td className="mono text-xs text-muted-foreground">
+                                    {new Date(
+                                      d.created.replace(" ", "T") + "Z",
+                                    ).toLocaleString("zh-CN", {
+                                      hour12: false,
+                                    })}
+                                  </td>
+                                  <td>
+                                    <div className="ov-row-actions justify-end">
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        disabled={
+                                          !canAdd ||
+                                          d.status !== "online" ||
+                                          ["queued", "syncing"].includes(d.sync)
+                                        }
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void sync(d.id);
+                                        }}
+                                      >
+                                        同步目录
+                                      </Button>
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setDiagDeviceId(d.id);
+                                        }}
+                                      >
+                                        <FileText size={13} />
+                                        详情与信令
+                                      </Button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {!error && results?.length === 0 && (
+                      <EmptyState
+                        icon={<Server size={20} />}
+                        title={rows?.length ? "未找到匹配设备" : "暂无国标设备档案"}
+                        description={
+                          rows?.length
+                            ? "当前筛选条件没有匹配项，可清空筛选查看全部设备。"
+                            : canAdd
+                              ? "先登记设备档案，再在顶栏「SIP 设置」中配置接入密码即可上线。"
+                              : "请联系管理员为您所在角色分配设备或通道范围。"
+                        }
+                        action={
+                          rows?.length ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                search("");
+                                setStatusFilter("all");
+                              }}
+                            >
+                              清空筛选
+                            </Button>
+                          ) : canAdd ? (
+                            <Button size="sm" onClick={openAddDevice}>
+                              <Plus size={14} />
+                              登记第一台设备
+                            </Button>
+                          ) : undefined
+                        }
+                      />
+                    )}
+
+                    <footer>
+                      <span>共 {results?.length ?? "—"} 台设备</span>
+                      <span className="hidden sm:inline">
+                        快捷键：J / K 切换行 · Enter 查看信令
+                      </span>
+                    </footer>
+                  </>
+                )}
+              </div>
+            )}
+
+            <Suspense fallback={null}>
+              {onvifOpen && (
+                <OnvifDiscoverDialog
+                  open={onvifOpen}
+                  onClose={() => setOnvifOpen(false)}
+                  onEnrolled={() => {
+                    setDeviceProto("onvif");
+                    void load();
+                  }}
+                />
+              )}
+            </Suspense>
+
+            <SipLogsDrawer
+              device={diagDevice}
+              canAdd={canAdd}
+              onRefreshDevices={() => void load()}
+              onClose={() => setDiagDeviceId(null)}
+            />
+
+            <AiDrawer
+              open={aiOpen}
+              canConfig={canUsers || canSip}
+              activeTab={tab}
+              activeDeviceId={
+                diagDevice?.id ?? results?.[selectedDeviceIdx]?.id ?? ""
+              }
+              onClose={() => setAiOpen(false)}
+              onNavigate={(t) => view(t)}
+            />
+          </Suspense>
+
+          {canPlay && (
+            <ShareDialog
+              open={shareOpen}
+              initialChannelId={shareChannelId}
+              channels={channels}
+              onClose={() => setShareOpen(false)}
+            />
+          )}
+
+          <dialog ref={modal} aria-label="添加国标设备">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const form = e.currentTarget;
+                try {
+                  await api(
+                    "devices",
+                    Object.fromEntries(new FormData(form)),
+                  );
+                  modal.current?.close();
+                  form.reset();
+                  load();
+                } catch (err) {
+                  warn((err as Error).message);
+                }
+              }}
+            >
+              <div className="row">
+                <h1>添加国标设备</h1>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="关闭"
+                  onClick={() => modal.current?.close()}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <p>登记后请在顶栏「SIP 设置」中为该设备配置接入密码。</p>
+              <label>
+                设备名称
+                <Input
+                  name="name"
+                  required
+                  maxLength={80}
+                  placeholder="例如：北门入口 IPC"
+                />
+              </label>
+              <label>
+                20 位国标编号
+                <Input
+                  name="id"
+                  className="mono"
+                  inputMode="numeric"
+                  pattern="[0-9]{20}"
+                  required
+                  maxLength={20}
+                  placeholder="34020000001320000001"
+                />
+              </label>
+              {issue && <p role="alert">{issue}</p>}
+              <div className="flex justify-end gap-2 mt-5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => modal.current?.close()}
+                >
+                  取消
+                </Button>
+                <Button type="submit">保存设备</Button>
+              </div>
+            </form>
+          </dialog>
+        </main>
       </div>
+
       <CommandPalette
         open={cmdkOpen}
-        pages={navItems}
+        pages={navDefs}
+        actions={quickActions}
         devices={rows ?? []}
         channels={channels}
         canPlay={canPlay}
@@ -1428,6 +1826,7 @@ function Devices({
           view("live");
         }}
       />
+
       {helpOpen && (
         <div
           className="cmdk-backdrop"
@@ -1441,9 +1840,12 @@ function Devices({
           <div className="cmdk-box">
             <div className="cmdk-head">
               <HelpCircle size={16} />
-              <strong className="flex-1 text-sm">键盘快捷键</strong>
+              <strong className="flex-1 text-sm text-foreground">
+                键盘快捷键
+              </strong>
               <button
                 type="button"
+                className="icon-btn"
                 aria-label="关闭快捷键帮助"
                 onClick={() => setHelpOpen(false)}
               >
@@ -1452,16 +1854,24 @@ function Devices({
             </div>
             <div className="p-4 flex flex-col gap-2 text-xs">
               {[
-                ["Ctrl / ⌘ K", "打开全局搜索命令面板（跳转页面/设备/起播通道）"],
-                ["J / K", "在设备列表中下移 / 上移选中行"],
+                [
+                  "Ctrl / ⌘ K",
+                  "打开全局命令面板（跳转页面、快捷操作、设备与通道预览）",
+                ],
+                ["J / K", "在国标设备列表中下移 / 上移选中行"],
                 ["Enter", "打开当前选中设备的详情与 SIP 诊断抽屉"],
-                ["双击视频画面", "实时监控墙放大单画面，再次双击恢复原分屏布局"],
-                ["Esc", "关闭当前弹窗或抽屉"],
-                ["?", "打开 / 关闭此快捷键帮助"],
+                ["双击视频画面", "实时监控墙放大单画面，再次双击恢复分屏布局"],
+                ["Esc", "关闭当前弹窗、抽屉或帮助层"],
+                ["?", "打开 / 关闭快捷键帮助"],
               ].map(([k, desc]) => (
-                <div key={k} className="flex items-center justify-between gap-4 py-1 border-b">
-                  <kbd className="mono px-1.5 py-0.5 border rounded">{k}</kbd>
-                  <span className="text-muted-foreground">{desc}</span>
+                <div
+                  key={k}
+                  className="flex items-center justify-between gap-4 py-1.5 border-b last:border-b-0"
+                >
+                  <kbd>{k}</kbd>
+                  <span className="text-muted-foreground text-right">
+                    {desc}
+                  </span>
                 </div>
               ))}
             </div>
@@ -1471,6 +1881,7 @@ function Devices({
     </>
   );
 }
+
 function App() {
   const shareToken = new URLSearchParams(location.search).get("share");
   const [me, set] = useState<Me>(),
@@ -1489,22 +1900,27 @@ function App() {
     );
   if (error)
     return (
-      <div className="empty">
-        无法连接管理服务
-        <Button onClick={() => location.reload()}>重新连接</Button>
-      </div>
+      <EmptyState
+        icon={<Server size={20} />}
+        title="无法连接管理服务"
+        description="请确认 Rust WVP 后端正在运行，然后重新连接。"
+        action={<Button onClick={() => location.reload()}>重新连接</Button>}
+      />
     );
   return !me ? (
-    <div className="empty">正在读取平台配置…</div>
+    <EmptyState
+      icon={<Scan size={20} />}
+      title="正在读取平台配置…"
+      description="正在检查会话状态与权限范围"
+    />
   ) : me.user ? (
     <Devices
       user={me.user}
-      permissions={
-        me.permissions ?? ["device:list", "live:play"]
-      }
+      permissions={me.permissions ?? ["device:list", "live:play"]}
     />
   ) : (
     <Access setup={me.setup} />
   );
 }
+
 createRoot(document.getElementById("root")!).render(<App />);

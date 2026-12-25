@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -266,14 +267,18 @@ export function Jt808Panel({
       </div>
 
       {notice && (
-        <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
       {error && (
-        <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-          {error}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll">
@@ -290,17 +295,10 @@ export function Jt808Panel({
             </tr>
           </thead>
           <tbody>
-            {!filtered
-              ? [1, 2].map((i) => (
-                  <tr key={i}>
-                    {[1, 2, 3, 4, 5, 6, 7].map((j) => (
-                      <td key={j}>
-                        <div className="skeleton" />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              : filtered.map((r) => (
+            {!filtered ? (
+              <TableSkeleton cols={7} rows={3} />
+            ) : (
+              filtered.map((r) => (
                   <tr key={r.id}>
                     <td>
                       <div className="flex flex-col gap-0.5">
@@ -375,22 +373,24 @@ export function Jt808Panel({
                       </div>
                     </td>
                   </tr>
-                ))}
+                ))
+              )}
           </tbody>
         </table>
         {filtered?.length === 0 && (
-          <div className="empty">
-            <Car />
-            {rows?.length ? "未找到匹配部标终端" : "暂无 JT/T 808 车载终端"}
-            <span>
-              支持部标 2013/2019 终端自动注册接入，或手工预登记并映射 20 位国标编码。
-            </span>
-            {canAdd && (
-              <Button variant="outline" onClick={openNew}>
-                登记第一台部标终端
-              </Button>
-            )}
-          </div>
+          <EmptyState
+            compact
+            icon={<Car size={20} />}
+            title={rows?.length ? "未找到匹配部标终端" : "暂无 JT/T 808 车载终端"}
+            description="支持部标 2013/2019 终端自动注册接入，或手工预登记并映射 20 位国标编码。"
+            action={
+              canAdd ? (
+                <Button size="sm" onClick={openNew}>
+                  登记第一台部标终端
+                </Button>
+              ) : undefined
+            }
+          />
         )}
       </div>
       <footer>共 {filtered?.length ?? "—"} 台车载部标 808 终端</footer>

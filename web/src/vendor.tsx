@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -243,14 +244,18 @@ export function VendorSdkPanel({
       </div>
 
       {err && (
-        <p className="drawer-err mx-4 mt-2" role="alert">
-          {err}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {err}
+          </Banner>
+        </div>
       )}
       {notice && (
-        <p className="drawer-note mx-4 mt-2" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll">
@@ -269,11 +274,7 @@ export function VendorSdkPanel({
           </thead>
           <tbody>
             {!gateways ? (
-              <tr>
-                <td colSpan={8} className="rec-empty-cell">
-                  加载中…
-                </td>
-              </tr>
+              <TableSkeleton cols={8} rows={3} />
             ) : gateways.length === 0 ? (
               <tr>
                 <td colSpan={8} className="rec-empty-cell">
@@ -394,11 +395,7 @@ export function VendorSdkPanel({
           </thead>
           <tbody>
             {!devices ? (
-              <tr>
-                <td colSpan={4} className="rec-empty-cell">
-                  加载中…
-                </td>
-              </tr>
+              <TableSkeleton cols={4} rows={2} />
             ) : devices.length === 0 ? (
               <tr>
                 <td colSpan={4} className="rec-empty-cell">
@@ -455,10 +452,11 @@ export function VendorSdkPanel({
             <h1 id="vendor-gw-dlg-title">新增厂商 SDK / ISUP 网关</h1>
             <button
               type="button"
+              className="icon-btn"
               aria-label="关闭弹窗"
               onClick={() => dlgRef.current?.close()}
             >
-              <X size={18} />
+              <X size={16} />
             </button>
           </div>
           <label>

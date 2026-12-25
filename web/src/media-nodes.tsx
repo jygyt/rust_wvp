@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 type ZoneKey = "lan" | "wan" | "vpn" | "gatekeeper";
@@ -456,24 +457,18 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[var(--muted-foreground)]">出口路由试算：</span>
-          {(["lan", "wan", "vpn", "gatekeeper"] as ZoneKey[]).map((z) => (
-            <button
-              key={z}
-              type="button"
-              className="px-2 py-1 rounded border text-xs"
-              style={{
-                borderColor:
-                  simZone === z && simResult ? "var(--primary)" : "var(--border)",
-                color:
-                  simZone === z && simResult
-                    ? "var(--primary)"
-                    : "var(--muted-foreground)",
-              }}
-              onClick={() => void previewRoute(z)}
-            >
-              {zoneLabels[z]}
-            </button>
-          ))}
+          <div className="filter-chips" role="group" aria-label="出口路由试算网域">
+            {(["lan", "wan", "vpn", "gatekeeper"] as ZoneKey[]).map((z) => (
+              <button
+                key={z}
+                type="button"
+                aria-pressed={simZone === z && Boolean(simResult)}
+                onClick={() => void previewRoute(z)}
+              >
+                {zoneLabels[z]}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -551,12 +546,12 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         </Select>
         <div className="flex flex-wrap gap-2 ml-auto">
           {canAdd && (
-            <Button variant="outline" disabled={busy} onClick={() => void probeAll()}>
-              <RefreshCw size={14} /> 全量探测
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void probeAll()}>
+              <RefreshCw size={13} /> 全量探测
             </Button>
           )}
           {canAdd && (
-            <Button onClick={openNew}>
+            <Button size="sm" onClick={openNew}>
               <Plus size={14} /> 新增媒体节点
             </Button>
           )}
@@ -564,22 +559,19 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
       </div>
 
       {notice && (
-        <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
       {error && (
-        <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-          {error}
-          {updated && `（上次成功 ${updated}）`}
-          <button
-            type="button"
-            className="ml-2 underline"
-            onClick={() => void load()}
-          >
-            重试
-          </button>
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+            {updated && `（上次成功 ${updated}）`}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll">
@@ -588,25 +580,18 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             <tr>
               <th>节点与状态</th>
               <th>管理地址 / 网络域</th>
-              <th style={{ textAlign: "right" }}>活跃流 / 上限</th>
-              <th style={{ textAlign: "right" }}>RTP 端口余量</th>
-              <th style={{ textAlign: "right" }}>带宽</th>
+              <th className="num">活跃流 / 上限</th>
+              <th className="num">RTP 端口余量</th>
+              <th className="num">带宽</th>
               <th>多网段路由</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            {!filtered
-              ? [1, 2].map((i) => (
-                  <tr key={i}>
-                    {[1, 2, 3, 4, 5, 6, 7].map((j) => (
-                      <td key={j}>
-                        <div className="skeleton" />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              : filtered.map((n) => {
+            {!filtered ? (
+              <TableSkeleton cols={7} rows={3} />
+            ) : (
+              filtered.map((n) => {
                   const st = statusMeta[n.status] ?? statusMeta.unknown;
                   return (
                     <tr key={n.id}>
@@ -723,35 +708,44 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                       </td>
                     </tr>
                   );
-                })}
+                })
+              )}
           </tbody>
         </table>
         {filtered?.length === 0 && (
-          <div className="empty">
-            <Server />
-            {nodes?.length ? "未找到匹配的媒体节点" : "尚未登记 ZLMediaKit 媒体节点"}
-            <span>
-              {nodes?.length
-                ? "尝试调整状态或网络域筛选条件。"
-                : "可点击下方按钮添加节点；若本地存在 data/zlm.json，服务重启时会自动迁移入库。"}
-            </span>
-            {canAdd && (
-              <Button
-                variant="outline"
-                onClick={
-                  nodes?.length
-                    ? () => {
-                        setQ("");
-                        setStatusFilter("all");
-                        setZoneFilter("all");
-                      }
-                    : openNew
-                }
-              >
-                {nodes?.length ? "清空筛选" : "新增第一台媒体节点"}
-              </Button>
-            )}
-          </div>
+          <EmptyState
+            compact
+            icon={<Server size={20} />}
+            title={
+              nodes?.length
+                ? "未找到匹配的媒体节点"
+                : "尚未登记 ZLMediaKit 媒体节点"
+            }
+            description={
+              nodes?.length
+                ? "请尝试调整状态或网络域筛选条件。"
+                : "可点击下方按钮添加节点；若本地存在 data/zlm.json，服务重启时会自动迁移入库。"
+            }
+            action={
+              nodes?.length ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setQ("");
+                    setStatusFilter("all");
+                    setZoneFilter("all");
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : canAdd ? (
+                <Button size="sm" onClick={openNew}>
+                  新增第一台媒体节点
+                </Button>
+              ) : undefined
+            }
+          />
         )}
       </div>
 

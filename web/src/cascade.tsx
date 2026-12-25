@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -419,7 +420,7 @@ export function Cascade({
             <RefreshCw size={14} /> 刷新
           </Button>
           {canAdd && (
-            <Button onClick={openNew}>
+            <Button size="sm" onClick={openNew}>
               <Plus size={14} /> 新增上级平台
             </Button>
           )}
@@ -427,14 +428,18 @@ export function Cascade({
       </div>
 
       {notice && (
-        <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
       {error && (
-        <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-          {error}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+          </Banner>
+        </div>
       )}
 
       {subTab === "platforms" ? (
@@ -451,17 +456,10 @@ export function Cascade({
               </tr>
             </thead>
             <tbody>
-              {!platforms
-                ? [1, 2].map((i) => (
-                    <tr key={i}>
-                      {[1, 2, 3, 4, 5, 6].map((j) => (
-                        <td key={j}>
-                          <div className="skeleton" />
-                        </td>
-                      ))}
-                    </tr>
-                  ))
-                : platforms.map((p) => {
+              {!platforms ? (
+                <TableSkeleton cols={6} rows={3} />
+              ) : (
+                platforms.map((p) => {
                     const st = statusMeta[p.status] ?? statusMeta.offline;
                     return (
                       <tr key={p.id}>
@@ -561,20 +559,24 @@ export function Cascade({
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+              )}
             </tbody>
           </table>
           {platforms?.length === 0 && (
-            <div className="empty">
-              <FolderTree />
-              暂无上级级联平台
-              <span>配置上级国标平台与通道映射后，可同时向多个上级推送实时流、回放与云台控制。</span>
-              {canAdd && (
-                <Button variant="outline" onClick={openNew}>
-                  新增第一个上级平台
-                </Button>
-              )}
-            </div>
+            <EmptyState
+              compact
+              icon={<FolderTree size={20} />}
+              title="暂无上级级联平台"
+              description="配置上级国标平台与通道映射后，可同时向多个上级推送实时流、回放与云台控制。"
+              action={
+                canAdd ? (
+                  <Button size="sm" onClick={openNew}>
+                    新增第一个上级平台
+                  </Button>
+                ) : undefined
+              }
+            />
           )}
         </div>
       ) : (

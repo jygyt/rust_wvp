@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 type Discovered = {
@@ -157,8 +158,13 @@ export function OnvifDiscoverDialog({
           <h1 id="onvif-dlg-title">ONVIF 发现与接入</h1>
           <small>WS-Discovery 局域网探测与 WS-Security PasswordDigest 接入</small>
         </div>
-        <button type="button" aria-label="关闭弹窗" onClick={onClose}>
-          <X size={18} />
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="关闭弹窗"
+          onClick={onClose}
+        >
+          <X size={16} />
         </button>
       </div>
       <div className="p-4 flex flex-col gap-3">
@@ -358,14 +364,18 @@ export function OnvifPanel({
       </div>
 
       {err && (
-        <p className="drawer-err mx-4 mt-2" role="alert">
-          {err}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {err}
+          </Banner>
+        </div>
       )}
       {notice && (
-        <p className="drawer-note mx-4 mt-2" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll">
@@ -376,20 +386,29 @@ export function OnvifPanel({
               <th>XAddr</th>
               <th>虚拟国标号</th>
               <th>Profile 通道</th>
-              <th>操作</th>
+              <th className="text-right">操作</th>
             </tr>
           </thead>
           <tbody>
             {!devices ? (
-              <tr>
-                <td colSpan={5} className="rec-empty-cell">
-                  加载中…
-                </td>
-              </tr>
+              <TableSkeleton cols={5} rows={3} />
             ) : devices.length === 0 ? (
               <tr>
-                <td colSpan={5} className="rec-empty-cell">
-                  暂无已接入的 ONVIF 摄像机，点击右上角「ONVIF 发现与接入」扫描局域网设备。
+                <td colSpan={5} className="p-0 border-b-0">
+                  <EmptyState
+                    compact
+                    icon={<Radar size={20} />}
+                    title="暂无已接入的 ONVIF 摄像机"
+                    description="使用 WS-Discovery 扫描局域网摄像机或手动录入 XAddr 地址接入。"
+                    action={
+                      canAdd ? (
+                        <Button size="sm" onClick={onOpenDiscover}>
+                          <Radar size={14} />
+                          ONVIF 发现与接入
+                        </Button>
+                      ) : undefined
+                    }
+                  />
                 </td>
               </tr>
             ) : (
@@ -401,8 +420,10 @@ export function OnvifPanel({
                       {d.manufacturer || "—"} {d.model || ""} {d.firmware || ""}
                     </small>
                   </td>
-                  <td className="mono">{d.xaddr}</td>
-                  <td className="mono">{d.gb_device_id}</td>
+                  <td className="mono text-xs text-muted-foreground">{d.xaddr}</td>
+                  <td className="mono text-xs text-muted-foreground">
+                    {d.gb_device_id}
+                  </td>
                   <td>
                     <div className="flex flex-col gap-1">
                       {d.profiles.map((pr) => {
@@ -434,10 +455,10 @@ export function OnvifPanel({
                   </td>
                   <td>
                     {canAdd && (
-                      <div className="flex items-center gap-1">
+                      <div className="ov-row-actions justify-end">
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="ghost"
                           disabled={busy === `${d.id}:sync-time`}
                           onClick={() => void act(d.id, "sync-time")}
                         >
@@ -446,7 +467,7 @@ export function OnvifPanel({
                         </Button>
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="ghost"
                           disabled={busy === `${d.id}:reboot`}
                           onClick={() => void act(d.id, "reboot")}
                         >
@@ -455,11 +476,13 @@ export function OnvifPanel({
                         </Button>
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="ghost"
+                          aria-label={`移除 ${d.name}`}
+                          title="移除设备"
                           disabled={busy === `${d.id}:delete`}
                           onClick={() => void act(d.id, "delete")}
                         >
-                          <Trash2 size={12} />
+                          <Trash2 size={13} />
                         </Button>
                       </div>
                     )}

@@ -15,6 +15,7 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner } from "@/components/ui/primitives";
 
 type DeviceItem = { id: string; name: string };
 type RoleRow = {
@@ -372,17 +373,14 @@ export function AccessControl({
   return (
     <div className="rbac-wrap">
       {notice && (
-        <p role="status" className="rbac-banner">
+        <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
           {notice}
-        </p>
+        </Banner>
       )}
       {error && (
-        <p role="alert" className="rbac-banner">
-          {error}{" "}
-          <button type="button" onClick={() => void load(true)}>
-            重试
-          </button>
-        </p>
+        <Banner variant="error" onRetry={() => void load(true)} className="mb-0">
+          {error}
+        </Banner>
       )}
 
       <div className="panel rbac-panel">
@@ -690,14 +688,16 @@ export function AccessControl({
       </div>
 
       <div className="panel">
-        <div className="row">
-          <Search size={16} />
-          <Input
-            aria-label="搜索用户账户"
-            value={userFilter}
-            onChange={(e) => setUserFilter(e.target.value)}
-            placeholder="搜索账户名或角色"
-          />
+        <div className="filter-bar">
+          <div className="search-box">
+            <Search size={15} />
+            <Input
+              aria-label="搜索用户账户"
+              value={userFilter}
+              onChange={(e) => setUserFilter(e.target.value)}
+              placeholder="搜索账户名或角色"
+            />
+          </div>
           <span className="ml-auto text-xs text-muted-foreground">
             {stamp ? `${stamp} 更新` : ""}
           </span>

@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { EmptyState } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 export const phases = {
@@ -292,41 +293,48 @@ export function Catalog({
         {renderNodes(treeNodes)}
       </aside>
       <section>
-        <div className="row">
-          <Search size={16} />
-          <Input
-            placeholder="搜索通道名称、编号、区划或分组"
-            aria-label="搜索通道"
-            value={q}
-            onChange={(e) => {
-              setQ(e.target.value);
-              go(0);
-            }}
-          />
-          {selectedDevice && (
-            <>
-              <span>{phases[selectedDevice.sync]}</span>
-              {canSync && (
-                <Button
-                  variant="outline"
-                  disabled={
-                    selectedDevice.status !== "online" ||
-                    ["queued", "syncing"].includes(selectedDevice.sync)
-                  }
-                  onClick={() => sync(selectedDevice.id)}
-                >
-                  <RefreshCw />
-                  同步目录
-                </Button>
-              )}
-            </>
-          )}
-          {canSync && (
-            <Button variant="outline" size="sm" onClick={openManual}>
-              <Plus size={14} />
-              补充通道
-            </Button>
-          )}
+        <div className="filter-bar">
+          <div className="search-box">
+            <Search size={14} />
+            <Input
+              placeholder="搜索通道名称、编号、区划或分组"
+              aria-label="搜索通道"
+              value={q}
+              onChange={(e) => {
+                setQ(e.target.value);
+                go(0);
+              }}
+            />
+          </div>
+          <div className="flex items-center gap-2 ml-auto flex-wrap">
+            {selectedDevice && (
+              <>
+                <span className="text-xs text-muted-foreground">
+                  {phases[selectedDevice.sync]}
+                </span>
+                {canSync && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={
+                      selectedDevice.status !== "online" ||
+                      ["queued", "syncing"].includes(selectedDevice.sync)
+                    }
+                    onClick={() => sync(selectedDevice.id)}
+                  >
+                    <RefreshCw size={13} />
+                    同步目录
+                  </Button>
+                )}
+              </>
+            )}
+            {canSync && (
+              <Button size="sm" onClick={openManual}>
+                <Plus size={14} />
+                补充通道
+              </Button>
+            )}
+          </div>
         </div>
         <div className="scroll">
           <table>
@@ -338,7 +346,7 @@ export function Catalog({
                 <th>区划 / 分组</th>
                 <th>目录状态</th>
                 <th>上次同步</th>
-                <th>操作</th>
+                <th className="text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -347,32 +355,60 @@ export function Catalog({
                 const groupMeta = [c.civil_code, c.business_group]
                   .filter(Boolean)
                   .join(" · ");
+                const isVirtual = [
+                  "proxy",
+                  "push",
+                  "jt808",
+                  "onvif",
+                  "vendor",
+                ].includes(c.source_type ?? "");
+                const statusText =
+                  c.source_type === "push"
+                    ? { ON: "推流中", OFF: "等待推流", UNKNOWN: "未知" }[
+                        c.status
+                      ]
+                    : !isVirtual && source?.status !== "online"
+                      ? "设备未连接"
+                      : { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[c.status];
+                const statusCls =
+                  statusText === "在线" || statusText === "推流中"
+                    ? "online"
+                    : statusText === "离线" || statusText === "设备未连接"
+                      ? "offline"
+                      : "unconfigured";
                 return (
                   <tr key={c.id}>
                     <td>
-                      <Cctv size={16} />
-                      {c.name}
-                      {c.source_type === "manual" && (
-                        <span className="session-tag">手工</span>
-                      )}
-                      {c.source_type === "proxy" && (
-                        <span className="session-tag">代理</span>
-                      )}
-                      {c.source_type === "push" && (
-                        <span className="session-tag">推流</span>
-                      )}
-                      {c.source_type === "jt808" && (
-                        <span className="session-tag">部标808</span>
-                      )}
-                      {c.source_type === "onvif" && (
-                        <span className="session-tag">ONVIF</span>
-                      )}
-                      {c.source_type === "vendor" && (
-                        <span className="session-tag">厂商SDK</span>
-                      )}
+                      <div className="flex items-center gap-1.5">
+                        <Cctv
+                          size={14}
+                          className="text-muted-foreground shrink-0"
+                        />
+                        <span className="font-medium">{c.name}</span>
+                        {c.source_type === "manual" && (
+                          <span className="session-tag">手工</span>
+                        )}
+                        {c.source_type === "proxy" && (
+                          <span className="session-tag">代理</span>
+                        )}
+                        {c.source_type === "push" && (
+                          <span className="session-tag">推流</span>
+                        )}
+                        {c.source_type === "jt808" && (
+                          <span className="session-tag">部标808</span>
+                        )}
+                        {c.source_type === "onvif" && (
+                          <span className="session-tag">ONVIF</span>
+                        )}
+                        {c.source_type === "vendor" && (
+                          <span className="session-tag">厂商SDK</span>
+                        )}
+                      </div>
                     </td>
-                    <td className="mono">{c.code}</td>
-                    <td>
+                    <td className="mono text-xs text-muted-foreground">
+                      {c.code}
+                    </td>
+                    <td className="text-xs">
                       {c.source_type === "proxy"
                         ? "拉流代理"
                         : c.source_type === "push"
@@ -385,43 +421,27 @@ export function Catalog({
                                 ? `厂商SDK (${c.device})`
                                 : (source?.name ?? c.device)}
                     </td>
-                    <td className="mono">{groupMeta || "—"}</td>
-                    <td>
-                      {c.source_type === "proxy" ||
-                      c.source_type === "jt808" ||
-                      c.source_type === "onvif" ||
-                      c.source_type === "vendor"
-                        ? { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[c.status]
-                        : c.source_type === "push"
-                          ? { ON: "推流中", OFF: "等待推流", UNKNOWN: "未知" }[
-                              c.status
-                            ]
-                          : source?.status !== "online"
-                            ? "设备未连接"
-                            : { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[
-                                c.status
-                              ]}
+                    <td className="mono text-xs text-muted-foreground">
+                      {groupMeta || "—"}
                     </td>
-                    <td className="mono">
+                    <td>
+                      <span className={"presence " + statusCls}>
+                        {statusText}
+                      </span>
+                    </td>
+                    <td className="mono text-xs text-muted-foreground">
                       {new Date(
                         c.updated.replace(" ", "T") + "Z",
                       ).toLocaleString("zh-CN", { hour12: false })}
                     </td>
                     <td>
-                      <div className="ov-row-actions">
+                      <div className="ov-row-actions justify-end">
                         <Button
                           size="sm"
                           variant="outline"
                           disabled={
                             !canPlay ||
-                            (![
-                              "proxy",
-                              "push",
-                              "jt808",
-                              "onvif",
-                              "vendor",
-                            ].includes(c.source_type ?? "") &&
-                              source?.status !== "online") ||
+                            (!isVirtual && source?.status !== "online") ||
                             c.status === "OFF"
                           }
                           onClick={() => play(c)}
@@ -431,7 +451,7 @@ export function Catalog({
                         {canPlay && share && (
                           <Button
                             size="sm"
-                            variant="outline"
+                            variant="ghost"
                             onClick={() => share(c)}
                           >
                             分享
@@ -446,42 +466,55 @@ export function Catalog({
           </table>
         </div>
         {!filtered.length && (
-          <div className="empty">
-            <Cctv />
-            {q || selectedPath
-              ? "没有匹配通道"
-              : "暂无通道，设备注册后将自动查询目录。"}
-            {(q || selectedPath) && (
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setQ("");
-                  setSelectedPath("");
-                  go(0);
-                }}
-              >
-                清空筛选
-              </Button>
-            )}
-          </div>
+          <EmptyState
+            compact
+            icon={<Cctv size={20} />}
+            title={q || selectedPath ? "没有匹配通道" : "暂无通道目录"}
+            description={
+              q || selectedPath
+                ? "请尝试调整搜索词或切换到「全部通道」。"
+                : "设备完成 SIP 注册后将自动查询目录，也可手工补充通道。"
+            }
+            action={
+              q || selectedPath ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setQ("");
+                    setSelectedPath("");
+                    go(0);
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : undefined
+            }
+          />
         )}
         <footer className="row">
-          共 {filtered.length} 个通道{" "}
-          <Button
-            variant="outline"
-            disabled={!index}
-            onClick={() => go(index - 1)}
-          >
-            上一页
-          </Button>
-          {index + 1} / {pages}
-          <Button
-            variant="outline"
-            disabled={index + 1 >= pages}
-            onClick={() => go(index + 1)}
-          >
-            下一页
-          </Button>
+          <span>共 {filtered.length} 个通道</span>
+          <div className="flex items-center gap-2 ml-auto">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!index}
+              onClick={() => go(index - 1)}
+            >
+              上一页
+            </Button>
+            <span>
+              {index + 1} / {pages}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={index + 1 >= pages}
+              onClick={() => go(index + 1)}
+            >
+              下一页
+            </Button>
+          </div>
         </footer>
       </section>
 
@@ -491,10 +524,11 @@ export function Catalog({
             <h1>手工补充通道</h1>
             <button
               type="button"
+              className="icon-btn"
               aria-label="关闭"
               onClick={() => addRef.current?.close()}
             >
-              <X />
+              <X size={16} />
             </button>
           </div>
           <label>

@@ -10,6 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 type Proposal = {
   id: string;
   tool_name: string;
@@ -205,47 +206,63 @@ export function AiDrawer({
 
   return (
     <div
-      className="fixed inset-y-0 right-0 z-50 w-full max-w-md border-l flex flex-col"
-      style={{ background: "var(--card)", borderColor: "var(--border)" }}
+      className="ai-drawer-backdrop"
       role="dialog"
+      aria-modal="true"
       aria-label="AI 智能值守助手"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="drawer-head">
-        <div className="flex items-center gap-2">
-          <Bot size={18} />
-          <div>
-            <h1>AI 值守助手</h1>
-            <small>继承同角色权限 · 控制动作需二次确认</small>
+      <div className="ai-drawer">
+        <div className="drawer-head">
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex size-8 items-center justify-center rounded-md bg-[var(--primary-soft)] text-[var(--primary)]">
+              <Bot size={16} />
+            </span>
+            <div>
+              <h1>AI 值守助手</h1>
+              <small>继承同角色权限 · 控制动作需二次确认</small>
+            </div>
+          </div>
+          <div className="flex items-center gap-1">
+            {canConfig && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="AI 配置"
+                title={mode === "chat" ? "模型接入配置" : "返回对话"}
+                onClick={() => setMode((m) => (m === "chat" ? "config" : "chat"))}
+              >
+                <Settings size={15} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭 AI 助手"
+              title="关闭 (Esc)"
+              onClick={onClose}
+            >
+              <X size={16} />
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-1">
-          {canConfig && (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="AI 配置"
-              onClick={() => setMode((m) => (m === "chat" ? "config" : "chat"))}
-            >
-              <Settings size={15} />
-            </Button>
-          )}
-          <button type="button" aria-label="关闭 AI 助手" onClick={onClose}>
-            <X size={18} />
-          </button>
-        </div>
-      </div>
 
-      {err && (
-        <p className="drawer-err mx-3 mt-2" role="alert">
-          {err}
-        </p>
-      )}
+        {err && (
+          <p className="drawer-err mx-4 mt-3" role="alert">
+            {err}
+          </p>
+        )}
 
-      {mode === "config" ? (
-        <form className="p-4 flex flex-col gap-3" onSubmit={(e) => void saveConfig(e)}>
+        {mode === "config" ? (
+          <form
+            className="ai-drawer-form p-4 flex flex-col gap-3"
+            onSubmit={(e) => void saveConfig(e)}
+          >
           <label>
             模型接入模式
-            <select
+            <Select
               className="policy w-full mt-1"
               value={provider}
               onChange={(e) => setProvider(e.target.value)}
@@ -253,7 +270,7 @@ export function AiDrawer({
               <option value="local_rule">离线本地值守规则（无需外网）</option>
               <option value="openai_compat">OpenAI 兼容 HTTP API</option>
               <option value="gemini">Gemini HTTP API</option>
-            </select>
+            </Select>
           </label>
           {provider !== "local_rule" && (
             <>
@@ -389,7 +406,6 @@ export function AiDrawer({
 
           <form
             className="border-t p-3 flex gap-2"
-            style={{ borderColor: "var(--border)" }}
             onSubmit={(e) => void send(e)}
           >
             <Input
@@ -404,6 +420,7 @@ export function AiDrawer({
           </form>
         </>
       )}
+      </div>
     </div>
   );
 }

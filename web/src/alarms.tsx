@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 type AlarmRow = {
@@ -307,8 +308,10 @@ export function Alarms({
       </div>
 
       {selected.size > 0 && canAdd && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2 border-b text-xs bg-[color-mix(in_srgb,var(--primary)_6%,transparent)]">
-          <span>已选择 {selected.size} 条告警</span>
+        <div className="batch-bar">
+          <strong className="font-medium text-foreground">
+            已选择 {selected.size} 条告警
+          </strong>
           <Button
             size="sm"
             variant="outline"
@@ -324,33 +327,30 @@ export function Alarms({
           >
             <CheckCheck size={13} /> 批量解决
           </Button>
-          <button
-            type="button"
-            className="underline text-[var(--muted-foreground)]"
+          <Button
+            size="sm"
+            variant="ghost"
             onClick={() => setSelected(new Set())}
           >
             取消选择
-          </button>
+          </Button>
         </div>
       )}
 
       {notice && (
-        <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
       {error && (
-        <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-          {error}
-          {updated && `（上次成功 ${updated}）`}
-          <button
-            type="button"
-            className="ml-2 underline"
-            onClick={() => void load()}
-          >
-            重试
-          </button>
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+            {updated && `（上次成功 ${updated}）`}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll">
@@ -374,17 +374,10 @@ export function Alarms({
             </tr>
           </thead>
           <tbody>
-            {!filtered
-              ? [1, 2, 3].map((i) => (
-                  <tr key={i}>
-                    {[1, 2, 3, 4, 5, 6, 7].map((j) => (
-                      <td key={j}>
-                        <div className="skeleton" />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              : filtered.map((row) => {
+            {!filtered ? (
+              <TableSkeleton cols={7} rows={4} />
+            ) : (
+              filtered.map((row) => {
                   const pr = priorityMeta[row.alarm_priority] ?? priorityMeta["3"];
                   const st = statusMeta[row.status] ?? statusMeta.pending;
                   return (
@@ -463,34 +456,42 @@ export function Alarms({
                       </td>
                     </tr>
                   );
-                })}
+                })
+              )}
           </tbody>
         </table>
         {filtered?.length === 0 && (
-          <div className="empty">
-            <ShieldCheck />
-            {rows?.length ? "未找到匹配告警" : "当前无告警记录"}
-            {rows?.length ? (
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setQ("");
-                  setStatusFilter("all");
-                  setDeviceFilter("");
-                }}
-              >
-                清空筛选
-              </Button>
-            ) : (
-              <span>选择在线国标设备后可点击「订阅该设备告警」开始接收事件。</span>
-            )}
-          </div>
+          <EmptyState
+            compact
+            icon={<ShieldCheck size={20} />}
+            title={rows?.length ? "未找到匹配告警" : "当前无告警记录"}
+            description={
+              rows?.length
+                ? "请调整搜索关键词、设备或处置状态筛选。"
+                : "选择在线国标设备后可点击「订阅该设备告警」开始接收事件。"
+            }
+            action={
+              rows?.length ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setQ("");
+                    setStatusFilter("all");
+                    setDeviceFilter("");
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : undefined
+            }
+          />
         )}
       </div>
 
       <footer>
-        共 {filtered?.length ?? "—"} 条告警
-        {updated ? ` · 上次更新 ${updated}` : ""}
+        <span>共 {filtered?.length ?? "—"} 条告警</span>
+        {updated && <span>上次更新 {updated}</span>}
       </footer>
 
       <dialog ref={dialog} aria-label="告警详情与联动">
@@ -498,10 +499,11 @@ export function Alarms({
           <h1>告警详情与联动</h1>
           <button
             type="button"
+            className="icon-btn"
             aria-label="关闭"
             onClick={() => dialog.current?.close()}
           >
-            <X />
+            <X size={16} />
           </button>
         </div>
         {detail && (

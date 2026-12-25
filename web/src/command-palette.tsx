@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Cctv, Compass, Search, Video, X } from "lucide-react";
+import { Cctv, Compass, Search, Video, X, Zap } from "lucide-react";
 import type { Channel } from "./catalog";
 
 export type NavItem = {
   id: string;
   label: string;
   group: string;
+};
+
+export type QuickAction = {
+  id: string;
+  label: string;
+  hint: string;
+  run: () => void;
 };
 
 type DeviceBrief = {
@@ -16,12 +23,21 @@ type DeviceBrief = {
 
 type Hit =
   | { kind: "page"; id: string; title: string; sub: string }
+  | { kind: "action"; id: string; title: string; sub: string; run: () => void }
   | { kind: "device"; id: string; title: string; sub: string }
   | { kind: "channel"; ch: Channel; title: string; sub: string };
+
+const GROUP_LABELS: Record<Hit["kind"], string> = {
+  page: "页面导航",
+  action: "快捷操作",
+  device: "国标设备",
+  channel: "通道预览",
+};
 
 export function CommandPalette({
   open,
   pages,
+  actions = [],
   devices,
   channels,
   canPlay,
@@ -32,6 +48,7 @@ export function CommandPalette({
 }: {
   open: boolean;
   pages: NavItem[];
+  actions?: QuickAction[];
   devices: DeviceBrief[];
   channels: Channel[];
   canPlay: boolean;
@@ -56,8 +73,29 @@ export function CommandPalette({
     const term = q.trim().toLowerCase();
     const out: Hit[] = [];
     for (const p of pages) {
-      if (!term || p.label.toLowerCase().includes(term) || p.id.includes(term)) {
+      if (
+        !term ||
+        p.label.toLowerCase().includes(term) ||
+        p.group.toLowerCase().includes(term) ||
+        p.id.includes(term)
+      ) {
         out.push({ kind: "page", id: p.id, title: p.label, sub: p.group });
+      }
+    }
+    for (const a of actions) {
+      if (
+        !term ||
+        a.label.toLowerCase().includes(term) ||
+        a.hint.toLowerCase().includes(term) ||
+        a.id.toLowerCase().includes(term)
+      ) {
+        out.push({
+          kind: "action",
+          id: a.id,
+          title: a.label,
+          sub: a.hint,
+          run: a.run,
+        });
       }
     }
     for (const d of devices) {
@@ -72,7 +110,7 @@ export function CommandPalette({
           sub: `设备 · ${d.id}`,
         });
       }
-      if (out.length >= 24) break;
+      if (out.length >= 28) break;
     }
     if (canPlay) {
       for (const ch of channels) {
@@ -88,19 +126,20 @@ export function CommandPalette({
             sub: `通道预览 · ${ch.code}`,
           });
         }
-        if (out.length >= 36) break;
+        if (out.length >= 40) break;
       }
     }
     return out;
-  }, [q, pages, devices, channels, canPlay]);
+  }, [q, pages, actions, devices, channels, canPlay]);
 
   if (!open) return null;
 
   function trigger(hit: Hit) {
+    onClose();
     if (hit.kind === "page") onSelectPage(hit.id);
+    else if (hit.kind === "action") hit.run();
     else if (hit.kind === "device") onSelectDevice(hit.id);
     else onPlayChannel(hit.ch);
-    onClose();
   }
 
   return (
@@ -138,39 +177,49 @@ export function CommandPalette({
                 trigger(hits[idx]);
               }
             }}
-            placeholder="搜索页面、设备名称、20 位国标编号或通道预览…"
+            placeholder="搜索页面、快捷操作、设备名称、20 位国标编号或通道…"
           />
-          <button type="button" aria-label="关闭命令面板" onClick={onClose}>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭命令面板"
+            onClick={onClose}
+          >
             <X size={16} />
           </button>
         </div>
         <div className="cmdk-list">
           {hits.length === 0 ? (
-            <div className="cmdk-empty">没有匹配项</div>
+            <div className="cmdk-empty">没有匹配项，请尝试输入页面名、设备编号或操作关键词</div>
           ) : (
-            hits.map((h, i) => (
-              <button
-                type="button"
-                key={
-                  h.kind === "channel"
-                    ? `ch:${h.ch.id}`
-                    : `${h.kind}:${h.id}`
-                }
-                className={"cmdk-item" + (i === idx ? " active" : "")}
-                onMouseEnter={() => setIdx(i)}
-                onClick={() => trigger(h)}
-              >
-                {h.kind === "page" ? (
-                  <Compass size={15} />
-                ) : h.kind === "device" ? (
-                  <Cctv size={15} />
-                ) : (
-                  <Video size={15} />
-                )}
-                <span className="cmdk-title">{h.title}</span>
-                <span className="cmdk-sub mono">{h.sub}</span>
-              </button>
-            ))
+            hits.map((h, i) => {
+              const showGroup = i === 0 || hits[i - 1].kind !== h.kind;
+              return (
+                <div key={h.kind === "channel" ? `ch:${h.ch.id}` : `${h.kind}:${h.id}`}>
+                  {showGroup && (
+                    <div className="cmdk-group-label">{GROUP_LABELS[h.kind]}</div>
+                  )}
+                  <button
+                    type="button"
+                    className={"cmdk-item" + (i === idx ? " active" : "")}
+                    onMouseEnter={() => setIdx(i)}
+                    onClick={() => trigger(h)}
+                  >
+                    {h.kind === "page" ? (
+                      <Compass size={15} />
+                    ) : h.kind === "action" ? (
+                      <Zap size={15} />
+                    ) : h.kind === "device" ? (
+                      <Cctv size={15} />
+                    ) : (
+                      <Video size={15} />
+                    )}
+                    <span className="cmdk-title">{h.title}</span>
+                    <span className="cmdk-sub mono">{h.sub}</span>
+                  </button>
+                </div>
+              );
+            })
           )}
         </div>
         <div className="cmdk-foot">

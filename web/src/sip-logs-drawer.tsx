@@ -255,8 +255,13 @@ export function SipLogsDrawer({
             {updated ? ` · ${updated} 更新` : ""} · 凭据已自动脱敏
           </small>
         </div>
-        <button type="button" aria-label="关闭信令抽屉" onClick={onClose}>
-          <X size={18} />
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="关闭信令抽屉"
+          onClick={onClose}
+        >
+          <X size={16} />
         </button>
       </div>
 

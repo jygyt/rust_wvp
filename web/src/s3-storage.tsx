@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Cloud, RefreshCw, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner } from "@/components/ui/primitives";
 
 type S3ConfigDto = {
   enabled: boolean;
@@ -183,18 +184,22 @@ export function S3StorageSettings({
           )}
         </div>
         {notice && (
-          <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-            {notice}
-          </p>
+          <div className="px-4 pt-3">
+            <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+              {notice}
+            </Banner>
+          </div>
         )}
         {error && (
-          <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-            {error}
-          </p>
+          <div className="px-4 pt-3">
+            <Banner variant="error" className="mb-0">
+              {error}
+            </Banner>
+          </div>
         )}
         <form onSubmit={save} className="p-4 flex flex-col gap-3 text-xs">
-          <div className="grid grid-cols-3 gap-3">
-            <label>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            <label className="flex flex-col gap-1 font-medium text-muted-foreground">
               Endpoint 地址
               <Input
                 value={endpoint}
@@ -203,7 +208,7 @@ export function S3StorageSettings({
                 placeholder="https://minio.internal:9000"
               />
             </label>
-            <label>
+            <label className="flex flex-col gap-1 font-medium text-muted-foreground">
               存储桶 Bucket
               <Input
                 value={bucket}
@@ -212,7 +217,7 @@ export function S3StorageSettings({
                 placeholder="wvp-records"
               />
             </label>
-            <label>
+            <label className="flex flex-col gap-1 font-medium text-muted-foreground">
               区域 Region
               <Input
                 value={region}
@@ -221,7 +226,7 @@ export function S3StorageSettings({
                 placeholder="us-east-1"
               />
             </label>
-            <label>
+            <label className="flex flex-col gap-1 font-medium text-muted-foreground">
               Access Key
               <Input
                 value={accessKey}
@@ -229,7 +234,7 @@ export function S3StorageSettings({
                 disabled={!canManage}
               />
             </label>
-            <label>
+            <label className="flex flex-col gap-1 font-medium text-muted-foreground">
               Secret Key{secretPreview ? `（已配置 ${secretPreview}，留空保留）` : ""}
               <Input
                 type="password"
@@ -239,7 +244,7 @@ export function S3StorageSettings({
                 placeholder={secretPreview ? "••••••••" : "输入 Secret Key"}
               />
             </label>
-            <label>
+            <label className="flex flex-col gap-1 font-medium text-muted-foreground">
               对象键前缀 / 远端保留天数
               <div className="flex gap-2">
                 <Input

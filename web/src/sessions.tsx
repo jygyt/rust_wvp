@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, RefreshCw, Unplug, X } from "lucide-react";
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/primitives";
 
 type ViewerInfo = {
   id: string;
@@ -49,7 +50,17 @@ async function request<T>(path: string, data?: unknown): Promise<T> {
   return res.json();
 }
 
-export function LiveSessions({ channels }: { channels: Channel[] }) {
+export function LiveSessions({
+  channels,
+  openSignal = 0,
+  triggerVariant = "outline",
+  triggerSize = "default",
+}: {
+  channels: Channel[];
+  openSignal?: number;
+  triggerVariant?: "outline" | "ghost";
+  triggerSize?: "sm" | "default";
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   const [groups, setGroups] = useState<LiveGroup[]>([]);
   const [names, setNames] = useState<Map<string, string>>(new Map());
@@ -58,6 +69,15 @@ export function LiveSessions({ channels }: { channels: Channel[] }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [stamp, setStamp] = useState("");
+
+  useEffect(() => {
+    if (openSignal > 0) {
+      setNotice("");
+      if (!ref.current?.open) ref.current?.showModal();
+      void load();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSignal]);
 
   async function load() {
     setBusy(true);
@@ -101,15 +121,17 @@ export function LiveSessions({ channels }: { channels: Channel[] }) {
   return (
     <>
       <Button
-        variant="outline"
+        variant={triggerVariant}
+        size={triggerSize}
+        title="查看并管理当前活跃观看会话"
         onClick={() => {
           setNotice("");
           ref.current?.showModal();
           void load();
         }}
       >
-        <Activity />
-        活跃会话
+        <Activity size={14} />
+        <span className="hidden xl:inline">活跃会话</span>
       </Button>
       <dialog
         ref={ref}
@@ -118,18 +140,23 @@ export function LiveSessions({ channels }: { channels: Channel[] }) {
       >
         <div className="row">
           <h1 id="sessions-heading">活跃观看会话</h1>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <Button
               variant="outline"
               size="sm"
               disabled={busy}
               onClick={() => void load()}
             >
-              <RefreshCw />
+              <RefreshCw size={13} />
               刷新
             </Button>
-            <button aria-label="关闭" onClick={() => ref.current?.close()}>
-              <X size={18} />
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭"
+              onClick={() => ref.current?.close()}
+            >
+              <X size={16} />
             </button>
           </div>
         </div>
@@ -197,11 +224,12 @@ export function LiveSessions({ channels }: { channels: Channel[] }) {
             </tbody>
           </table>
           {!busy && !rows.length && (
-            <div className="empty sessions-empty">
-              <Activity />
-              当前没有活跃的实时观看会话
-              <span>开启预览后，可在此查看复用情况并单独断开指定连接。</span>
-            </div>
+            <EmptyState
+              compact
+              icon={<Activity size={18} />}
+              title="当前没有活跃的实时观看会话"
+              description="开启预览后，可在此查看源流复用情况并单独断开指定连接。"
+            />
           )}
         </div>
       </dialog>

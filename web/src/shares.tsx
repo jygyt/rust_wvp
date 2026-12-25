@@ -11,6 +11,7 @@ import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 type ShareRow = {
   id: string;
   channel_id: string;
@@ -199,18 +200,23 @@ export function ShareDialog({
     >
       <div className="row">
         <h1 id="share-title">免登录分享管理</h1>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <Button
             variant="outline"
             size="sm"
             disabled={busy}
             onClick={() => void load()}
           >
-            <RefreshCw size={14} />
+            <RefreshCw size={13} />
             刷新
           </Button>
-          <button type="button" aria-label="关闭分享管理" onClick={onClose}>
-            <X size={18} />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭分享管理"
+            onClick={onClose}
+          >
+            <X size={16} />
           </button>
         </div>
       </div>
@@ -222,7 +228,7 @@ export function ShareDialog({
       <form className="share-form" onSubmit={submit}>
         <label>
           通道
-          <select
+          <Select
             className="policy"
             value={channelId}
             onChange={(e) => setChannelId(e.target.value)}
@@ -234,22 +240,22 @@ export function ShareDialog({
                 {c.name} ({c.code})
               </option>
             ))}
-          </select>
+          </Select>
         </label>
         <label>
           码流档位
-          <select
+          <Select
             className="policy"
             value={profile}
             onChange={(e) => setProfile(e.target.value as "main" | "sub")}
           >
             <option value="main">主码流</option>
             <option value="sub">子码流</option>
-          </select>
+          </Select>
         </label>
         <label>
           有效期
-          <select
+          <Select
             className="policy"
             value={ttl}
             onChange={(e) => setTtl(e.target.value)}
@@ -259,7 +265,7 @@ export function ShareDialog({
             <option value="21600">6 小时</option>
             <option value="86400">24 小时</option>
             <option value="604800">7 天</option>
-          </select>
+          </Select>
         </label>
         <label className="share-label-field">
           备注（可选）

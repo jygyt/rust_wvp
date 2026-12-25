@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { KeyRound, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner, TableSkeleton } from "@/components/ui/primitives";
 
 type CertInfo = {
   id: string;
@@ -262,14 +263,18 @@ export function SecurityPanel({
       </div>
 
       {err && (
-        <p className="drawer-err mx-4 mt-2" role="alert">
-          {err}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {err}
+          </Banner>
+        </div>
       )}
       {notice && (
-        <p className="drawer-note mx-4 mt-2" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
 
       <div className="scroll">
@@ -367,11 +372,7 @@ export function SecurityPanel({
           </thead>
           <tbody>
             {!st ? (
-              <tr>
-                <td colSpan={5} className="rec-empty-cell">
-                  加载中…
-                </td>
-              </tr>
+              <TableSkeleton cols={5} rows={2} />
             ) : st.device_certs.length === 0 ? (
               <tr>
                 <td colSpan={5} className="rec-empty-cell">
@@ -505,11 +506,7 @@ export function SecurityPanel({
           </thead>
           <tbody>
             {!resources ? (
-              <tr>
-                <td colSpan={5} className="rec-empty-cell">
-                  加载中…
-                </td>
-              </tr>
+              <TableSkeleton cols={5} rows={2} />
             ) : resources.length === 0 ? (
               <tr>
                 <td colSpan={5} className="rec-empty-cell">
@@ -541,10 +538,11 @@ export function SecurityPanel({
             <h1 id="gm-issue-title">签发 SM2 设备证书</h1>
             <button
               type="button"
+              className="icon-btn"
               aria-label="关闭弹窗"
               onClick={() => issueRef.current?.close()}
             >
-              <X size={18} />
+              <X size={16} />
             </button>
           </div>
           <label>

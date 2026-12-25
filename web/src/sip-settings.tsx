@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Settings2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 type Config = {
   listen: string;
   tcp: boolean;
@@ -41,15 +42,25 @@ async function request<T>(data?: unknown): Promise<T> {
 export function SipSettings({
   devices,
   reload,
+  openSignal = 0,
+  triggerVariant = "outline",
+  triggerSize = "default",
 }: {
   devices: Device[];
   reload: () => void;
+  openSignal?: number;
+  triggerVariant?: "outline" | "ghost";
+  triggerSize?: "sm" | "default";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [config, set] = useState<Config>(),
     [busy, wait] = useState(false),
     [message, say] = useState(""),
     [error, fail] = useState("");
+  useEffect(() => {
+    if (openSignal > 0) void open();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSignal]);
   async function open() {
     set(undefined);
     fail("");
@@ -103,15 +114,26 @@ export function SipSettings({
   }
   return (
     <>
-      <Button variant="outline" disabled={busy} onClick={open}>
-        <Settings2 />
-        SIP 设置
+      <Button
+        variant={triggerVariant}
+        size={triggerSize}
+        disabled={busy}
+        title="配置国标 SIP 监听地址与设备接入密码"
+        onClick={open}
+      >
+        <Settings2 size={14} />
+        <span className="hidden xl:inline">SIP 设置</span>
       </Button>
       <dialog ref={ref} className="sip-settings" aria-labelledby="sip-heading">
         <div className="row">
           <h1 id="sip-heading">SIP 接入设置</h1>
-          <button aria-label="关闭" onClick={() => ref.current?.close()}>
-            <X size={18} />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭"
+            onClick={() => ref.current?.close()}
+          >
+            <X size={16} />
           </button>
         </div>
         {config ? (
@@ -163,7 +185,7 @@ export function SipSettings({
             </label>
             <label>
               设备
-              <select
+              <Select
                 name="device"
                 onChange={(e) => {
                   const field = e.currentTarget.form?.elements.namedItem(
@@ -182,7 +204,7 @@ export function SipSettings({
                     {config.configured.includes(d.id) ? "（已配置）" : ""}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
             {devices.length ? (
               <label>

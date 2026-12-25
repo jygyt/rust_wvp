@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Banner } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -527,12 +528,12 @@ export function Streams({
 
         <div className="flex flex-wrap gap-2 ml-auto">
           {canAdd && mode === "proxy" && (
-            <Button variant="outline" disabled={busy} onClick={reconcileAll}>
-              <RefreshCw size={14} /> 巡检重连
+            <Button size="sm" variant="outline" disabled={busy} onClick={reconcileAll}>
+              <RefreshCw size={13} /> 巡检重连
             </Button>
           )}
           {canAdd && (
-            <Button onClick={mode === "proxy" ? openNewProxy : openNewPush}>
+            <Button size="sm" onClick={mode === "proxy" ? openNewProxy : openNewPush}>
               <Plus size={14} />
               {mode === "proxy" ? "新增拉流代理" : "新增推流通道"}
             </Button>
@@ -541,22 +542,19 @@ export function Streams({
       </div>
 
       {notice && (
-        <p className="px-4 py-2 text-xs text-[var(--success)]" role="status">
-          {notice}
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+            {notice}
+          </Banner>
+        </div>
       )}
       {error && (
-        <p className="px-4 py-2 text-xs text-[var(--destructive)]" role="alert">
-          {error}
-          {updated && `（上次成功 ${updated}）`}
-          <button
-            type="button"
-            className="ml-2 underline"
-            onClick={() => void load()}
-          >
-            重试
-          </button>
-        </p>
+        <div className="px-4 pt-3">
+          <Banner variant="error" onRetry={() => void load()} className="mb-0">
+            {error}
+            {updated && `（上次成功 ${updated}）`}
+          </Banner>
+        </div>
       )}
 
       {mode === "proxy" ? (

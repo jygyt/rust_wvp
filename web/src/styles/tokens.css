@@ -1,0 +1,136 @@
+/* ==========================================================================
+   WVP Dense Dashboard Design Tokens
+   Single source of truth aligned with .ui-craft/tokens.md & ui-craft principles.
+   Spacing scale: 4 / 8 / 12 / 16 / 24 / 32px
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Core surfaces */
+  --bg: #f8fafc;
+  --background: #f8fafc;
+  --card: #ffffff;
+  --sidebar: #f1f5f9;
+  --surface-subtle: #f4f7fb;
+  --hover-bg: #eef2f7;
+
+  /* Ink & borders */
+  --fg: #172033;
+  --foreground: #172033;
+  --muted: #526175;
+  --muted-foreground: #526175;
+  --border: #dce3ec;
+  --line: #c2ccda;
+
+  /* Brand accent (sole blue accent) */
+  --blue: #1d4ed8;
+  --primary: #1d4ed8;
+  --on: #ffffff;
+  --primary-foreground: #ffffff;
+  --ring: #2563eb;
+  --selected-bg: color-mix(in srgb, var(--primary) 6%, transparent);
+  --primary-soft: color-mix(in srgb, var(--primary) 10%, transparent);
+
+  /* Semantic status palette (WCAG >= 4.5:1 on card/soft surfaces) */
+  --success: #166534;
+  --success-soft: color-mix(in srgb, var(--success) 10%, var(--card));
+  --warning: #92400e;
+  --warning-soft: color-mix(in srgb, var(--warning) 10%, var(--card));
+  --danger: #b91c1c;
+  --destructive: #b91c1c;
+  --danger-soft: color-mix(in srgb, var(--danger) 8%, var(--card));
+  --info: #075985;
+  --info-soft: color-mix(in srgb, var(--info) 10%, var(--card));
+
+  /* Media stage & login architectural blueprint */
+  --video-bg: #070d17;
+  --video-surface: #111b29;
+  --video-ink: #e6edf5;
+  --video-muted: #a7b4c5;
+  --blueprint-bg: #0f2347;
+  --blueprint-border: #1e3a6e;
+  --blueprint-ink: #e2edff;
+  --blueprint-muted: #9dbce8;
+  --backdrop: rgba(15, 23, 42, 0.45);
+
+  /* Typography */
+  --font-sans: "IBM Plex Sans", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-section: 15px;
+  --text-title: 18px;
+
+  /* Strict spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Geometry & shell layout */
+  --header-h: 52px;
+  --sidebar-w: 224px;
+  --sidebar-rail-w: 56px;
+  --control-h: 36px;
+  --control-sm-h: 30px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+
+  /* Elevation: overlays only (flat panels & buttons stay border-defined) */
+  --shadow-popover: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --shadow-overlay: 0 18px 44px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+  --shadow-drawer: -8px 0 28px rgba(15, 23, 42, 0.14);
+
+  /* Motion */
+  --ease-fast: 80ms ease;
+  --ease-ui: 120ms ease;
+  --ease-confirm: 150ms ease;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #101419;
+  --background: #101419;
+  --card: #171c23;
+  --sidebar: #151a21;
+  --surface-subtle: #1c222b;
+  --hover-bg: #202732;
+
+  --fg: #e6edf5;
+  --foreground: #e6edf5;
+  --muted: #a7b4c5;
+  --muted-foreground: #a7b4c5;
+  --border: #303a47;
+  --line: #495668;
+
+  --blue: #93c5fd;
+  --primary: #93c5fd;
+  --on: #0b1b35;
+  --primary-foreground: #0b1b35;
+  --ring: #93c5fd;
+  --selected-bg: color-mix(in srgb, var(--primary) 10%, transparent);
+  --primary-soft: color-mix(in srgb, var(--primary) 14%, transparent);
+
+  --success: #86d9a5;
+  --success-soft: color-mix(in srgb, var(--success) 12%, var(--card));
+  --warning: #f1c078;
+  --warning-soft: color-mix(in srgb, var(--warning) 12%, var(--card));
+  --danger: #fca5a5;
+  --destructive: #fca5a5;
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, var(--card));
+  --info: #9bd4f5;
+  --info-soft: color-mix(in srgb, var(--info) 12%, var(--card));
+
+  --backdrop: rgba(4, 8, 15, 0.65);
+  --shadow-popover: 0 6px 20px rgba(0, 0, 0, 0.35), 0 1px 4px rgba(0, 0, 0, 0.25);
+  --shadow-overlay: 0 20px 50px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.3);
+  --shadow-drawer: -10px 0 32px rgba(0, 0, 0, 0.45);
+}

@@ -8,6 +8,7 @@ import {
   Server,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import { ACTION_LABELS, formatAuditTime, type AuditRow } from "./audit-logs";
 import { phases } from "./catalog";
 
@@ -139,26 +140,21 @@ export function Overview({
   return (
     <div className="overview-wrap">
       {error && (
-        <div className="ov-alert" role="alert">
-          <AlertTriangle size={16} />
-          <span>
-            {error}
-            {updated ? `（保留 ${updated} 快照）` : ""}
-          </span>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            重试
-          </Button>
-        </div>
+        <Banner
+          variant="error"
+          onRetry={() => void load()}
+          className="mb-0"
+        >
+          {error}
+          {updated ? `（保留 ${updated} 快照）` : ""}
+        </Banner>
       )}
 
       {data?.storage?.alert && (
-        <div className="ov-alert" role="alert">
-          <AlertTriangle size={16} />
-          <span>
-            云端录像磁盘水位告警：当前占用 {data.storage.usage_percent}%（共{" "}
-            {data.storage.record_count} 个录像文件），请检查保留策略或触发清理。
-          </span>
-        </div>
+        <Banner variant="warning" className="mb-0">
+          云端录像磁盘水位告警：当前占用 {data.storage.usage_percent}%（共{" "}
+          {data.storage.record_count} 个录像文件），请检查保留策略或触发清理。
+        </Banner>
       )}
 
       <section className="panel ov-panel" aria-labelledby="ov-issues-title">
@@ -193,29 +189,34 @@ export function Overview({
           </div>
         </div>
         {!data ? (
-          <div className="ov-skel-list">
-            {[1, 2].map((i) => (
-              <div key={i} className="skeleton" />
-            ))}
+          <div className="scroll">
+            <table>
+              <tbody>
+                <TableSkeleton cols={5} rows={3} />
+              </tbody>
+            </table>
           </div>
         ) : dev && dev.total === 0 ? (
-          <div className="empty ov-empty">
-            <Server size={24} />
-            暂无可见设备档案
-            <span>
-              {canAdd
-                ? "请先登记设备，再配置 SIP 接入密码以完成注册与目录同步。"
-                : "请联系管理员分配设备或通道范围。"}
-            </span>
-            {canAdd && (
-              <Button variant="outline" size="sm" onClick={onAddDevice}>
-                登记第一台设备
-              </Button>
-            )}
-          </div>
+          <EmptyState
+            compact
+            icon={<Server size={20} />}
+            title="暂无可见设备档案"
+            description={
+              canAdd
+                ? "请先登记设备，再在顶栏「SIP 设置」配置接入密码以完成注册与目录同步。"
+                : "请联系管理员分配设备或通道范围。"
+            }
+            action={
+              canAdd ? (
+                <Button size="sm" onClick={onAddDevice}>
+                  登记第一台设备
+                </Button>
+              ) : undefined
+            }
+          />
         ) : issues.length === 0 ? (
           <div className="ov-healthy">
-            <CircleCheck size={16} />
+            <CircleCheck size={15} />
             <span>
               当前没有离线设备或目录同步异常（共 {dev?.total ?? "—"} 台设备，
               {dev?.online ?? "—"} 台在线）。
@@ -230,14 +231,16 @@ export function Overview({
                   <th>国标编号</th>
                   <th>接入状态</th>
                   <th>目录同步</th>
-                  <th>操作</th>
+                  <th className="text-right">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {issues.map((item) => (
                   <tr key={item.id}>
-                    <td>{item.name}</td>
-                    <td className="mono">{item.id}</td>
+                    <td className="font-medium">{item.name}</td>
+                    <td className="mono text-xs text-muted-foreground">
+                      {item.id}
+                    </td>
                     <td>
                       <span
                         className={
@@ -245,12 +248,15 @@ export function Overview({
                           (item.status === "offline" ? "offline" : item.status)
                         }
                       >
+                        <AlertTriangle size={12} />
                         {statusLabel[item.status] ?? item.status}
                       </span>
                     </td>
-                    <td>{phases[item.sync] ?? item.sync}</td>
+                    <td className="text-xs text-muted-foreground">
+                      {phases[item.sync] ?? item.sync}
+                    </td>
                     <td>
-                      <div className="ov-row-actions">
+                      <div className="ov-row-actions justify-end">
                         <Button
                           variant="outline"
                           size="sm"
@@ -261,7 +267,7 @@ export function Overview({
                           信令日志
                         </Button>
                         <Button
-                          variant="outline"
+                          variant="ghost"
                           size="sm"
                           onClick={() => onDrillDevices(item.status)}
                         >
@@ -401,13 +407,15 @@ export function Overview({
             </Button>
           </div>
           {!data ? (
-            <div className="ov-skel-list">
-              {[1, 2, 3].map((i) => (
-                <div key={i} className="skeleton" />
-              ))}
+            <div className="scroll">
+              <table>
+                <tbody>
+                  <TableSkeleton cols={5} rows={3} />
+                </tbody>
+              </table>
             </div>
           ) : data.recent_audit.length === 0 ? (
-            <div className="empty ov-empty">暂无审计记录</div>
+            <EmptyState compact title="暂无审计记录" description="产生登录、配置或控制动作后将在此展示最近事件。" />
           ) : (
             <div className="scroll">
               <table>
@@ -423,14 +431,20 @@ export function Overview({
                 <tbody>
                   {data.recent_audit.map((row) => (
                     <tr key={row.id}>
-                      <td className="mono">{formatAuditTime(row.created)}</td>
-                      <td>{row.actor}</td>
+                      <td className="mono text-xs text-muted-foreground">
+                        {formatAuditTime(row.created)}
+                      </td>
+                      <td className="font-medium">{row.actor}</td>
                       <td>
                         {ACTION_LABELS[row.action] ?? row.action}
                         <span className="session-tag mono">{row.action}</span>
                       </td>
-                      <td className="mono">{row.target}</td>
-                      <td>{row.detail || "—"}</td>
+                      <td className="mono text-xs text-muted-foreground">
+                        {row.target}
+                      </td>
+                      <td className="text-xs text-muted-foreground">
+                        {row.detail || "—"}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
