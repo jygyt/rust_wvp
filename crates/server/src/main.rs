@@ -18,6 +18,7 @@ mod sip;
 mod stream;
 mod talk;
 mod transcode;
+mod vendor_gw;
 use wvp_media as zlm;
 use wvp_storage as store;
 use auth::{account, authorize};
@@ -48,6 +49,7 @@ struct App {
     cascade: cascade::CascadePool,
     jt808: jt808_gw::Jt808Pool,
     onvif: onvif_gw::OnvifPool,
+    vendor: vendor_gw::VendorPool,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
     cluster: cluster::ClusterConfig,
@@ -109,6 +111,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         cascade: Default::default(),
         jt808: Default::default(),
         onvif: Default::default(),
+        vendor: Default::default(),
         talk: Default::default(),
         metrics,
         cluster: cluster::ClusterConfig::from_env(),
@@ -1124,6 +1127,39 @@ fn router(a: App) -> Router {
             "/api/v1/onvif/channels/{id}/replay",
             get(onvif_gw::list_replay),
         )
+        .route(
+            "/api/v1/vendor/gateways",
+            get(vendor_gw::list_gateways).post(vendor_gw::create_gateway),
+        )
+        .route(
+            "/api/v1/vendor/gateways/{id}/delete",
+            post(vendor_gw::delete_gateway),
+        )
+        .route(
+            "/api/v1/vendor/gateways/{id}/health",
+            get(vendor_gw::gateway_health),
+        )
+        .route(
+            "/api/v1/vendor/gateways/{id}/restart",
+            post(vendor_gw::restart_gateway),
+        )
+        .route(
+            "/api/v1/vendor/gateways/{id}/crash-test",
+            post(vendor_gw::crash_test_gateway),
+        )
+        .route(
+            "/api/v1/vendor/gateways/{id}/sync",
+            post(vendor_gw::sync_gateway),
+        )
+        .route("/api/v1/vendor/devices", get(vendor_gw::list_devices))
+        .route(
+            "/api/v1/vendor/channels/{id}/ptz",
+            post(vendor_gw::ptz_control),
+        )
+        .route(
+            "/api/v1/vendor/channels/{id}/playback",
+            post(vendor_gw::playback_start),
+        )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/channels", get(channels).post(add_channel))
@@ -1213,6 +1249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))
         .await;
     app.cascade.start_all(&app).await;
+    app.vendor.start_all(&app.db).await;
     if let Ok(addr_808) = std::env::var("WVP_JT808_LISTEN")
         && !addr_808.trim().is_empty()
     {

@@ -1073,6 +1073,10 @@ impl Pool {
                 self.start_onvif_for_owner(a, channel_id, profile, owner, account)
                     .await
             }
+            Some("vendor") => {
+                self.start_vendor_for_owner(a, channel_id, profile, owner, account)
+                    .await
+            }
             Some(_) => {
                 self.start_for_owner_pooled(
                     &a.db,
@@ -1438,6 +1442,128 @@ impl Pool {
             }
             pool.phase(&key, failure, None).await;
             app_c.onvif.stop_channel_live(&app_c, &key.0).await;
+            let mut all = pool.0.lock().await;
+            if all.get(&key).is_some_and(|s| s.stream == stream) {
+                all.remove(&key);
+            }
+        });
+        Ok(lease)
+    }
+    async fn start_vendor_for_owner(
+        &self,
+        a: &App,
+        channel_id: &str,
+        profile: Profile,
+        owner: &str,
+        account: &str,
+    ) -> Result<String, Code> {
+        if let Some(lease) = {
+            let mut all = self.0.lock().await;
+            let key = (channel_id.to_owned(), profile);
+            if let Some(src) = all.get_mut(&key) {
+                if !matches!(src.phase, "starting" | "ready") {
+                    return Err(Code::CONFLICT);
+                }
+                let lease = random();
+                src.viewers.insert(
+                    lease.clone(),
+                    Viewer {
+                        id: format!("{:016x}", rand::random::<u64>()),
+                        owner: owner.into(),
+                        account: account.into(),
+                        until: Instant::now() + TTL,
+                        tokens: Vec::new(),
+                        hls_grant: None,
+                        sessions: HashSet::new(),
+                    },
+                );
+                src.empty_since = None;
+                Some(lease)
+            } else {
+                None
+            }
+        } {
+            return Ok(lease);
+        }
+        let (stream, media) = a.vendor.ensure_stream_for_live(a, channel_id).await?;
+        let key = (channel_id.to_owned(), profile);
+        let lease = random();
+        {
+            let mut all = self.0.lock().await;
+            let mut viewers = HashMap::new();
+            viewers.insert(
+                lease.clone(),
+                Viewer {
+                    id: format!("{:016x}", rand::random::<u64>()),
+                    owner: owner.into(),
+                    account: account.into(),
+                    until: Instant::now() + TTL,
+                    tokens: Vec::new(),
+                    hls_grant: None,
+                    sessions: HashSet::new(),
+                },
+            );
+            all.insert(
+                key.clone(),
+                Source {
+                    media: Some(media.clone()),
+                    changed: None,
+                    stream: stream.clone(),
+                    ssrc: String::new(),
+                    phase: "starting",
+                    url: None,
+                    viewers,
+                    pinned: HashSet::new(),
+                    empty_since: None,
+                },
+            );
+        }
+        let pool = self.clone();
+        let app_c = a.clone();
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let mut next = start;
+            let mut ready = false;
+            let mut misses = 0;
+            let mut failure = "closing";
+            loop {
+                if pool.idle(&key).await {
+                    break;
+                }
+                let changed = pool
+                    .0
+                    .lock()
+                    .await
+                    .get_mut(&key)
+                    .and_then(|s| s.changed.take());
+                if changed.is_some() || Instant::now() >= next {
+                    if changed == Some(true) || media.online(&stream).await == Some(true) {
+                        misses = 0;
+                        if !ready {
+                            pool.phase(&key, "ready", Some(media.playback(&stream, "")))
+                                .await;
+                            ready = true;
+                        }
+                    } else {
+                        misses += 1;
+                        if (!ready && start.elapsed() >= Duration::from_secs(12))
+                            || (ready && misses >= 3)
+                        {
+                            failure = "media_timeout";
+                            break;
+                        }
+                    }
+                    next = Instant::now()
+                        + if ready {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_millis(250)
+                        };
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            pool.phase(&key, failure, None).await;
+            app_c.vendor.stop_channel_live(&app_c, &key.0).await;
             let mut all = pool.0.lock().await;
             if all.get(&key).is_some_and(|s| s.stream == stream) {
                 all.remove(&key);

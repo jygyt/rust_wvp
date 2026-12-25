@@ -474,3 +474,35 @@ CREATE TABLE IF NOT EXISTS onvif_profiles(
   encoding TEXT NOT NULL DEFAULT '',
   UNIQUE(onvif_device_id, profile_token)
 );
+CREATE TABLE IF NOT EXISTS vendor_gateways(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  vendor TEXT NOT NULL,
+  listen_addr TEXT NOT NULL DEFAULT '',
+  ehome_key TEXT NOT NULL DEFAULT '',
+  lib_path TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS vendor_devices(
+  id TEXT PRIMARY KEY,
+  gateway_id TEXT NOT NULL REFERENCES vendor_gateways(id) ON DELETE CASCADE,
+  device_code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  gb_device_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'online',
+  last_seen INTEGER,
+  UNIQUE(gateway_id, device_code)
+);
+CREATE TABLE IF NOT EXISTS vendor_channels(
+  id TEXT PRIMARY KEY,
+  vendor_device_id TEXT NOT NULL REFERENCES vendor_devices(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL UNIQUE REFERENCES channels(channel_id) ON DELETE CASCADE,
+  channel_no INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  stream_id TEXT NOT NULL UNIQUE,
+  online INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(vendor_device_id, channel_no)
+);

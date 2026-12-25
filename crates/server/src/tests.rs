@@ -5818,3 +5818,441 @@ async fn t20_onvif_discover_enroll_live_ptz_imaging_time_and_cascade() {
     soap_srv.abort();
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wvp_adapter_vendor_sdk::isup::{
+        CMD_ALARM_NOTIFY, CMD_CATALOG, CMD_KEEPALIVE, CMD_PLAYBACK_START, CMD_PTZ_CONTROL,
+        CMD_REGISTER, CMD_RESPONSE, IsupFrame, encode_frame, extract_frame,
+    };
+
+    // 1. Mock ZLM HTTP server tracking addStreamProxy
+    let zlm_proxy_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let zlm_flag = zlm_proxy_called.clone();
+    let zlm_app = axum::Router::new()
+        .route(
+            "/index/api/addStreamProxy",
+            axum::routing::post(move || {
+                let f = zlm_flag.clone();
+                async move {
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({"code": 0, "data": {"key": "__defaultVhost__/rtp/vendor"}}))
+                }
+            }),
+        )
+        .route(
+            "/index/api/delStreamProxy",
+            axum::routing::post(|| async { axum::Json(json!({"code": 0})) }),
+        )
+        .route(
+            "/index/api/getMediaList",
+            axum::routing::post(|| async { axum::Json(json!({"code": 0, "data": []})) }),
+        );
+    let zlm_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_addr = zlm_l.local_addr().unwrap();
+    let zlm_srv = tokio::spawn(async move {
+        let _ = axum::serve(zlm_l, zlm_app).await;
+    });
+
+    // Locate compiled wvp-vendor-worker binary
+    let bin_name = if cfg!(windows) {
+        "wvp-vendor-worker.exe"
+    } else {
+        "wvp-vendor-worker"
+    };
+    let worker_bin = [
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug").join(bin_name),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release").join(bin_name),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .expect("wvp-vendor-worker binary must exist; run `cargo test -p wvp-adapter-vendor-sdk` first");
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/vendor.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+    let media = zlm::Media::local(zlm_addr);
+    a.vendor.configure_for_test(worker_bin, media).await;
+
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Vendor-Admin-12345","setup":true})),
+    )
+    .await;
+    assert_eq!(lr.status(), 204);
+    let admin = lr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 2. Create Dahua SDK isolated gateway & verify secret masking
+    let cr = call(
+        &a,
+        "vendor/gateways",
+        &admin,
+        Some(json!({
+            "name": "大华厂区网关",
+            "vendor": "dahua_sdk",
+            "ehome_key": "super-secret-ehome-key",
+            "lib_path": "/nonexistent/libdhnetsdk.so"
+        })),
+    )
+    .await;
+    assert_eq!(cr.status(), 201);
+    let cv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cr.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    let dh_gw_id = cv["id"].as_str().unwrap().to_owned();
+    let pid1 = cv["worker_health"]["pid"].as_u64().unwrap();
+    assert_eq!(cv["has_ehome_key"], true);
+    assert!(!cv.to_string().contains("super-secret-ehome-key"));
+
+    let gl = call(&a, "vendor/gateways", &admin, None).await;
+    assert_eq!(gl.status(), 200);
+    let gl_str = String::from_utf8(
+        axum::body::to_bytes(gl.into_body(), 16384).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(!gl_str.contains("super-secret-ehome-key"));
+
+    // 3. Crash isolation & auto-restart in isolated worker subprocess
+    let ct = call(
+        &a,
+        &format!("vendor/gateways/{dh_gw_id}/crash-test"),
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(ct.status(), 200);
+    let ctv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ct.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ctv["isolated"], true);
+    assert_eq!(ctv["recovered"], true);
+    assert!(ctv["worker_health"]["restart_count"].as_u64().unwrap() >= 1);
+    assert_ne!(ctv["worker_health"]["pid"].as_u64(), Some(pid1));
+
+    // 4. Sync Dahua mock catalog into unified channels -> live -> PTZ -> playback
+    let sy = call(
+        &a,
+        &format!("vendor/gateways/{dh_gw_id}/sync"),
+        &admin,
+        Some(json!({"device_code": "DH-NVR-01", "name": "东门大华NVR"})),
+    )
+    .await;
+    assert_eq!(sy.status(), 200);
+    let syv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(sy.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    let gb_id = syv["devices"][0]["gb_device_id"].as_str().unwrap();
+    assert!(gb_id.starts_with("8300000000"));
+    let dh_ch_id = syv["devices"][0]["channels"][0]["channel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let live_res = call(
+        &a,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": dh_ch_id})),
+    )
+    .await;
+    assert_eq!(live_res.status(), 200);
+    assert!(zlm_proxy_called.load(std::sync::atomic::Ordering::SeqCst));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("vendor/channels/{dh_ch_id}/ptz"),
+            &admin,
+            Some(json!({"cmd": "left"})),
+        )
+        .await
+        .status(),
+        200
+    );
+    let pb = call(
+        &a,
+        &format!("vendor/channels/{dh_ch_id}/playback"),
+        &admin,
+        Some(json!({
+            "start_time": "2026-12-25T00:00:00",
+            "end_time": "2026-12-25T01:00:00"
+        })),
+    )
+    .await;
+    assert_eq!(pb.status(), 200);
+
+    // 5. Hikvision ISUP/EHome TCP gateway: bad key rejected, valid register/keepalive/catalog/alarm + RPC
+    let ic = call(
+        &a,
+        "vendor/gateways",
+        &admin,
+        Some(json!({
+            "name": "海康 ISUP 中心",
+            "vendor": "hikvision_isup",
+            "listen_addr": "127.0.0.1:0",
+            "ehome_key": "isup-key-ok"
+        })),
+    )
+    .await;
+    assert_eq!(ic.status(), 201);
+    let icv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ic.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    let isup_gw_id = icv["id"].as_str().unwrap().to_owned();
+    let isup_addr = icv["isup_listen_addr"].as_str().unwrap().to_owned();
+
+    let isup_dev = tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(&isup_addr).await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+
+        // Bad key rejected
+        let bad = encode_frame(&IsupFrame {
+            version: 5,
+            cmd: CMD_REGISTER,
+            seq: 1,
+            payload: json!({"device_code": "HK-DEV-01", "ehome_key": "wrong"}),
+        });
+        s.write_all(&bad).await.unwrap();
+        let n = s.read(&mut chunk).await.unwrap();
+        buf.extend_from_slice(&chunk[..n]);
+        let r1 = extract_frame(&mut buf).unwrap();
+        assert_eq!(r1.cmd, CMD_RESPONSE);
+        assert_eq!(r1.payload["ok"], false);
+        assert_eq!(r1.payload["code"], 401);
+
+        // Valid register
+        let reg = encode_frame(&IsupFrame {
+            version: 5,
+            cmd: CMD_REGISTER,
+            seq: 2,
+            payload: json!({"device_code": "HK-DEV-01", "ehome_key": "isup-key-ok", "model": "DS-2CD"}),
+        });
+        s.write_all(&reg).await.unwrap();
+        let n = s.read(&mut chunk).await.unwrap();
+        buf.extend_from_slice(&chunk[..n]);
+        assert_eq!(extract_frame(&mut buf).unwrap().payload["ok"], true);
+
+        // Keepalive + Catalog + Alarm
+        for frame in [
+            IsupFrame {
+                version: 5,
+                cmd: CMD_KEEPALIVE,
+                seq: 3,
+                payload: json!({"device_code": "HK-DEV-01"}),
+            },
+            IsupFrame {
+                version: 5,
+                cmd: CMD_CATALOG,
+                seq: 4,
+                payload: json!({
+                    "device_code": "HK-DEV-01",
+                    "channels": [{"channel_no": 1, "name": "海康大门", "online": true}]
+                }),
+            },
+            IsupFrame {
+                version: 5,
+                cmd: CMD_ALARM_NOTIFY,
+                seq: 5,
+                payload: json!({"device_code": "HK-DEV-01", "alarm_type": "motion"}),
+            },
+        ] {
+            s.write_all(&encode_frame(&frame)).await.unwrap();
+            let n = s.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            assert_eq!(extract_frame(&mut buf).unwrap().payload["ok"], true);
+        }
+
+        // Answer server-pushed PTZ and Playback commands
+        for _ in 0..2 {
+            let cmd = loop {
+                if let Some(f) = extract_frame(&mut buf) {
+                    break f;
+                }
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            assert!(matches!(cmd.cmd, CMD_PTZ_CONTROL | CMD_PLAYBACK_START));
+            let resp = encode_frame(&IsupFrame {
+                version: cmd.version,
+                cmd: CMD_RESPONSE,
+                seq: cmd.seq,
+                payload: json!({"ok": true}),
+            });
+            s.write_all(&resp).await.unwrap();
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let hl = call(&a, &format!("vendor/gateways/{isup_gw_id}/health"), &admin, None).await;
+    assert_eq!(hl.status(), 200);
+    let hlv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(hl.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hlv["isup_devices"].as_array().unwrap().len(), 1);
+    assert_eq!(hlv["alarms"].as_array().unwrap().len(), 1);
+
+    let isy = call(
+        &a,
+        &format!("vendor/gateways/{isup_gw_id}/sync"),
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(isy.status(), 200);
+    let isyv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(isy.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    let hk_ch_id = isyv["devices"][0]["channels"][0]["channel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ptz_r = call(
+        &a,
+        &format!("vendor/channels/{hk_ch_id}/ptz"),
+        &admin,
+        Some(json!({"cmd": "right"})),
+    )
+    .await;
+    assert_eq!(ptz_r.status(), 200);
+    let ptzv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ptz_r.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ptzv["via"], "isup_tcp");
+
+    let pb_r = call(
+        &a,
+        &format!("vendor/channels/{hk_ch_id}/playback"),
+        &admin,
+        Some(json!({"start_time": "2026-12-25T00:00:00", "end_time": "2026-12-25T00:30:00"})),
+    )
+    .await;
+    assert_eq!(pb_r.status(), 200);
+    let pbv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pb_r.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pbv["via"], "isup_tcp");
+    isup_dev.await.unwrap();
+
+    // 6. RBAC: restricted viewer cannot create gateway or PTZ-control vendor channel
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({
+                "name": "readonly_vendor",
+                "description": "仅查看",
+                "actions": ["device:list"],
+                "scopes": ["*"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({
+                "username": "v_guest",
+                "password": "Guest-Password-123",
+                "roles": ["readonly_vendor"]
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+    let glr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username": "v_guest", "password": "Guest-Password-123"})),
+    )
+    .await;
+    assert_eq!(glr.status(), 204);
+    let guest = glr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        call(
+            &a,
+            "vendor/gateways",
+            &guest,
+            Some(json!({"name": "bad", "vendor": "dahua_sdk"})),
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("vendor/channels/{dh_ch_id}/ptz"),
+            &guest,
+            Some(json!({"cmd": "left"})),
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // 7. Cleanup gateways & subprocesses
+    assert_eq!(
+        call(
+            &a,
+            &format!("vendor/gateways/{dh_gw_id}/delete"),
+            &admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        204
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("vendor/gateways/{isup_gw_id}/delete"),
+            &admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        204
+    );
+    zlm_srv.abort();
+}

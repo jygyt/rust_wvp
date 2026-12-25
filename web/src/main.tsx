@@ -15,6 +15,7 @@ import { MediaNodes } from "./media-nodes";
 import { Cascade } from "./cascade";
 import { Jt808Panel } from "./jt808";
 import { OnvifDiscoverDialog, OnvifPanel } from "./onvif-dialog";
+import { VendorSdkPanel } from "./vendor";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -375,7 +376,7 @@ function Devices({
   const canSip = permissions.includes("sip:configure");
   const canUsers = permissions.includes("user:manage");
   const [tab, view] = useState("overview"),
-    [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808" | "onvif">("gb28181"),
+    [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808" | "onvif" | "vendor">("gb28181"),
     [onvifOpen, setOnvifOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
@@ -800,6 +801,13 @@ function Devices({
                 >
                   ONVIF 摄像机
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={deviceProto === "vendor"}
+                  onClick={() => setDeviceProto("vendor")}
+                >
+                  厂商 SDK / ISUP
+                </button>
               </div>
               {canAdd && (
                 <Button
@@ -832,6 +840,17 @@ function Devices({
                   view("live");
                 }}
                 onOpenDiscover={() => setOnvifOpen(true)}
+                onChanged={() => void load()}
+              />
+            ) : deviceProto === "vendor" ? (
+              <VendorSdkPanel
+                canAdd={canAdd}
+                canPlay={canPlay}
+                channels={channels}
+                onPlay={(channel) => {
+                  choose(channel);
+                  view("live");
+                }}
                 onChanged={() => void load()}
               />
             ) : (

@@ -1971,3 +1971,7 @@ dialog.share-dialog {
   color: var(--muted);
   min-width: 44px;
 }
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
