@@ -110,9 +110,14 @@ import {
   Download,
   ChevronRight,
   Activity,
+  Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  ConfirmDialogHost,
+  confirmAction,
+} from "@/components/ui/confirm-dialog";
 
 type Me = {
   user: string | null;
@@ -523,7 +528,66 @@ function Devices({
     [shareOpen, setShareOpen] = useState(false),
     [shareChannelId, setShareChannelId] = useState<string | undefined>(
       undefined,
-    );
+    ),
+    [pwErr, setPwErr] = useState(""),
+    [pwBusy, setPwBusy] = useState(false);
+  const pwModal = useRef<HTMLDialogElement>(null);
+
+  async function deleteDeviceRow(d: Device) {
+    if (
+      !(await confirmAction({
+        title: `删除国标设备「${d.name}」`,
+        description: `编号 ${d.id} 及其全部同步通道、活跃观看与 SIP 密码配置将被一并清理。`,
+        confirmText: "确认删除",
+        destructive: true,
+      }))
+    )
+      return;
+    notice("");
+    try {
+      await api(`devices/${d.id}/delete`, {});
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(d.id);
+        return next;
+      });
+      if (diagDeviceId === d.id) setDiagDeviceId(null);
+      setFeedbackKind("success");
+      notice(`已删除国标设备「${d.name}」`);
+      await load();
+    } catch (e) {
+      setFeedbackKind("error");
+      notice((e as Error).message);
+    }
+  }
+
+  async function submitSelfPassword(form: HTMLFormElement) {
+    const fd = new FormData(form);
+    const current_password = String(fd.get("current_password") || "");
+    const new_password = String(fd.get("new_password") || "");
+    const confirm_password = String(fd.get("confirm_password") || "");
+    if (new_password.length < 12) {
+      setPwErr("新密码长度至少为 12 位。");
+      return;
+    }
+    if (new_password !== confirm_password) {
+      setPwErr("两次输入的新密码不一致。");
+      return;
+    }
+    setPwErr("");
+    setPwBusy(true);
+    try {
+      await api("me/password", { current_password, new_password });
+      form.reset();
+      pwModal.current?.close();
+      setFeedbackKind("success");
+      notice("登录密码已更新，下次登录请使用新密码。");
+    } catch (e) {
+      setPwErr((e as Error).message);
+    } finally {
+      setPwBusy(false);
+    }
+  }
 
   async function sync(id: string) {
     notice("");
@@ -915,6 +979,16 @@ function Devices({
       icon: Bot,
       run: () => setAiOpen(true),
     },
+    {
+      id: "change-password",
+      label: "修改当前账户密码",
+      hint: "账户安全 · 自助更新登录密码",
+      icon: KeyRound,
+      run: () => {
+        setPwErr("");
+        pwModal.current?.showModal();
+      },
+    },
   ];
 
   // Contextual right-side actions for PageHeader (strictly scoped to current view)
@@ -1058,6 +1132,18 @@ function Devices({
             <HelpCircle size={15} />
           </button>
           <Theme />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="修改当前账户密码"
+            title="修改登录密码"
+            onClick={() => {
+              setPwErr("");
+              pwModal.current?.showModal();
+            }}
+          >
+            <KeyRound size={14} />
+          </button>
           <button
             type="button"
             className="bar-user"
@@ -1206,6 +1292,7 @@ function Devices({
                 canUsers={canUsers}
                 canPlay={canPlay}
                 canAdd={canAdd}
+                canSip={canSip}
                 onDrillDevices={(filter) => {
                   setDeviceProto("gb28181");
                   setStatusFilter(filter);
@@ -1219,6 +1306,8 @@ function Devices({
                   view("live");
                 }}
                 onAddDevice={openAddDevice}
+                onOpenSip={() => setSipSignal((n) => n + 1)}
+                onOpenMedia={() => view("media")}
               />
             ) : tab === "audit" && canUsers ? (
               <AuditLogs />
@@ -1660,6 +1749,20 @@ function Devices({
                                         <FileText size={13} />
                                         详情与信令
                                       </Button>
+                                      {canAdd && (
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          aria-label={`删除设备 ${d.name}`}
+                                          title="删除设备"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void deleteDeviceRow(d);
+                                          }}
+                                        >
+                                          <Trash2 size={13} />
+                                        </Button>
+                                      )}
                                     </div>
                                   </td>
                                 </tr>
@@ -1819,8 +1922,75 @@ function Devices({
               </div>
             </form>
           </dialog>
+          <dialog ref={pwModal} aria-labelledby="pw-modal-title">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitSelfPassword(e.currentTarget);
+              }}
+            >
+              <div className="row">
+                <h1 id="pw-modal-title">修改登录密码</h1>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="关闭"
+                  onClick={() => pwModal.current?.close()}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <p>当前登录账户：{user}。新密码长度须为 12–128 位。</p>
+              <label>
+                当前密码
+                <Input
+                  name="current_password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                />
+              </label>
+              <label>
+                新密码（至少 12 位）
+                <Input
+                  name="new_password"
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={12}
+                  maxLength={128}
+                  required
+                />
+              </label>
+              <label>
+                确认新密码
+                <Input
+                  name="confirm_password"
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={12}
+                  maxLength={128}
+                  required
+                />
+              </label>
+              {pwErr && <p role="alert">{pwErr}</p>}
+              <div className="flex justify-end gap-2 mt-5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => pwModal.current?.close()}
+                >
+                  取消
+                </Button>
+                <Button type="submit" disabled={pwBusy}>
+                  {pwBusy ? "保存中…" : "确认修改"}
+                </Button>
+              </div>
+            </form>
+          </dialog>
         </main>
       </div>
+
+      <ConfirmDialogHost />
 
       <CommandPalette
         open={cmdkOpen}

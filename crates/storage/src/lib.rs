@@ -58,6 +58,10 @@ pub async fn ensure_column(
 }
 
 pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let _ = sqlx::query("PRAGMA foreign_keys = ON").execute(db).await;
+    let _ = sqlx::query("PRAGMA busy_timeout = 5000").execute(db).await;
+    let _ = sqlx::query("PRAGMA synchronous = NORMAL").execute(db).await;
+    let _ = sqlx::query("PRAGMA journal_mode = WAL").execute(db).await;
     sqlx::raw_sql(SCHEMA_SQL).execute(db).await?;
     for (table, col, def) in [
         ("devices", "manufacturer", "TEXT NOT NULL DEFAULT ''"),
@@ -324,6 +328,16 @@ mod tests {
             .await
             .unwrap();
         init_sqlite_schema(&pool).await.unwrap();
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(fk, 1);
+        assert_eq!(timeout, 5000);
         let store = Store(pool.clone());
         store.set("k1", "v1", Some(Duration::from_secs(60))).await.unwrap();
         assert_eq!(store.get("k1").await.unwrap().as_deref(), Some("v1"));
@@ -384,6 +398,16 @@ mod tests {
             .await
             .unwrap();
         init_sqlite_schema(&pool).await.unwrap();
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(fk, 1);
+        assert_eq!(timeout, 5000);
         let store = Store(pool.clone());
         let repo = SqliteRepo(pool.clone());
         conformance::run_session_conformance(&store).await;

@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
+import { useVisibleInterval } from "@/lib/use-interval";
 type AlarmRow = {
   id: string;
   device_id: string;
@@ -146,11 +147,8 @@ export function Alarms({
 
   useEffect(() => {
     void load();
-    const t = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 10000);
-    return () => clearInterval(t);
   }, [load]);
+  useVisibleInterval(() => void load(), 10000);
 
   const filtered = useMemo(() => {
     if (!rows) return null;

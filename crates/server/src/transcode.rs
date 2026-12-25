@@ -22,6 +22,8 @@ pub use wvp_core::transcode::*;
 
 struct RunningJob {
     job: TranscodeJob,
+    push_token: String,
+    last_error: Arc<Mutex<Option<String>>>,
     child: Option<Child>,
 }
 
@@ -76,7 +78,7 @@ impl FfmpegTranscodeWorker {
         &self,
         source_stream: &str,
         source_url: &str,
-        target_rtmp_url: &str,
+        target_rtmp_base: &str,
     ) -> Result<TranscodeJob, String> {
         let Some(bin) = &self.bin else {
             return Err("ffmpeg binary not found; set WVP_FFMPEG_BIN or install ffmpeg".into());
@@ -96,6 +98,10 @@ impl FfmpegTranscodeWorker {
         if jobs.len() >= self.max_jobs {
             return Err(format!("transcode worker pool at capacity ({})", self.max_jobs));
         }
+
+        let push_token = format!("{:032x}", rand::random::<u128>());
+        let sep = if target_rtmp_base.contains('?') { "&" } else { "?" };
+        let target_rtmp_url = format!("{target_rtmp_base}{sep}token={push_token}");
 
         let mut cmd = Command::new(bin);
         cmd.arg("-loglevel").arg("error");
@@ -122,14 +128,30 @@ impl FfmpegTranscodeWorker {
         if vcodec == "libx264" {
             cmd.args(["-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"]);
         }
-        cmd.args(["-c:a", "aac", "-ar", "44100", "-f", "flv", target_rtmp_url])
+        cmd.args(["-c:a", "aac", "-ar", "44100", "-f", "flv", &target_rtmp_url])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn ffmpeg transcode: {e}"))?;
+        let last_error = Arc::new(Mutex::new(None::<String>));
+        if let Some(stderr) = child.stderr.take() {
+            let err_slot = last_error.clone();
+            let stream_tag = output_stream.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let clean: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
+                    if !clean.is_empty() {
+                        tracing::warn!(stream = %stream_tag, ffmpeg_stderr = %clean, "ffmpeg_transcode_stderr");
+                        *err_slot.lock().await = Some(clean);
+                    }
+                }
+            });
+        }
         let job = TranscodeJob {
             job_id: output_stream.clone(),
             source_stream: source_stream.to_owned(),
@@ -140,10 +162,45 @@ impl FfmpegTranscodeWorker {
             output_stream,
             RunningJob {
                 job: job.clone(),
+                push_token,
+                last_error,
                 child: Some(child),
             },
         );
         Ok(job)
+    }
+
+    /// Returns `Some(true)` if `stream` has an active FFmpeg job and `supplied` matches its secret
+    /// push token, `Some(false)` if active but token mismatches/missing, or `None` if unmanaged.
+    pub async fn verify_push_token(&self, stream: &str, supplied: Option<&str>) -> Option<bool> {
+        use subtle::ConstantTimeEq;
+        let jobs = self.jobs.lock().await;
+        let rj = jobs.get(stream)?;
+        Some(supplied.is_some_and(|tok| bool::from(rj.push_token.as_bytes().ct_eq(tok.as_bytes()))))
+    }
+
+    pub async fn last_error(&self, job_id: &str) -> Option<String> {
+        let slot = self.jobs.lock().await.get(job_id).map(|rj| rj.last_error.clone())?;
+        slot.lock().await.clone()
+    }
+
+    #[cfg(test)]
+    pub async fn register_test_token(&self, stream: &str, push_token: &str) {
+        let mut jobs = self.jobs.lock().await;
+        jobs.insert(
+            stream.to_owned(),
+            RunningJob {
+                job: TranscodeJob {
+                    job_id: stream.to_owned(),
+                    source_stream: stream.strip_suffix("_h264").unwrap_or(stream).to_owned(),
+                    output_stream: stream.to_owned(),
+                    target_codec: Codec::H264,
+                },
+                push_token: push_token.to_owned(),
+                last_error: Arc::new(Mutex::new(None)),
+                child: None,
+            },
+        );
     }
 
     pub async fn is_job_alive(&self, job_id: &str) -> bool {
@@ -297,10 +354,10 @@ pub async fn start_live_transcode(
         .await?;
     let output_stream = format!("{stream}_h264");
     let source_url = media.local_stream_url(&stream);
-    let target_url = media.rtmp_push_url(&output_stream, &flv_tok);
+    let target_base = media.local_stream_url(&output_stream);
     let job = a
         .ffmpeg
-        .start_stream_transcode(&stream, &source_url, &target_url)
+        .start_stream_transcode(&stream, &source_url, &target_base)
         .await
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
 
@@ -311,6 +368,9 @@ pub async fn start_live_transcode(
             break;
         }
         if !a.ffmpeg.is_job_alive(&job.job_id).await {
+            if let Some(err_msg) = a.ffmpeg.last_error(&job.job_id).await {
+                tracing::warn!(stream = %job.output_stream, error = %err_msg, "ffmpeg_transcode_exited_early");
+            }
             return Err(Code::BAD_GATEWAY);
         }
         if tokio::time::Instant::now() >= deadline {

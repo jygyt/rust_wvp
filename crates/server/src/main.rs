@@ -55,6 +55,7 @@ struct App {
     vendor: vendor_gw::VendorPool,
     security: security::SecurityState,
     login_limiter: auth::LoginLimiter,
+    public_limiter: auth::PublicRateLimiter,
     events: events::EventBus,
     talk: talk::TalkPool,
     metrics: wvp_core::obs::Metrics,
@@ -150,6 +151,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         vendor: Default::default(),
         security: Default::default(),
         login_limiter: Default::default(),
+        public_limiter: Default::default(),
         events,
         talk: Default::default(),
         metrics,
@@ -922,6 +924,53 @@ async fn add(State(a): State<App>, h: HeaderMap, Json(d): Json<Device>) -> Resul
         Ok(Code::CREATED)
     }
 }
+async fn delete_device(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Code, Code> {
+    let actor = authorize(&a, &h, "device:add", &id).await?;
+    if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Code::BAD_REQUEST);
+    }
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM devices WHERE id=? AND source_type='gb28181'",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some(name) = existing else {
+        return Err(Code::NOT_FOUND);
+    };
+    let ch_ids: Vec<String> = sqlx::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
+        .bind(&id)
+        .fetch_all(&a.db)
+        .await
+        .unwrap_or_default();
+    for ch_id in &ch_ids {
+        a.live.evict_channel(ch_id).await;
+    }
+    let mut tx = a.db.begin().await.map_err(internal)?;
+    let _ = sqlx::query("DELETE FROM active_dialogs WHERE device_id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await;
+    let _ = sqlx::query("DELETE FROM channels WHERE device_id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await;
+    sqlx::query("DELETE FROM devices WHERE id=? AND source_type='gb28181'")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    a.presence.write().await.remove_device(&id);
+    a.settings.remove_device_password(&id).await;
+    audit::record(&a.db, &actor, "device.delete", &id, &name).await;
+    Ok(Code::NO_CONTENT)
+}
 async fn sip_logs(
     State(a): State<App>,
     h: HeaderMap,
@@ -1050,9 +1099,33 @@ async fn healthz(State(a): State<App>) -> Result<Json<Value>, Code> {
     })))
 }
 
+#[derive(Deserialize, Default)]
+struct MetricsQuery {
+    #[serde(default)]
+    token: String,
+}
+
 async fn prometheus_metrics(
     State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<MetricsQuery>,
 ) -> Result<axum::http::Response<axum::body::Body>, Code> {
+    if let Ok(expected) = std::env::var("WVP_METRICS_TOKEN")
+        && !expected.trim().is_empty()
+    {
+        use subtle::ConstantTimeEq;
+        let exp = expected.trim();
+        let bearer = h
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim);
+        let supplied = bearer.or_else(|| (!q.token.trim().is_empty()).then_some(q.token.trim()));
+        let ok = supplied.is_some_and(|tok| bool::from(exp.as_bytes().ct_eq(tok.as_bytes())));
+        if !ok {
+            return Err(Code::UNAUTHORIZED);
+        }
+    }
     let dev_ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM devices WHERE source_type='gb28181'")
             .fetch_all(&a.db)
@@ -1524,10 +1597,12 @@ fn router(a: App) -> Router {
         )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
+        .route("/api/v1/me/password", post(auth::change_my_password))
         .route("/api/v1/channels", get(channels).post(add_channel))
         .route("/api/v1/channels/tree", get(channels_tree))
         .route("/api/v1/devices/{id}/catalog", post(sync_catalog))
         .route("/api/v1/devices/{id}/config", post(update_device_config))
+        .route("/api/v1/devices/{id}/delete", post(delete_device))
         .route("/api/v1/devices/{id}/info", post(sync_info))
         .route("/api/v1/devices/{id}/subscribe", post(subscribe_catalog))
         .route("/api/v1/devices/batch-config", post(batch_device_config))
@@ -1629,6 +1704,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_url = if storage_cfg.database_url.starts_with("sqlite:") {
         storage_cfg.database_url.as_str()
     } else {
+        tracing::warn!(
+            configured_url = %storage_cfg.database_url,
+            "wvp-server runtime currently executes against SQLite; PostgreSQL schema/repo conformance is available via wvp-storage::PgStore/PgRepo"
+        );
+        eprintln!(
+            "WARNING: WVP_DATABASE_URL uses non-SQLite scheme; wvp-server runtime falls back to sqlite://data/wvp.db?mode=rwc"
+        );
         "sqlite://data/wvp.db?mode=rwc"
     };
     let app = init(db_url).await?;
@@ -1715,7 +1797,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_shutdown = app.clone();
     axum::serve(socket, router(app))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             eprintln!("Shutting down Rust WVP gracefully...");
             app_shutdown.vendor.shutdown_all().await;
             app_shutdown.ffmpeg.shutdown_all().await;
@@ -1723,6 +1805,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[cfg(test)]

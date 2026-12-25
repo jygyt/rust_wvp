@@ -210,8 +210,12 @@ pub struct PublicStart {
 
 pub async fn public_start(
     State(a): State<App>,
+    h: HeaderMap,
     Json(p): Json<PublicStart>,
 ) -> Result<Json<Value>, Code> {
+    a.public_limiter
+        .check(&auth::client_ip_from_headers(&h))
+        .await?;
     let share = lookup_active(&a.db, &p.token).await?;
     let owner = owner_for(&share.id);
     let lease = a
@@ -242,8 +246,12 @@ pub struct PublicLease {
 
 pub async fn public_renew(
     State(a): State<App>,
+    h: HeaderMap,
     Json(p): Json<PublicLease>,
 ) -> Result<Json<Value>, Code> {
+    a.public_limiter
+        .check(&auth::client_ip_from_headers(&h))
+        .await?;
     let share = lookup_active(&a.db, &p.token).await?;
     let owner = owner_for(&share.id);
     let res = a
@@ -262,8 +270,12 @@ pub struct PublicOffer {
 
 pub async fn public_offer(
     State(a): State<App>,
+    h: HeaderMap,
     Json(p): Json<PublicOffer>,
 ) -> Result<Json<Value>, Code> {
+    a.public_limiter
+        .check(&auth::client_ip_from_headers(&h))
+        .await?;
     let share = lookup_active(&a.db, &p.token).await?;
     let owner = owner_for(&share.id);
     let res = a

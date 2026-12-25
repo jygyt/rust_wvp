@@ -22,6 +22,8 @@ const DEFAULT_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default 
 
 struct Inner {
     record_root: PathBuf,
+    zlm_prefix: Option<String>,
+    tz_offset_min: i32,
     watermark_bytes: u64,
     active: HashMap<String, (String, Profile)>,
     last_cleanup: Option<i64>,
@@ -29,10 +31,37 @@ struct Inner {
     media_override: Option<Media>,
 }
 
+fn default_tz_offset_min() -> i32 {
+    if let Ok(raw) = std::env::var("WVP_TZ_OFFSET_MIN")
+        && let Ok(v) = raw.trim().parse::<i32>()
+    {
+        return v.clamp(-720, 840);
+    }
+    if let Ok(tz) = std::env::var("TZ") {
+        let low = tz.trim().to_ascii_lowercase();
+        if low == "utc" || low == "gmt" || low == "etc/utc" {
+            return 0;
+        }
+    }
+    480 // Default Asia/Shanghai (UTC+8)
+}
+
 impl Default for Inner {
     fn default() -> Self {
+        let record_root = std::env::var("WVP_RECORD_ROOT")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data/records"));
+        let zlm_prefix = std::env::var("WVP_ZLM_RECORD_PREFIX")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
         Self {
-            record_root: PathBuf::from("data/records"),
+            record_root,
+            zlm_prefix,
+            tz_offset_min: default_tz_offset_min(),
             watermark_bytes: DEFAULT_WATERMARK_BYTES,
             active: HashMap::new(),
             last_cleanup: None,
@@ -63,8 +92,9 @@ fn parse_hhmm(raw: &str) -> Option<u16> {
     }
 }
 
-fn current_utc_hhmm() -> u16 {
-    let sod = (now_epoch().rem_euclid(86_400)) as u16;
+pub fn current_local_hhmm(tz_offset_min: i32) -> u16 {
+    let shifted = now_epoch().saturating_add(i64::from(tz_offset_min) * 60);
+    let sod = shifted.rem_euclid(86_400) as u16;
     sod / 60
 }
 
@@ -102,6 +132,41 @@ fn path_within(root: &FsPath, candidate: &FsPath) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Resolves a ZLM-reported MP4 `file_path` safely inside `root`.
+/// Handles cross-container bind-mount path differences (e.g. ZLM reports
+/// `/opt/media/bin/www/record/...` while wvp-server mounts the volume at `/app/records`).
+pub fn resolve_record_path(
+    root: &FsPath,
+    raw_path: &str,
+    zlm_prefix: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(direct) = path_within(root, FsPath::new(raw_path)) {
+        return Some(direct);
+    }
+    let normalized = raw_path.replace('\\', "/");
+    let mut prefixes: Vec<&str> = Vec::with_capacity(4);
+    if let Some(p) = zlm_prefix
+        && !p.is_empty()
+    {
+        prefixes.push(p);
+    }
+    prefixes.push("/opt/media/bin/www/record");
+    prefixes.push("/opt/media/www/record");
+    for prefix in prefixes {
+        let p = prefix.trim_end_matches('/');
+        if let Some(rest) = normalized.strip_prefix(p) {
+            let rel = rest.trim_start_matches('/');
+            if !rel.is_empty() && !rel.contains("..") {
+                let candidate = root.join(rel);
+                if let Some(safe) = path_within(root, &candidate) {
+                    return Some(safe);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_range_header(raw: &str, total: u64) -> Option<(u64, u64)> {
@@ -159,12 +224,15 @@ impl CloudRecordPool {
         inner.media_override = Some(media);
     }
 
-    async fn resolve_media(&self) -> Option<Media> {
+    async fn resolve_media(&self, db: &SqlitePool) -> Option<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
                 return Some(m);
             }
+        }
+        if let Some(m) = crate::media_pool::default_media(db).await {
+            return Some(m);
         }
         Media::load().await
     }
@@ -266,9 +334,13 @@ impl CloudRecordPool {
         db: &SqlitePool,
         live: &crate::live::Pool,
     ) -> Value {
-        let now_hhmm = current_utc_hhmm();
+        let (tz_offset_min, zlm_prefix) = {
+            let inner = self.0.lock().await;
+            (inner.tz_offset_min, inner.zlm_prefix.clone())
+        };
+        let now_hhmm = current_local_hhmm(tz_offset_min);
         let now = now_epoch();
-        let media = self.resolve_media().await;
+        let media = self.resolve_media(db).await;
 
         let plans = sqlx::query(
             "SELECT channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes FROM record_plans",
@@ -373,7 +445,7 @@ impl CloudRecordPool {
 
         let mut deleted = 0u64;
         for (id, fpath) in to_delete {
-            if let Some(safe) = path_within(&root, FsPath::new(&fpath)) {
+            if let Some(safe) = resolve_record_path(&root, &fpath, zlm_prefix.as_deref()) {
                 let _ = tokio::fs::remove_file(safe).await;
             }
             if sqlx::query("DELETE FROM cloud_records WHERE id=?")
@@ -657,8 +729,11 @@ pub async fn serve_file(
         clean_name
     };
 
-    let root = a.cloud_record.0.lock().await.record_root.clone();
-    let local_safe = path_within(&root, FsPath::new(&file_path));
+    let (root, zlm_prefix) = {
+        let inner = a.cloud_record.0.lock().await;
+        (inner.record_root.clone(), inner.zlm_prefix.clone())
+    };
+    let local_safe = resolve_record_path(&root, &file_path, zlm_prefix.as_deref());
     if local_safe.is_none() && (storage_kind == "s3" || !object_key.is_empty()) {
         let range_val = h.get(header::RANGE).and_then(|v| v.to_str().ok());
         let (status_u16, content_range, bytes) =

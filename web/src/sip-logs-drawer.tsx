@@ -6,6 +6,7 @@ import { Gb2022Panel } from "@/gb2022-panel";
 import { Gb2022OpsPanel } from "@/gb2022-ops-panel";
 
 import { Select } from "@/components/ui/select";
+import { useVisibleInterval } from "@/lib/use-interval";
 export type DeviceInfoSummary = {
   id: string;
   name: string;
@@ -213,13 +214,7 @@ export function SipLogsDrawer({
     }
   }, [device?.id, load]);
 
-  useEffect(() => {
-    if (!device || !auto) return;
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [device, auto, load]);
+  useVisibleInterval(() => void load(), device && auto ? 3000 : null);
 
   const filtered = (entries ?? []).filter((e) => dir === "ALL" || e.dir === dir);
 

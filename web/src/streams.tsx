@@ -23,6 +23,8 @@ import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
+import { useVisibleInterval } from "@/lib/use-interval";
 type ProxyRow = {
   id: string;
   channel_id: string;
@@ -181,11 +183,8 @@ export function Streams({
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 10000);
-    return () => clearInterval(timer);
   }, [load]);
+  useVisibleInterval(() => void load(), 10000);
 
   const channelMap = useMemo(
     () => new Map(channels.map((c) => [c.id, c])),
@@ -315,7 +314,14 @@ export function Streams({
   }
 
   async function removeProxy(row: ProxyRow) {
-    if (!confirm(`确认删除拉流代理「${row.name}」？删除后将中断关联预览与录像。`))
+    if (
+      !(await confirmAction({
+        title: `删除拉流代理「${row.name}」`,
+        description: "删除后将中断关联预览与录像。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
+    )
       return;
     setError("");
     try {
@@ -420,7 +426,15 @@ export function Streams({
   }
 
   async function rotateSecret(id: string) {
-    if (!confirm("轮换密钥后旧推流地址将立即失效，确认继续？")) return;
+    if (
+      !(await confirmAction({
+        title: "轮换推流鉴权密钥",
+        description: "轮换密钥后旧推流地址将立即失效，推流端需更换新密钥重连。",
+        confirmText: "确认轮换",
+        destructive: true,
+      }))
+    )
+      return;
     setSecretErr("");
     setError("");
     try {
@@ -437,7 +451,15 @@ export function Streams({
   }
 
   async function removePush(row: PushRow) {
-    if (!confirm(`确认删除推流通道「${row.name}」？`)) return;
+    if (
+      !(await confirmAction({
+        title: `删除推流通道「${row.name}」`,
+        description: "删除后该推流地址将立即停止鉴权并断开关联观看。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
+    )
+      return;
     setError("");
     try {
       await streamApi(`streams/push/${row.id}/delete`, {});

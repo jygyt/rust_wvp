@@ -20,6 +20,8 @@ import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
+import { useVisibleInterval } from "@/lib/use-interval";
 type PlatformRow = {
   id: string;
   name: string;
@@ -184,11 +186,8 @@ export function Cascade({
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 8000);
-    return () => clearInterval(timer);
   }, [load]);
+  useVisibleInterval(() => void load(), 8000);
 
   const conflictCodes = useMemo(() => {
     const counts = new Map<string, number>();
@@ -376,7 +375,15 @@ export function Cascade({
   }
 
   async function removePlatform(p: PlatformRow) {
-    if (!confirm(`确认删除上级平台「${p.name}」？将注销并断开所有级联推流。`)) return;
+    if (
+      !(await confirmAction({
+        title: `删除上级平台「${p.name}」`,
+        description: "删除后将向该上级平台注销并立即断开所有级联推流。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
+    )
+      return;
     try {
       await cascadeApi(`cascade/platforms/${p.id}/delete`, {});
       setNotice(`已删除上级平台「${p.name}」`);

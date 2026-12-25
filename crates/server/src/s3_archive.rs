@@ -428,7 +428,8 @@ pub async fn sync_queue_and_cleanup(
         let attempts: i64 = row.get("attempts");
         let file_path: String = row.get("file_path");
 
-        let safe = path_within(record_root, FsPath::new(&file_path));
+        let safe = crate::cloud_record::resolve_record_path(record_root, &file_path, None)
+            .or_else(|| path_within(record_root, FsPath::new(&file_path)));
         let bytes = match safe {
             Some(ref p) => tokio::fs::read(p).await.map_err(|e| e.to_string()),
             None => Err("本地录像文件不存在或超出允许目录".into()),

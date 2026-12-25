@@ -44,10 +44,21 @@ impl Settings {
         tmp.persist(&self.path).map_err(internal)?;
         Ok(())
     }
+    pub async fn remove_device_password(&self, device_id: &str) {
+        let _guard = self.lock.lock().await;
+        let Ok(Some(mut cfg)) = self.read().await else {
+            return;
+        };
+        if cfg.passwords.remove(device_id).is_some() {
+            let _ = self.persist(&cfg);
+        }
+    }
 }
 #[derive(Deserialize)]
 pub struct Change {
     listen: SocketAddrV4,
+    #[serde(default)]
+    extern_ip: Option<String>,
     tcp: bool,
     platform_id: String,
     realm: String,
@@ -60,10 +71,26 @@ pub async fn get_config(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
     let running = a.presence.read().await.listening.is_some();
     Ok(Json(match a.settings.read().await? {
         Some(cfg) => {
-            json!({"listen":cfg.listen,"tcp":cfg.tcp,"platform_id":cfg.platform_id,"realm":cfg.realm,"configured":cfg.passwords.keys().collect::<Vec<_>>(),"running":running})
+            json!({
+                "listen": cfg.listen,
+                "extern_ip": cfg.extern_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                "tcp": cfg.tcp,
+                "platform_id": cfg.platform_id,
+                "realm": cfg.realm,
+                "configured": cfg.passwords.keys().collect::<Vec<_>>(),
+                "running": running
+            })
         }
         None => {
-            json!({"listen":"127.0.0.1:5060","tcp":false,"platform_id":"34020000002000000001","realm":"3402000000","configured":[],"running":running})
+            json!({
+                "listen": "127.0.0.1:5060",
+                "extern_ip": "",
+                "tcp": false,
+                "platform_id": "34020000002000000001",
+                "realm": "3402000000",
+                "configured": [],
+                "running": running
+            })
         }
     }))
 }
@@ -91,8 +118,16 @@ pub async fn save_config(
         }
         passwords.insert(id, password);
     }
+    let extern_ip = match change.extern_ip.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(
+            raw.parse::<std::net::Ipv4Addr>()
+                .map_err(|_| Code::BAD_REQUEST)?,
+        ),
+    };
     let cfg = Config {
         listen: change.listen,
+        extern_ip,
         platform_id: change.platform_id,
         realm: change.realm,
         tcp: change.tcp,
@@ -124,8 +159,11 @@ pub async fn save_config(
     };
     a.settings.persist(&cfg)?;
     let detail = format!(
-        "listen={} tcp={} configured={}",
+        "listen={} extern_ip={} tcp={} configured={}",
         cfg.listen,
+        cfg.extern_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "none".into()),
         cfg.tcp,
         cfg.passwords.len()
     );

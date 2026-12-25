@@ -3,6 +3,7 @@ import { HardDrive, RefreshCw, ShieldAlert, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 type SdCard = {
   slot: number;
   status: string;
@@ -196,13 +197,22 @@ export function Gb2022OpsPanel({
                     variant="outline"
                     disabled={!online || busy === "sd-manage"}
                     onClick={() => {
-                      if (window.confirm("确认格式化设备 1 号存储卡？此操作不可撤销。")) {
-                        void post(
-                          "sd-manage",
-                          { slot: 1, action: "format" },
-                          "已下发 1 号槽位格式化指令。",
-                        );
-                      }
+                      void (async () => {
+                        if (
+                          await confirmAction({
+                            title: "格式化设备 1 号存储卡",
+                            description: "存储卡内全部录像将被永久清空，此操作不可撤销。",
+                            confirmText: "确认格式化",
+                            destructive: true,
+                          })
+                        ) {
+                          void post(
+                            "sd-manage",
+                            { slot: 1, action: "format" },
+                            "已下发 1 号槽位格式化指令。",
+                          );
+                        }
+                      })();
                     }}
                   >
                     格式化槽位 1
@@ -224,17 +234,22 @@ export function Gb2022OpsPanel({
                       variant="outline"
                       disabled={!online || busy === "sd-manage"}
                       onClick={() => {
-                        if (
-                          window.confirm(
-                            `确认格式化槽位 ${c.slot}？存储卡内录像将被清空。`,
-                          )
-                        ) {
-                          void post(
-                            "sd-manage",
-                            { slot: c.slot, action: "format" },
-                            `已下发槽位 ${c.slot} 格式化指令。`,
-                          );
-                        }
+                        void (async () => {
+                          if (
+                            await confirmAction({
+                              title: `格式化槽位 ${c.slot} 存储卡`,
+                              description: "存储卡内录像将被永久清空，此操作不可撤销。",
+                              confirmText: "确认格式化",
+                              destructive: true,
+                            })
+                          ) {
+                            void post(
+                              "sd-manage",
+                              { slot: c.slot, action: "format" },
+                              `已下发槽位 ${c.slot} 格式化指令。`,
+                            );
+                          }
+                        })();
                       }}
                     >
                       格式化
@@ -276,18 +291,27 @@ export function Gb2022OpsPanel({
                   variant="outline"
                   disabled={!online || !fwVer.trim() || !fwUrl.trim() || busy === "upgrade"}
                   onClick={() => {
-                    if (window.confirm(`确认向设备下发固件 ${fwVer.trim()} 升级信令？`)) {
-                      void post(
-                        "upgrade",
-                        {
-                          firmware_version: fwVer.trim(),
-                          url: fwUrl.trim(),
-                          checksum: fwSum.trim(),
-                          manufacturer: "",
-                        },
-                        "已排队发送 DeviceUpgrade 升级指令。",
-                      );
-                    }
+                    void (async () => {
+                      if (
+                        await confirmAction({
+                          title: `下发固件 ${fwVer.trim()} 升级信令`,
+                          description: "设备升级期间可能重启并短暂离线，请确认固件包来源可靠。",
+                          confirmText: "确认升级",
+                          destructive: true,
+                        })
+                      ) {
+                        void post(
+                          "upgrade",
+                          {
+                            firmware_version: fwVer.trim(),
+                            url: fwUrl.trim(),
+                            checksum: fwSum.trim(),
+                            manufacturer: "",
+                          },
+                          "已排队发送 DeviceUpgrade 升级指令。",
+                        );
+                      }
+                    })();
                   }}
                 >
                   下发升级

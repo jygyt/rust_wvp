@@ -17,6 +17,8 @@ import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
+import { useVisibleInterval } from "@/lib/use-interval";
 type TerminalRow = {
   id: string;
   phone: string;
@@ -115,11 +117,8 @@ export function Jt808Panel({
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 10000);
-    return () => clearInterval(timer);
   }, [load]);
+  useVisibleInterval(() => void load(), 10000);
 
   const filtered = useMemo(() => {
     if (!rows) return null;
@@ -193,7 +192,15 @@ export function Jt808Panel({
   }
 
   async function remove(r: TerminalRow) {
-    if (!confirm(`确认删除车载部标终端「${r.name}」及其关联通道？`)) return;
+    if (
+      !(await confirmAction({
+        title: `删除车载部标终端「${r.name}」`,
+        description: "将同时移除该终端关联的所有虚拟国标通道。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
+    )
+      return;
     try {
       await jtApi(`jt808/terminals/${r.id}/delete`, {});
       setNotice(`已删除部标终端「${r.name}」`);

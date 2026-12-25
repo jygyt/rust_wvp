@@ -251,6 +251,18 @@ impl Pool {
         }
         count
     }
+    pub async fn evict_channel(&self, channel_id: &str) {
+        self.revoke_channel(channel_id).await;
+        let mut all = self.0.lock().await;
+        let keys: Vec<_> = all
+            .keys()
+            .filter(|(ch, _)| ch == channel_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            all.remove(&k);
+        }
+    }
     pub async fn stream_for_channel(&self, channel: &str) -> Option<(String, Media)> {
         let all = self.0.lock().await;
         all.iter()

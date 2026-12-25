@@ -43,6 +43,8 @@ fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddrV4,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extern_ip: Option<std::net::Ipv4Addr>,
     #[serde(default)]
     tcp: bool,
     #[serde(default = "default_true")]
@@ -55,10 +57,19 @@ fn digits(v: &str, n: usize) -> bool {
     v.len() == n && v.bytes().all(|b| b.is_ascii_digit())
 }
 impl Config {
+    fn advertise_addr(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(
+            self.extern_ip.unwrap_or(*self.listen.ip()),
+            self.listen.port(),
+        )
+    }
     fn validate(&self) -> std::io::Result<()> {
         if !digits(&self.platform_id, 20)
             || !digits(&self.realm, 10)
             || self.listen.port() == 0
+            || self
+                .extern_ip
+                .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
             || self.passwords.is_empty()
             || self
                 .passwords
@@ -114,6 +125,14 @@ pub struct Presence {
 impl Presence {
     pub fn listening_info(&self) -> Option<(String, bool)> {
         self.listening.map(|(a, tcp)| (a.to_string(), tcp))
+    }
+    pub fn remove_device(&mut self, id: &str) {
+        self.devices.remove(id);
+        self.sync.remove(id);
+        self.subscribed.remove(id);
+        self.alarm_subscribed.remove(id);
+        self.position_subscribed.remove(id);
+        self.traces.remove(id);
     }
     pub fn record_trace(
         &mut self,
@@ -381,7 +400,7 @@ impl Registrar {
                 sender,
                 cfg.platform_id.clone(),
                 cfg.realm.clone(),
-                cfg.listen.to_string(),
+                cfg.advertise_addr().to_string(),
             ));
         }
         Self {

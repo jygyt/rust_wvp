@@ -11,6 +11,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import type { Channel } from "./catalog";
 
 type Discovered = {
@@ -310,10 +311,26 @@ export function OnvifPanel({
   }, [load]);
 
   async function act(id: string, kind: "sync-time" | "reboot" | "delete") {
-    if (kind === "reboot" && !window.confirm("确认向该 ONVIF 摄像机发送重启指令？")) {
+    if (
+      kind === "reboot" &&
+      !(await confirmAction({
+        title: "重启 ONVIF 摄像机",
+        description: "设备重启期间将短暂离线并中断正在进行的预览或录像。",
+        confirmText: "确认重启",
+        destructive: true,
+      }))
+    ) {
       return;
     }
-    if (kind === "delete" && !window.confirm("确认移除该 ONVIF 摄像机及其映射通道？")) {
+    if (
+      kind === "delete" &&
+      !(await confirmAction({
+        title: "移除 ONVIF 摄像机",
+        description: "将同步删除该摄像机映射的虚拟国标通道。",
+        confirmText: "确认移除",
+        destructive: true,
+      }))
+    ) {
       return;
     }
     setBusy(`${id}:${kind}`);

@@ -22,13 +22,41 @@ use std::{
 use tokio::sync::Mutex;
 
 const LOGIN_RATE_LIMIT: usize = 5;
+const LOGIN_IP_RATE_LIMIT: usize = 30;
 const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+const PUBLIC_SHARE_RATE_LIMIT: usize = 60;
+const PUBLIC_SHARE_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+pub fn client_ip_from_headers(h: &HeaderMap) -> String {
+    if let Some(ip) = h
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+    {
+        return ip.to_owned();
+    }
+    if let Some(xff) = h
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+    {
+        return xff.to_owned();
+    }
+    "direct".to_owned()
+}
 
 #[derive(Default, Clone)]
 pub struct LoginLimiter(Arc<Mutex<HashMap<String, Vec<Instant>>>>);
 
 impl LoginLimiter {
     pub async fn check(&self, username: &str) -> Result<(), Code> {
+        self.check_with_ip(username, None).await
+    }
+
+    pub async fn check_with_ip(&self, username: &str, ip: Option<&str>) -> Result<(), Code> {
         let now = Instant::now();
         let mut map = self.0.lock().await;
         let entry = map.entry(username.to_owned()).or_default();
@@ -36,19 +64,54 @@ impl LoginLimiter {
         if entry.len() >= LOGIN_RATE_LIMIT {
             return Err(Code::TOO_MANY_REQUESTS);
         }
+        if let Some(addr) = ip.filter(|s| !s.is_empty() && *s != "direct") {
+            let ip_key = format!("ip:{addr}");
+            let ip_entry = map.entry(ip_key).or_default();
+            ip_entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
+            if ip_entry.len() >= LOGIN_IP_RATE_LIMIT {
+                return Err(Code::TOO_MANY_REQUESTS);
+            }
+        }
         Ok(())
     }
 
     pub async fn record_failure(&self, username: &str) {
+        self.record_failure_with_ip(username, None).await;
+    }
+
+    pub async fn record_failure_with_ip(&self, username: &str, ip: Option<&str>) {
         let now = Instant::now();
         let mut map = self.0.lock().await;
         let entry = map.entry(username.to_owned()).or_default();
         entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
         entry.push(now);
+        if let Some(addr) = ip.filter(|s| !s.is_empty() && *s != "direct") {
+            let ip_key = format!("ip:{addr}");
+            let ip_entry = map.entry(ip_key).or_default();
+            ip_entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
+            ip_entry.push(now);
+        }
     }
 
     pub async fn clear(&self, username: &str) {
         self.0.lock().await.remove(username);
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct PublicRateLimiter(Arc<Mutex<HashMap<String, Vec<Instant>>>>);
+
+impl PublicRateLimiter {
+    pub async fn check(&self, key: &str) -> Result<(), Code> {
+        let now = Instant::now();
+        let mut map = self.0.lock().await;
+        let entry = map.entry(key.to_owned()).or_default();
+        entry.retain(|&ts| now.duration_since(ts) < PUBLIC_SHARE_RATE_WINDOW);
+        if entry.len() >= PUBLIC_SHARE_RATE_LIMIT {
+            return Err(Code::TOO_MANY_REQUESTS);
+        }
+        entry.push(now);
+        Ok(())
     }
 }
 
@@ -440,8 +503,10 @@ pub struct Login {
 
 pub async fn login(
     State(a): State<App>,
+    h: HeaderMap,
     Json(p): Json<Login>,
 ) -> Result<([(header::HeaderName, String); 1], Code), Code> {
+    let client_ip = client_ip_from_headers(&h);
     let username = p
         .username
         .as_deref()
@@ -500,7 +565,7 @@ pub async fn login(
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     } else {
-        a.login_limiter.check(&username).await?;
+        a.login_limiter.check_with_ip(&username, Some(&client_ip)).await?;
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
                 .bind(&username)
@@ -508,12 +573,12 @@ pub async fn login(
                 .await
                 .map_err(internal)?;
         let Some((saved, disabled)) = row else {
-            a.login_limiter.record_failure(&username).await;
+            a.login_limiter.record_failure_with_ip(&username, Some(&client_ip)).await;
             return Err(Code::UNAUTHORIZED);
         };
         if let Err(code) = verify_and_upgrade_password(&a.db, &username, p.password, saved).await {
             if code == Code::UNAUTHORIZED {
-                a.login_limiter.record_failure(&username).await;
+                a.login_limiter.record_failure_with_ip(&username, Some(&client_ip)).await;
             }
             return Err(code);
         }
@@ -548,6 +613,54 @@ pub async fn login(
         )],
         Code::NO_CONTENT,
     ))
+}
+
+#[derive(Deserialize)]
+pub struct SelfPasswordChange {
+    current_password: String,
+    new_password: String,
+}
+
+pub async fn change_my_password(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<SelfPasswordChange>,
+) -> Result<Code, Code> {
+    let username = account(&a, &h).await?;
+    if p.current_password == p.new_password {
+        return Err(Code::BAD_REQUEST);
+    }
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
+            .bind(&username)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?;
+    let Some((saved, disabled)) = row else {
+        return Err(Code::UNAUTHORIZED);
+    };
+    if disabled != 0 {
+        return Err(Code::FORBIDDEN);
+    }
+    let ok = verify_password(p.current_password, saved).await.is_ok();
+    if !ok {
+        return Err(Code::UNAUTHORIZED);
+    }
+    let new_hash = hash_password(p.new_password).await?;
+    sqlx::query("UPDATE users SET hash=? WHERE username=?")
+        .bind(&new_hash)
+        .bind(&username)
+        .execute(&a.db)
+        .await
+        .map_err(internal)?;
+    if username == "admin" {
+        let _ = sqlx::query("UPDATE admins SET hash=? WHERE id=1")
+            .bind(&new_hash)
+            .execute(&a.db)
+            .await;
+    }
+    crate::audit::record(&a.db, &username, "auth.password.change", &username, "self").await;
+    Ok(Code::NO_CONTENT)
 }
 
 async fn validate_scopes(db: &SqlitePool, scopes: &[String]) -> Result<Vec<String>, Code> {

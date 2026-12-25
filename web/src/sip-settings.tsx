@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Settings2, X } from "lucide-react";
+import { Check, Copy, Settings2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 import { Select } from "@/components/ui/select";
 type Config = {
   listen: string;
+  extern_ip?: string;
   tcp: boolean;
   realm: string;
   platform_id: string;
@@ -56,7 +57,8 @@ export function SipSettings({
   const [config, set] = useState<Config>(),
     [busy, wait] = useState(false),
     [message, say] = useState(""),
-    [error, fail] = useState("");
+    [error, fail] = useState(""),
+    [copiedParams, setCopiedParams] = useState(false);
   useEffect(() => {
     if (openSignal > 0) void open();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -90,6 +92,7 @@ export function SipSettings({
     try {
       const result = await request<{ restart: boolean }>({
         listen: data.get("listen"),
+        extern_ip: String(data.get("extern_ip") || "").trim(),
         platform_id: data.get("platform"),
         realm: data.get("realm"),
         tcp: data.has("tcp"),
@@ -110,6 +113,25 @@ export function SipSettings({
       fail((e as Error).message);
     } finally {
       wait(false);
+    }
+  }
+  async function copyCameraParams() {
+    if (!config) return;
+    const [bindHost, bindPort = "5060"] = config.listen.split(":");
+    const host = (config.extern_ip || "").trim() || bindHost;
+    const text = [
+      `SIP 服务器 ID: ${config.platform_id}`,
+      `SIP 服务器域: ${config.realm}`,
+      `SIP 服务器地址: ${host}`,
+      `SIP 服务器端口: ${bindPort}`,
+      `传输协议: ${config.tcp ? "UDP / TCP" : "UDP"}`,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedParams(true);
+      window.setTimeout(() => setCopiedParams(false), 1800);
+    } catch {
+      fail("复制失败，请手动复制配置参数。");
     }
   }
   return (
@@ -143,20 +165,41 @@ export function SipSettings({
               void save(e.currentTarget);
             }}
           >
-            <p>
-              {config.running
-                ? "监听中 · 修改后需要重启服务"
-                : "尚未监听 · 首次保存将启动监听"}
-            </p>
-            <label>
-              本机 IPv4 地址和端口
-              <Input
-                name="listen"
-                required
-                defaultValue={config.listen}
-                placeholder="192.168.1.10:5060"
-              />
-            </label>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <p className="m-0!">
+                {config.running
+                  ? "监听中 · 修改监听地址后需重启服务"
+                  : "尚未监听 · 首次保存设备密码后自动启动"}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void copyCameraParams()}
+              >
+                {copiedParams ? <Check size={13} /> : <Copy size={13} />}
+                {copiedParams ? "已复制对接参数" : "复制摄像机对接参数"}
+              </Button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label>
+                本机监听 IPv4:端口
+                <Input
+                  name="listen"
+                  required
+                  defaultValue={config.listen}
+                  placeholder="192.168.1.10:5060"
+                />
+              </label>
+              <label>
+                公网 / NAT 宣告 IPv4（可选）
+                <Input
+                  name="extern_ip"
+                  defaultValue={config.extern_ip ?? ""}
+                  placeholder="云主机 NAT 填公网 EIP，直连留空"
+                />
+              </label>
+            </div>
             <div className="flex gap-4 flex-wrap">
               <label className="grow">
                 平台编号

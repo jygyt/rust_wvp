@@ -232,6 +232,16 @@ pub async fn publish(
             });
         }
         if event.stream.starts_with("wvp_") {
+            if event.stream.ends_with("_h264") {
+                let supplied = param(&event.params, "token");
+                if let Some(token_ok) = a.ffmpeg.verify_push_token(&event.stream, supplied).await {
+                    return Ok(if token_ok {
+                        Json(json!({"code":0,"msg":"success"}))
+                    } else {
+                        Json(json!({"code":401,"msg":"unauthorized"}))
+                    });
+                }
+            }
             let base = event.stream.strip_suffix("_h264").unwrap_or(&event.stream);
             let allowed = a.live.has_stream(&event.stream).await || a.live.has_stream(base).await;
             return Ok(if allowed {

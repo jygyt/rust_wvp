@@ -3,6 +3,7 @@ import { KeyRound, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Banner, TableSkeleton } from "@/components/ui/primitives";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 
 type CertInfo = {
   id: string;
@@ -104,7 +105,12 @@ export function SecurityPanel({
   async function initCa() {
     if (
       st?.root_ca &&
-      !window.confirm("重新生成 SM2 根证书会吊销当前根证书与平台证书，是否继续？")
+      !(await confirmAction({
+        title: "重新生成 SM2 根证书",
+        description: "该操作会吊销当前根证书与平台证书，已签发设备的双向鉴权需重新签发。",
+        confirmText: "确认重新生成",
+        destructive: true,
+      }))
     ) {
       return;
     }

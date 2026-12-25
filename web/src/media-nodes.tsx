@@ -20,6 +20,8 @@ import { Input } from "@/components/ui/input";
 import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
+import { useVisibleInterval } from "@/lib/use-interval";
 type ZoneKey = "lan" | "wan" | "vpn" | "gatekeeper";
 
 type NodeRoute = {
@@ -179,11 +181,8 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 10000);
-    return () => clearInterval(timer);
   }, [load]);
+  useVisibleInterval(() => void load(), 10000);
 
   const stats = useMemo(() => {
     const list = nodes ?? [];
@@ -379,9 +378,11 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
 
   async function applyBaseline(node: MediaNodeRow) {
     if (
-      !confirm(
-        `确认向节点「${node.name}」下发 ZLM 基线参数（首帧等待、RTP 端口段${node.hook_base_url ? "与 Hook 回调地址" : ""}）？`,
-      )
+      !(await confirmAction({
+        title: `下发 ZLM 基线参数至「${node.name}」`,
+        description: `将通过 setServerConfig 更新首帧等待、RTP 端口段${node.hook_base_url ? "与 Hook 回调地址" : ""}配置。`,
+        confirmText: "确认下发",
+      }))
     )
       return;
     setBusy(true);
@@ -403,9 +404,12 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
 
   async function removeNode(node: MediaNodeRow) {
     if (
-      !confirm(
-        `确认删除媒体节点「${node.name}」？节点上的活跃会话将被立即回收。`,
-      )
+      !(await confirmAction({
+        title: `删除媒体节点「${node.name}」`,
+        description: "该节点上正在播放的活跃会话将被立即回收断开。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
     )
       return;
     setError("");

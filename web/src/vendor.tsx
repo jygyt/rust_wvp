@@ -15,6 +15,7 @@ import { Banner, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 type WorkerHealth = {
   vendor: string;
   lib_path: string;
@@ -164,7 +165,12 @@ export function VendorSdkPanel({
   ) {
     if (
       kind === "delete" &&
-      !window.confirm("确认删除该网关及其映射的虚拟国标设备与通道？")
+      !(await confirmAction({
+        title: "删除厂商 SDK / ISUP 网关",
+        description: "将同步移除该网关映射的虚拟国标设备与通道。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
     ) {
       return;
     }

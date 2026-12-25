@@ -50,6 +50,12 @@ type OverviewData = {
     alert: boolean;
     record_count: number;
   };
+  media_nodes?: {
+    total: number;
+    online: number;
+    degraded: number;
+    offline: number;
+  };
   sip: {
     running: boolean;
     listen: string | null;
@@ -74,20 +80,26 @@ export function Overview({
   canUsers,
   canPlay,
   canAdd,
+  canSip,
   onDrillDevices,
   onOpenSipLogs,
   onOpenAudit,
   onOpenLive,
   onAddDevice,
+  onOpenSip,
+  onOpenMedia,
 }: {
   canUsers: boolean;
   canPlay: boolean;
   canAdd: boolean;
+  canSip: boolean;
   onDrillDevices: (filter: string) => void;
   onOpenSipLogs: (device: { id: string; name: string }) => void;
   onOpenAudit: () => void;
   onOpenLive: () => void;
   onAddDevice: () => void;
+  onOpenSip: () => void;
+  onOpenMedia: () => void;
 }) {
   const [data, setData] = useState<OverviewData>();
   const [error, setError] = useState("");
@@ -155,6 +167,94 @@ export function Overview({
           云端录像磁盘水位告警：当前占用 {data.storage.usage_percent}%（共{" "}
           {data.storage.record_count} 个录像文件），请检查保留策略或触发清理。
         </Banner>
+      )}
+
+      {data && (dev?.online ?? 0) === 0 && (
+        <section className="panel ov-panel onboarding-card" aria-label="快速接入引导">
+          <div className="ov-head">
+            <div>
+              <h2>快速接入引导（4 步完成首台国标设备上线）</h2>
+              <small>按顺序完成以下检查项即可在实时监控中预览 H.264 / H.265 视频流</small>
+            </div>
+            <span className="mono text-xs text-muted-foreground">
+              已完成{" "}
+              {[
+                (data.media_nodes?.online ?? 0) > 0,
+                (dev?.total ?? 0) > 0,
+                data.sip.running,
+                (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0,
+              ].filter(Boolean).length}{" "}
+              / 4
+            </span>
+          </div>
+          <div className="onboarding-steps">
+            {[
+              {
+                done: (data.media_nodes?.online ?? 0) > 0,
+                title: "1. 媒体节点（ZLMediaKit）在线",
+                desc:
+                  (data.media_nodes?.online ?? 0) > 0
+                    ? `已有 ${data.media_nodes?.online} 台媒体节点在线就绪`
+                    : "需至少配置 1 台可达的 ZLMediaKit 媒体节点",
+                actionLabel: "查看媒体节点",
+                onAction: onOpenMedia,
+                showAction: true,
+              },
+              {
+                done: (dev?.total ?? 0) > 0,
+                title: "2. 登记首台 GB/T 28181 设备",
+                desc:
+                  (dev?.total ?? 0) > 0
+                    ? `已登记 ${dev?.total} 台设备档案`
+                    : "录入 20 位国标设备编号与名称",
+                actionLabel: "登记设备",
+                onAction: onAddDevice,
+                showAction: canAdd,
+              },
+              {
+                done: data.sip.running,
+                title: "3. 配置 SIP 监听与设备接入密码",
+                desc: data.sip.running
+                  ? `SIP 正在监听 ${data.sip.listen ?? "5060"}`
+                  : "在 SIP 设置中为设备填入独立密码以启用 5060 端口监听",
+                actionLabel: "打开 SIP 设置",
+                onAction: onOpenSip,
+                showAction: canSip,
+              },
+              {
+                done: (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0,
+                title: "4. 摄像机注册上线并预览画面",
+                desc: "将 SIP 参数填入摄像机后自动同步目录，即可打开实时监控",
+                actionLabel: "前往实时监控",
+                onAction: onOpenLive,
+                showAction: canPlay,
+              },
+            ].map((step) => (
+              <div
+                key={step.title}
+                className={"onboarding-step" + (step.done ? " done" : "")}
+              >
+                <span className="onboarding-dot" aria-hidden="true">
+                  {step.done ? <CircleCheck size={16} /> : <span />}
+                </span>
+                <div className="onboarding-copy">
+                  <strong>{step.title}</strong>
+                  <small>{step.desc}</small>
+                </div>
+                {step.showAction && !step.done && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={step.onAction}
+                  >
+                    {step.actionLabel}
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       <section className="panel ov-panel" aria-labelledby="ov-issues-title">

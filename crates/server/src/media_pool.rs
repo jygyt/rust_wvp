@@ -180,6 +180,15 @@ pub(crate) async fn load_all_nodes(db: &SqlitePool) -> Result<Vec<NodeRow>, sqlx
     Ok(rows.into_iter().map(map_node).collect())
 }
 
+pub(crate) async fn default_media(db: &SqlitePool) -> Option<Media> {
+    let nodes = load_all_nodes(db).await.ok()?;
+    let picked = nodes
+        .iter()
+        .find(|n| n.enabled && n.status == "online")
+        .or_else(|| nodes.iter().find(|n| n.enabled))?;
+    build_base_media(picked)
+}
+
 async fn load_node(db: &SqlitePool, id: &str) -> Result<Option<NodeRow>, sqlx::Error> {
     let row = sqlx::query("SELECT * FROM media_nodes WHERE id=?")
         .bind(id)

@@ -7100,3 +7100,228 @@ async fn wave3_ai_multi_turn_device_diagnosis_rbac_and_healthz() {
         403
     );
 }
+
+#[tokio::test]
+async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("wvp.db").display()
+    ))
+    .await
+    .unwrap();
+    let sip_path = dir.path().join("sip.json");
+    app.settings = Arc::new(sip::settings::Settings::new(sip_path.clone()));
+
+    // 1. Setup admin & login
+    let res = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    let cookie = res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 2. Self-service password change: wrong current password -> 401; same password -> 400; valid -> 204
+    assert_eq!(
+        call(
+            &app,
+            "me/password",
+            &cookie,
+            Some(json!({"current_password":"WrongPassword1234","new_password":"NewAdminPass5678"})),
+        )
+        .await
+        .status(),
+        401
+    );
+    assert_eq!(
+        call(
+            &app,
+            "me/password",
+            &cookie,
+            Some(json!({"current_password":"AdminPassword1234","new_password":"AdminPassword1234"})),
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        call(
+            &app,
+            "me/password",
+            &cookie,
+            Some(json!({"current_password":"AdminPassword1234","new_password":"NewAdminPass5678"})),
+        )
+        .await
+        .status(),
+        204
+    );
+
+    // Old password now fails; new password succeeds
+    assert_eq!(
+        call(
+            &app,
+            "login",
+            "",
+            Some(json!({"username":"admin","password":"AdminPassword1234"})),
+        )
+        .await
+        .status(),
+        401
+    );
+    assert_eq!(
+        call(
+            &app,
+            "login",
+            "",
+            Some(json!({"username":"admin","password":"NewAdminPass5678"})),
+        )
+        .await
+        .status(),
+        204
+    );
+
+    // 3. Add GB28181 device + manual channel, save SIP config with extern_ip, rename, then delete device cleanly
+    let dev_id = "34020000001320000099";
+    assert_eq!(
+        call(
+            &app,
+            "devices",
+            &cookie,
+            Some(json!({"id": dev_id, "name": "东门球机"})),
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        call(
+            &app,
+            "channels",
+            &cookie,
+            Some(json!({"device_id": dev_id, "code": "34020000001310000099", "name": "东门主通道"})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = sock.local_addr().unwrap();
+    drop(sock);
+    assert_eq!(
+        call(
+            &app,
+            "sip/config",
+            &cookie,
+            Some(json!({
+                "listen": listen_addr,
+                "extern_ip": "203.0.113.42",
+                "tcp": false,
+                "platform_id": "34020000002000000001",
+                "realm": "3402000000",
+                "passwords": { dev_id: "SipSecretPass123" }
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    let sip_cfg_res = call(&app, "sip/config", &cookie, None).await;
+    assert_eq!(sip_cfg_res.status(), 200);
+    let sip_cfg_bytes = axum::body::to_bytes(sip_cfg_res.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let sip_cfg_json: Value = serde_json::from_slice(&sip_cfg_bytes).unwrap();
+    assert_eq!(sip_cfg_json["extern_ip"], "203.0.113.42");
+
+    assert_eq!(
+        call(
+            &app,
+            &format!("devices/{dev_id}/config"),
+            &cookie,
+            Some(json!({"name": "东门球机-已更名"})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(&app, &format!("devices/{dev_id}/delete"), &cookie, Some(json!({})))
+            .await
+            .status(),
+        204
+    );
+    let left_devs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id=?")
+        .bind(dev_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let left_chs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+        .bind(dev_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(left_devs, 0);
+    assert_eq!(left_chs, 0);
+    let sip_disk = std::fs::read_to_string(&sip_path).unwrap();
+    assert!(!sip_disk.contains(dev_id));
+
+    // 4. Cloud record cross-container ZLM prefix mapping & traversal protection
+    let rec_root = dir.path().join("records");
+    let sub = rec_root.join("rtp").join("wvp_test");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mp4 = sub.join("clip.mp4");
+    std::fs::write(&mp4, b"ftypmp42").unwrap();
+    assert!(
+        crate::cloud_record::resolve_record_path(
+            &rec_root,
+            "/opt/media/bin/www/record/rtp/wvp_test/clip.mp4",
+            None,
+        )
+        .is_some()
+    );
+    assert!(
+        crate::cloud_record::resolve_record_path(
+            &rec_root,
+            "/opt/media/bin/www/record/../../wvp.db",
+            None,
+        )
+        .is_none()
+    );
+
+    // 5. FFmpeg push token verification for *_h264 streams
+    app.ffmpeg
+        .register_test_token("wvp_demo_h264", "secret_push_tok_123456")
+        .await;
+    assert_eq!(
+        app.ffmpeg
+            .verify_push_token("wvp_demo_h264", Some("secret_push_tok_123456"))
+            .await,
+        Some(true)
+    );
+    assert_eq!(
+        app.ffmpeg
+            .verify_push_token("wvp_demo_h264", Some("wrong_tok"))
+            .await,
+        Some(false)
+    );
+    assert_eq!(
+        app.ffmpeg.verify_push_token("wvp_demo_h264", None).await,
+        Some(false)
+    );
+
+    // 6. Public share rate limiter blocks excessive requests with 429
+    let limiter = auth::PublicRateLimiter::default();
+    for _ in 0..60 {
+        assert!(limiter.check("203.0.113.10").await.is_ok());
+    }
+    assert_eq!(limiter.check("203.0.113.10").await, Err(Code::TOO_MANY_REQUESTS));
+}
