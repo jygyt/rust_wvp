@@ -804,7 +804,7 @@ export function Live({
         {sidebar && (
           <aside>
             <label>
-              <Search />
+              <Search size={15} />
               <Input
                 placeholder="搜索设备或通道"
                 value={q}
