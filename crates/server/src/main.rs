@@ -1,3 +1,4 @@
+mod alarm;
 mod audit;
 mod auth;
 mod cloud_record;
@@ -34,6 +35,7 @@ struct App {
     record: record::RecordPool,
     cloud_record: cloud_record::CloudRecordPool,
     streams: stream::StreamPool,
+    alarms: alarm::AlarmPool,
     talk: talk::TalkPool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
@@ -110,15 +112,23 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         (Ok(k), Ok(n)) if k.len() >= 32 && !n.is_empty() => Some((k, n)),
         _ => None,
     };
+    let alarms = alarm::AlarmPool::default();
+    let live = live::Pool::default();
+    let presence = sip::Shared::default();
+    presence
+        .write()
+        .await
+        .attach_alarm_ctx(alarms.clone(), live.clone());
     let app = App {
         db,
         auth,
-        presence: Default::default(),
+        presence,
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
-        live: Default::default(),
+        live,
         record: Default::default(),
         cloud_record: Default::default(),
         streams: Default::default(),
+        alarms,
         talk: Default::default(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
@@ -173,6 +183,8 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
                     "transport": state.transport(&id),
                     "sync": state.sync_status(&id),
                     "subscribed": state.is_subscribed(&id),
+                    "alarm_subscribed": state.is_alarm_subscribed(&id),
+                    "position_subscribed": state.is_position_subscribed(&id),
                     "manufacturer": r.get::<String, _>("manufacturer"),
                     "model": r.get::<String, _>("model"),
                     "firmware": r.get::<String, _>("firmware"),
@@ -712,6 +724,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     };
 
     let storage = a.cloud_record.storage_summary(&a.db).await;
+    let alarms_pending = alarm::count_pending(&a.db, vis_all, &vis_ch).await;
     Ok(Json(json!({
         "devices": {
             "total": devices.len(),
@@ -730,6 +743,9 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         "live": live_summary,
         "shares": {
             "active": active_shares,
+        },
+        "alarms": {
+            "pending": alarms_pending,
         },
         "storage": storage,
         "sip": {
@@ -884,6 +900,24 @@ fn router(a: App) -> Router {
             post(stream::delete_push),
         )
         .route("/api/v1/streams/reconcile", post(stream::reconcile))
+        .route(
+            "/api/v1/devices/{id}/subscribe-alarm",
+            post(alarm::subscribe_alarm),
+        )
+        .route(
+            "/api/v1/devices/{id}/subscribe-position",
+            post(alarm::subscribe_position),
+        )
+        .route("/api/v1/alarms", get(alarm::list_alarms))
+        .route("/api/v1/alarms/confirm", post(alarm::confirm_alarms))
+        .route("/api/v1/alarms/{id}/snapshot", get(alarm::get_snapshot))
+        .route(
+            "/api/v1/map/config",
+            get(alarm::get_map_config).post(alarm::save_map_config),
+        )
+        .route("/api/v1/map/convert", get(alarm::convert_coords))
+        .route("/api/v1/map/positions", get(alarm::list_positions))
+        .route("/api/v1/map/tracks", get(alarm::list_tracks))
         .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))

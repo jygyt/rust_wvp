@@ -1,4 +1,5 @@
 //! Direct GB/T 28181 endpoints. One event loop owns SIP transactions.
+mod alarm;
 mod catalog;
 mod dialog;
 mod info;
@@ -182,6 +183,11 @@ pub struct Presence {
     info_queue: std::collections::HashSet<String>,
     subscribe_queue: std::collections::HashSet<String>,
     subscribed: HashMap<String, bool>,
+    alarm_subscribe_queue: std::collections::HashSet<String>,
+    alarm_subscribed: HashMap<String, bool>,
+    position_subscribe_queue: HashMap<String, u32>,
+    position_subscribed: HashMap<String, bool>,
+    alarm_ctx: Option<(crate::alarm::AlarmPool, crate::live::Pool)>,
     devices: HashMap<String, Option<Registration>>,
     traces: HashMap<String, VecDeque<TraceEntry>>,
 }
@@ -284,6 +290,34 @@ impl Presence {
     }
     pub fn is_subscribed(&self, id: &str) -> bool {
         self.status(id) == "online" && self.subscribed.get(id).copied().unwrap_or(false)
+    }
+    pub fn attach_alarm_ctx(
+        &mut self,
+        alarms: crate::alarm::AlarmPool,
+        live: crate::live::Pool,
+    ) {
+        self.alarm_ctx = Some((alarms, live));
+    }
+    pub fn request_alarm_subscribe(&mut self, id: &str) -> bool {
+        if self.status(id) != "online" {
+            return false;
+        }
+        self.alarm_subscribe_queue.insert(id.into());
+        true
+    }
+    pub fn is_alarm_subscribed(&self, id: &str) -> bool {
+        self.status(id) == "online" && self.alarm_subscribed.get(id).copied().unwrap_or(false)
+    }
+    pub fn request_position_subscribe(&mut self, id: &str, interval: u32) -> bool {
+        if self.status(id) != "online" {
+            return false;
+        }
+        self.position_subscribe_queue
+            .insert(id.into(), interval.clamp(1, 3600));
+        true
+    }
+    pub fn is_position_subscribed(&self, id: &str) -> bool {
+        self.status(id) == "online" && self.position_subscribed.get(id).copied().unwrap_or(false)
     }
     pub fn record_queries_cleanup(&mut self, device: &str, sn: u32) {
         self.record_queries.remove(&(device.to_owned(), sn));
@@ -428,11 +462,17 @@ impl Registrar {
                 if let Some(code) = self.receive_notify(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
+                if let Some(code) = self.receive_alarm_or_position(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
                 return Some(reply("400 Bad Request", ""));
             }
             if !keepalive(&req.body, id) {
                 drop(state);
                 if let Some(code) = self.receive_catalog(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
+                if let Some(code) = self.receive_alarm_or_position(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
                 if let Some(code) = self.receive_info_or_status(id, &req.body).await {
@@ -529,8 +569,12 @@ impl Registrar {
                     .insert(id.to_owned(), if ttl == 0 { "idle" } else { "queued" });
                 if ttl == 0 {
                     state.subscribed.remove(id);
+                    state.alarm_subscribed.remove(id);
+                    state.position_subscribed.remove(id);
                     state.info_queue.remove(id);
                     state.subscribe_queue.remove(id);
+                    state.alarm_subscribe_queue.remove(id);
+                    state.position_subscribe_queue.remove(id);
                 } else if self.cfg.auto_sync_info {
                     state.info_queue.insert(id.to_owned());
                 }

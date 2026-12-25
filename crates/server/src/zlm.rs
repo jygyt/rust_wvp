@@ -384,6 +384,49 @@ impl Media {
     pub fn rtsp_push_url(&self, stream_id: &str, token: &str) -> String {
         format!("rtsp://{}:554/rtp/{stream_id}?token={token}", self.ip)
     }
+    pub fn local_stream_url(&self, stream: &str) -> String {
+        let host = self.base.host_str().unwrap_or("127.0.0.1");
+        format!("rtmp://{host}:1935/rtp/{stream}")
+    }
+    pub async fn get_snap(
+        &self,
+        stream_url: &str,
+        timeout_sec: u32,
+        expire_sec: u32,
+    ) -> Option<Vec<u8>> {
+        let url = self.base.join("index/api/getSnap").ok()?;
+        let t = timeout_sec.clamp(1, 30).to_string();
+        let e = expire_sec.clamp(0, 60).to_string();
+        let res = self
+            .client
+            .post(url)
+            .form(&[
+                ("secret", self.secret.as_str()),
+                ("url", stream_url),
+                ("timeout_sec", &t),
+                ("expire_sec", &e),
+            ])
+            .send()
+            .await
+            .ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let ct = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.contains("json") || ct.contains("text/") {
+            return None;
+        }
+        let bytes = res.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        Some(bytes.to_vec())
+    }
     async fn negotiate_typed(
         &self,
         stream: &str,
@@ -743,6 +786,31 @@ mod tests {
         let (m2, f2) = rx.recv().await.unwrap();
         assert_eq!(m2, "delStreamProxy");
         assert!(f2.contains("key=__defaultVhost__%2Frtp%2Fwvp_proxy_1"), "{f2}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn t09_zlm_get_snap_returns_image_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/index/api/getSnap",
+            post(|body: String| async move {
+                assert!(body.contains("secret=test"), "{body}");
+                assert!(body.contains("wvp_snap_1"), "{body}");
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                    vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x01, 0x02],
+                )
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr);
+        let bytes = node.get_snap("rtmp://127.0.0.1:1935/rtp/wvp_snap_1", 5, 5).await;
+        assert_eq!(
+            bytes.as_deref(),
+            Some(&[0xFFu8, 0xD8, 0xFF, 0xE0, 0x01, 0x02][..])
+        );
         task.abort();
     }
 }

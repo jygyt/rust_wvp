@@ -310,6 +310,10 @@ impl Registrar {
                 info_queue,
                 subscribe_queue,
                 subscribed,
+                alarm_subscribe_queue,
+                alarm_subscribed,
+                position_subscribe_queue,
+                position_subscribed,
                 ..
             } = &mut *state;
             for (id, status) in sync.iter_mut() {
@@ -378,6 +382,34 @@ impl Registrar {
                     );
                     send.push((reg.peer, pkt));
                     subscribed.insert(id, true);
+                }
+            }
+            let alarm_subs: Vec<String> = alarm_subscribe_queue.drain().collect();
+            for id in alarm_subs {
+                if let Some(reg) = devices
+                    .get(&id)
+                    .and_then(Option::as_ref)
+                    .filter(|r| r.online(now))
+                {
+                    send.push((
+                        reg.peer,
+                        alarm::alarm_subscribe_packet(&self.cfg, reg.peer, &id),
+                    ));
+                    alarm_subscribed.insert(id, true);
+                }
+            }
+            let pos_subs: Vec<(String, u32)> = position_subscribe_queue.drain().collect();
+            for (id, interval) in pos_subs {
+                if let Some(reg) = devices
+                    .get(&id)
+                    .and_then(Option::as_ref)
+                    .filter(|r| r.online(now))
+                {
+                    send.push((
+                        reg.peer,
+                        alarm::position_subscribe_packet(&self.cfg, reg.peer, &id, interval),
+                    ));
+                    position_subscribed.insert(id, true);
                 }
             }
             record::flush_expired_queries(&mut state, now);

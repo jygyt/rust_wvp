@@ -9,6 +9,8 @@ import { SipLogsDrawer } from "./sip-logs-drawer";
 import { Live } from "./live";
 import { Records } from "./records";
 import { Streams } from "./streams";
+import { Alarms } from "./alarms";
+import { OfflineMap } from "./map";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -63,6 +65,8 @@ type Device = {
   sync: keyof typeof phases;
   status: keyof typeof statuses;
   subscribed?: boolean;
+  alarm_subscribed?: boolean;
+  position_subscribed?: boolean;
   manufacturer?: string;
   model?: string;
   firmware?: string;
@@ -623,7 +627,11 @@ function Devices({
                         ? "通道目录"
                         : tab === "streams"
                           ? "推拉流管理"
-                          : "国标设备"}
+                          : tab === "alarms"
+                            ? "告警中心"
+                            : tab === "map"
+                              ? "电子地图"
+                              : "国标设备"}
           </h1>
           <div className="flex flex-wrap gap-2 justify-end">
             {canPlay && (
@@ -680,6 +688,18 @@ function Devices({
             onClick={() => view("streams")}
           >
             推拉流管理
+          </button>
+          <button
+            aria-pressed={tab === "alarms"}
+            onClick={() => view("alarms")}
+          >
+            告警中心
+          </button>
+          <button
+            aria-pressed={tab === "map"}
+            onClick={() => view("map")}
+          >
+            电子地图
           </button>
           {canPlay && (
             <button
@@ -764,6 +784,19 @@ function Devices({
               canPtz={canPtz}
             />
           </>
+        ) : tab === "alarms" ? (
+          <Alarms
+            devices={rows ?? []}
+            canAdd={canAdd}
+            onOpenRecords={() => view("records")}
+            onRefreshDevices={() => void load()}
+          />
+        ) : tab === "map" ? (
+          <OfflineMap
+            devices={rows ?? []}
+            canAdd={canAdd}
+            onRefreshDevices={() => void load()}
+          />
         ) : tab === "streams" ? (
           <Streams
             canAdd={canAdd}

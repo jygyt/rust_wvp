@@ -227,3 +227,50 @@ CREATE TABLE IF NOT EXISTS push_streams(
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS alarms(
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL DEFAULT '',
+  channel_code TEXT NOT NULL DEFAULT '',
+  alarm_time TEXT NOT NULL,
+  alarm_epoch INTEGER NOT NULL DEFAULT 0,
+  alarm_priority TEXT NOT NULL DEFAULT '1',
+  alarm_method TEXT NOT NULL DEFAULT '1',
+  alarm_type TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  longitude REAL,
+  latitude REAL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  confirmed_by TEXT NOT NULL DEFAULT '',
+  confirmed_at INTEGER,
+  snapshot_path TEXT NOT NULL DEFAULT '',
+  record_id TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(device_id, channel_code, alarm_time, alarm_method, alarm_type)
+);
+CREATE INDEX IF NOT EXISTS idx_alarms_epoch ON alarms(alarm_epoch DESC);
+CREATE TABLE IF NOT EXISTS mobile_positions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL DEFAULT '',
+  longitude REAL NOT NULL,
+  latitude REAL NOT NULL,
+  gcj_lng REAL NOT NULL,
+  gcj_lat REAL NOT NULL,
+  speed REAL NOT NULL DEFAULT 0,
+  direction REAL NOT NULL DEFAULT 0,
+  altitude REAL NOT NULL DEFAULT 0,
+  recorded_at TEXT NOT NULL,
+  recorded_epoch INTEGER NOT NULL,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_pos_dev_epoch ON mobile_positions(device_id, recorded_epoch DESC);
+CREATE TABLE IF NOT EXISTS map_config(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  tile_url TEXT NOT NULL DEFAULT '',
+  coord_system TEXT NOT NULL DEFAULT 'gcj02',
+  center_lng REAL NOT NULL DEFAULT 116.397428,
+  center_lat REAL NOT NULL DEFAULT 39.90923,
+  zoom INTEGER NOT NULL DEFAULT 12,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

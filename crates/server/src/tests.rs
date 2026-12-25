@@ -2961,3 +2961,308 @@ async fn t08_push_auth_on_publish_key_rotation_and_gb_binding() {
 
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t09.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+    let snap_root = dir.path().join("snaps");
+    std::fs::create_dir_all(&snap_root).unwrap();
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
+
+    // Seed two devices and channels + a cloud record covering the alarm epoch.
+    for (dev, ch, code, name) in [
+        ("34020000001320000001", "ch-al-1", "34020000001320000101", "东门球机"),
+        ("34020000001320000002", "ch-al-2", "34020000001320000102", "西门枪机"),
+    ] {
+        sqlx::query("INSERT INTO devices(id,name) VALUES(?,?)")
+            .bind(dev)
+            .bind(name)
+            .execute(&a.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES(?,?,?,?,?,'ON',1)",
+        )
+        .bind(ch)
+        .bind(dev)
+        .bind(code)
+        .bind(name)
+        .bind(dev)
+        .execute(&a.db)
+        .await
+        .unwrap();
+    }
+    let alarm_epoch = 1_766_656_800i64; // 2025-12-25T10:00:00Z
+    sqlx::query(
+        "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES('rec-link-1','ch-al-1','wvp_snap_1','a.mp4','/tmp/a.mp4',1024,?,120,'local')",
+    )
+    .bind(alarm_epoch - 30)
+    .execute(&a.db)
+    .await
+    .unwrap();
+
+    // Mock ZLM getSnap counter.
+    let snap_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = snap_hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let mock_zlm = Router::new().route(
+        "/index/api/getSnap",
+        post(move || {
+            let h = hits_srv.clone();
+            async move {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                    vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0xFF, 0xD9],
+                )
+            }
+        }),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+
+    a.alarms.configure_for_test(snap_root.clone(), media.clone()).await;
+    let _ = a
+        .live
+        .seed_ready_for_test("ch-al-1", &admin_tok, "admin", media)
+        .await;
+
+    // 1. Ingest alarm twice -> dedup ensures only 1 row and 1 ZLM getSnap call.
+    let ev = alarm::AlarmEvent {
+        device_id: "34020000001320000001".into(),
+        channel_code: "34020000001320000101".into(),
+        alarm_time: "2025-12-25T10:00:00Z".into(),
+        alarm_epoch,
+        alarm_priority: "1".into(),
+        alarm_method: "5".into(),
+        alarm_type: "2".into(),
+        description: "越界告警".into(),
+        longitude: Some(116.397428),
+        latitude: Some(39.90923),
+    };
+    let id1 = a.alarms.ingest_alarm(&a.db, &a.live, ev.clone()).await;
+    let id2 = a.alarms.ingest_alarm(&a.db, &a.live, ev).await;
+    assert!(id1.is_some());
+    assert!(id2.is_none(), "duplicate alarm must be ignored");
+    assert_eq!(snap_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let alarm_id = id1.unwrap();
+
+    // Verify alarm list contains snapshot & linked cloud record.
+    let list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "alarms", &admin, None).await.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["has_snapshot"], true);
+    assert_eq!(list[0]["record_id"], "rec-link-1");
+
+    // Fetch snapshot bytes.
+    let snap_res = call(&a, &format!("alarms/{alarm_id}/snapshot"), &admin, None).await;
+    assert_eq!(snap_res.status(), 200);
+    let snap_bytes = axum::body::to_bytes(snap_res.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&snap_bytes[..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
+
+    // Restricted user on ch-al-2 only gets 403 on ch-al-1 snapshot and confirm.
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({"name":"west_only","description":"西门值守","actions":["device:list","device:add"],"scopes":["ch-al-2"]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"guard_west","password":"GuardWest-strong-pass-123","roles":["west_only"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let w_login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"guard_west","password":"GuardWest-strong-pass-123"})),
+    )
+    .await;
+    let west = w_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        call(&a, &format!("alarms/{alarm_id}/snapshot"), &west, None)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            "alarms/confirm",
+            &west,
+            Some(json!({"ids":[alarm_id],"status":"confirmed"})),
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Admin batch confirms alarm.
+    let conf_res = call(
+        &a,
+        "alarms/confirm",
+        &admin,
+        Some(json!({"ids":[alarm_id],"status":"confirmed"})),
+    )
+    .await;
+    assert_eq!(conf_res.status(), 200);
+    let list2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "alarms?status=confirmed", &admin, None)
+                .await
+                .into_body(),
+            8192,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list2.as_array().unwrap().len(), 1);
+    assert_eq!(list2[0]["confirmed_by"], "admin");
+
+    // 2. WGS-84 <-> GCJ-02 precision test (Tiananmen reference offset ~ +0.0062 lng, +0.0014 lat).
+    let (glng, glat) = alarm::wgs84_to_gcj02(116.397428, 39.90923);
+    assert!((glng - 116.40367).abs() < 0.001, "gcj lng={glng}");
+    assert!((glat - 39.91063).abs() < 0.001, "gcj lat={glat}");
+    let (wlng, wlat) = alarm::gcj02_to_wgs84(glng, glat);
+    assert!((wlng - 116.397428).abs() < 0.0001, "rt lng={wlng}");
+    assert!((wlat - 39.90923).abs() < 0.0001, "rt lat={wlat}");
+
+    // Out-of-China coordinate stays unchanged.
+    assert_eq!(alarm::wgs84_to_gcj02(-122.4194, 37.7749), (-122.4194, 37.7749));
+
+    // HTTP convert endpoint works.
+    let conv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(
+                &a,
+                "map/convert?lng=116.397428&lat=39.90923&from=wgs84&to=gcj02",
+                &admin,
+                None,
+            )
+            .await
+            .into_body(),
+            1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!((conv["lng"].as_f64().unwrap() - glng).abs() < 1e-6);
+
+    // 3. Offline map tile config save & load (reject unsafe scheme).
+    assert_eq!(
+        call(
+            &a,
+            "map/config",
+            &admin,
+            Some(json!({"tile_url":"javascript:alert(1)","coord_system":"gcj02","center_lng":116.4,"center_lat":39.9,"zoom":12})),
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        call(
+            &a,
+            "map/config",
+            &admin,
+            Some(json!({"tile_url":"/tiles/{z}/{x}/{y}.png","coord_system":"gcj02","center_lng":116.4,"center_lat":39.9,"zoom":13})),
+        )
+        .await
+        .status(),
+        200
+    );
+    let mcfg: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "map/config", &admin, None).await.into_body(), 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcfg["tile_url"], "/tiles/{z}/{x}/{y}.png");
+    assert_eq!(mcfg["zoom"], 13);
+
+    // 4. GPS track ingestion & time-range query.
+    for (offset, lng, lat) in [(0, 116.390, 39.900), (60, 116.395, 39.905), (600, 116.410, 39.920)] {
+        alarm::ingest_position(
+            &a.db,
+            alarm::PositionEvent {
+                device_id: "34020000001320000001".into(),
+                channel_code: "34020000001320000101".into(),
+                longitude: lng,
+                latitude: lat,
+                speed: 20.0,
+                direction: 90.0,
+                altitude: 40.0,
+                recorded_at: "2025-12-25T10:00:00Z".into(),
+                recorded_epoch: alarm_epoch + offset,
+            },
+        )
+        .await;
+    }
+    let tracks: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(
+                &a,
+                &format!(
+                    "map/tracks?device_id=34020000001320000001&start={}&end={}",
+                    alarm_epoch,
+                    alarm_epoch + 120
+                ),
+                &admin,
+                None,
+            )
+            .await
+            .into_body(),
+            8192,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tracks.as_array().unwrap().len(), 2);
+
+    zlm_srv.abort();
+}

@@ -209,6 +209,12 @@ impl Pool {
     pub async fn has_stream(&self, stream: &str) -> bool {
         self.0.lock().await.values().any(|s| s.stream == stream)
     }
+    pub async fn stream_for_channel(&self, channel: &str) -> Option<(String, Media)> {
+        let all = self.0.lock().await;
+        all.iter()
+            .find(|((ch, _), s)| ch == channel && s.phase == "ready")
+            .and_then(|(_, s)| s.media.clone().map(|m| (s.stream.clone(), m)))
+    }
     pub async fn revoke_channel(&self, channel: &str) {
         let mut targets = Vec::new();
         {

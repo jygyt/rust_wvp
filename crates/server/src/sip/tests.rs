@@ -724,3 +724,99 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
     assert!(part_res.partial && !part_res.complete);
     assert_eq!(part_res.items.len(), 1);
 }
+
+#[tokio::test]
+async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqlitePool::connect(&format!("sqlite://{}/t09_sip.db?mode=rwc", dir.path().display()))
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../schema.sql"))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices(id,name) VALUES(?,?)")
+        .bind(ID)
+        .bind("车载球机")
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = Shared::default();
+    let peer = Peer {
+        addr: "127.0.0.1:15069".parse().unwrap(),
+        connection: None,
+    };
+    let cfg = Config {
+        listen: "127.0.0.1:5069".parse().unwrap(),
+        tcp: false,
+        auto_sync_info: false,
+        platform_id: "34020000002000000001".into(),
+        realm: "3402000000".into(),
+        passwords: [(ID.into(), "secret".into())].into_iter().collect(),
+    };
+    let mut service = Registrar::new(cfg, db.clone(), state.clone()).await;
+    let now = Instant::now();
+    state.write().await.devices.insert(
+        ID.into(),
+        Some(Registration {
+            peer,
+            expires: now + Duration::from_secs(3600),
+            seen: now,
+            last_message: None,
+        }),
+    );
+
+    assert!(state.write().await.request_alarm_subscribe(ID));
+    assert!(state.write().await.request_position_subscribe(ID, 5));
+    let outbound = service.poll_catalogs().await;
+    assert!(outbound.iter().any(|(_, p)| p.starts_with("SUBSCRIBE ") && p.contains("Event: Alarm;")));
+    assert!(
+        outbound
+            .iter()
+            .any(|(_, p)| p.starts_with("SUBSCRIBE ") && p.contains("Event: MobilePosition;") && p.contains("<Interval>5</Interval>"))
+    );
+    assert!(state.read().await.is_alarm_subscribed(ID));
+    assert!(state.read().await.is_position_subscribed(ID));
+
+    let packet = |method: &str, seq: u32, body: &str| {
+        format!(
+            "{method} sip:34020000002000000001@127.0.0.1:5069 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:15069;branch=z9hG4bK{seq};rport\r\nFrom: <sip:{ID}@3402000000>;tag=dev{seq}\r\nTo: <sip:34020000002000000001@3402000000>\r\nCall-ID: call-{seq}@dev\r\nCSeq: {seq} {method}\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    // Send Alarm NOTIFY twice -> deduplicated to 1 row.
+    let alarm_xml = format!(
+        "<Notify><CmdType>Alarm</CmdType><SN>11</SN><DeviceID>{ID}</DeviceID><AlarmPriority>2</AlarmPriority><AlarmMethod>5</AlarmMethod><AlarmTime>2026-12-25T10:00:00</AlarmTime><AlarmDescription>入侵检测</AlarmDescription><Longitude>116.397428</Longitude><Latitude>39.909230</Latitude><Info><AlarmType>2</AlarmType></Info></Notify>"
+    );
+    for seq in [1, 2] {
+        let res = service
+            .process(packet("NOTIFY", seq, &alarm_xml).as_bytes(), peer)
+            .await
+            .unwrap();
+        assert!(res.starts_with("SIP/2.0 200"), "{res}");
+    }
+    let alarm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alarms WHERE device_id=?")
+        .bind(ID)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(alarm_count, 1);
+
+    // Send MobilePosition NOTIFY -> persisted with WGS-84 and GCJ-02 coordinates.
+    let pos_xml = format!(
+        "<Notify><CmdType>MobilePosition</CmdType><SN>12</SN><DeviceID>{ID}</DeviceID><Time>2026-12-25T10:01:00</Time><Longitude>116.397428</Longitude><Latitude>39.909230</Latitude><Speed>32.5</Speed><Direction>180</Direction><Altitude>45.0</Altitude></Notify>"
+    );
+    let pos_res = service
+        .process(packet("NOTIFY", 3, &pos_xml).as_bytes(), peer)
+        .await
+        .unwrap();
+    assert!(pos_res.starts_with("SIP/2.0 200"), "{pos_res}");
+    let pos_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mobile_positions WHERE device_id=?")
+            .bind(ID)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(pos_count, 1);
+}
