@@ -1,3 +1,6 @@
+import "@fontsource/ibm-plex-sans/latin-500.css";
+import "@fontsource/ibm-plex-mono/latin-400.css";
+import "./style.css";
 import { lazy, Suspense, useEffect, useState, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { SipSettings } from "./sip-settings";
@@ -109,9 +112,6 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import "@fontsource/ibm-plex-sans/latin-500.css";
-import "@fontsource/ibm-plex-mono/latin-400.css";
-import "./style.css";
 
 type Me = {
   user: string | null;

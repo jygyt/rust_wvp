@@ -2,6 +2,7 @@
    Live Monitoring Wall, PTZ & Talk Panels
    Token-aligned dense workstation layout
    ========================================================================== */
+@layer theme, base, components, utilities;
 @layer components {
   .live-tools,
   .layouts,

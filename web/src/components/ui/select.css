@@ -1,5 +1,6 @@
 /* Self-contained Shadcn-style Select styles (Top-Layer popover, zero native OS popup).
-   Works both with styles/tokens.css and standalone legacy variables. */
+   Explicit layer order keeps Tailwind v4 cascade intact regardless of chunk order. */
+@layer theme, base, components, utilities;
 @layer components {
 .wvp-select {
   position: relative;
