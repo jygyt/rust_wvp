@@ -109,6 +109,7 @@ import {
   Radar,
   Download,
   ChevronRight,
+  Activity,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -859,12 +860,14 @@ function Devices({
             id: "add-device",
             label: "登记国标设备",
             hint: "设备接入 · 新增 GB/T 28181",
+            icon: Plus,
             run: openAddDevice,
           },
           {
             id: "onvif-discover",
             label: "ONVIF 局域网发现",
             hint: "设备接入 · 探测并接入摄像机",
+            icon: Radar,
             run: () => {
               setDeviceProto("onvif");
               view("devices");
@@ -879,6 +882,7 @@ function Devices({
             id: "sip-settings",
             label: "打开 SIP 接入设置",
             hint: "全局设置 · 网卡监听与设备密码",
+            icon: Settings2,
             run: () => setSipSignal((n) => n + 1),
           },
         ]
@@ -889,12 +893,14 @@ function Devices({
             id: "live-sessions",
             label: "查看活跃观看会话",
             hint: "全局运维 · 源流复用与单连接踢流",
+            icon: Activity,
             run: () => setSessionsSignal((n) => n + 1),
           },
           {
             id: "share-manager",
             label: "管理免登录分享链接",
             hint: "全局运维 · 创建或撤销分享令牌",
+            icon: Link2,
             run: () => {
               setShareChannelId(undefined);
               setShareOpen(true);
@@ -906,6 +912,7 @@ function Devices({
       id: "ai-assistant",
       label: "打开 AI 值守助手",
       hint: "智能排障 · 多轮诊断与受控操作",
+      icon: Bot,
       run: () => setAiOpen(true),
     },
   ];

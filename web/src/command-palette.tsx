@@ -1,17 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Cctv, Compass, Search, Video, X, Zap } from "lucide-react";
+import { Cctv, Compass, Search, Video, X, Zap, type LucideIcon } from "lucide-react";
 import type { Channel } from "./catalog";
 
 export type NavItem = {
   id: string;
   label: string;
   group: string;
+  icon?: LucideIcon;
 };
 
 export type QuickAction = {
   id: string;
   label: string;
   hint: string;
+  icon?: LucideIcon;
   run: () => void;
 };
 
@@ -22,8 +24,15 @@ type DeviceBrief = {
 };
 
 type Hit =
-  | { kind: "page"; id: string; title: string; sub: string }
-  | { kind: "action"; id: string; title: string; sub: string; run: () => void }
+  | { kind: "page"; id: string; title: string; sub: string; icon?: LucideIcon }
+  | {
+      kind: "action";
+      id: string;
+      title: string;
+      sub: string;
+      icon?: LucideIcon;
+      run: () => void;
+    }
   | { kind: "device"; id: string; title: string; sub: string }
   | { kind: "channel"; ch: Channel; title: string; sub: string };
 
@@ -79,7 +88,13 @@ export function CommandPalette({
         p.group.toLowerCase().includes(term) ||
         p.id.includes(term)
       ) {
-        out.push({ kind: "page", id: p.id, title: p.label, sub: p.group });
+        out.push({
+          kind: "page",
+          id: p.id,
+          title: p.label,
+          sub: p.group,
+          icon: p.icon,
+        });
       }
     }
     for (const a of actions) {
@@ -94,6 +109,7 @@ export function CommandPalette({
           id: a.id,
           title: a.label,
           sub: a.hint,
+          icon: a.icon,
           run: a.run,
         });
       }
@@ -205,15 +221,20 @@ export function CommandPalette({
                     onMouseEnter={() => setIdx(i)}
                     onClick={() => trigger(h)}
                   >
-                    {h.kind === "page" ? (
-                      <Compass size={15} />
-                    ) : h.kind === "action" ? (
-                      <Zap size={15} />
-                    ) : h.kind === "device" ? (
-                      <Cctv size={15} />
-                    ) : (
-                      <Video size={15} />
-                    )}
+                    {(() => {
+                      if (h.kind === "page") {
+                        const PageIcon = h.icon ?? Compass;
+                        return <PageIcon size={15} className="shrink-0" />;
+                      }
+                      if (h.kind === "action") {
+                        const ActionIcon = h.icon ?? Zap;
+                        return <ActionIcon size={15} className="shrink-0" />;
+                      }
+                      if (h.kind === "device") {
+                        return <Cctv size={15} className="shrink-0" />;
+                      }
+                      return <Video size={15} className="shrink-0" />;
+                    })()}
                     <span className="cmdk-title">{h.title}</span>
                     <span className="cmdk-sub mono">{h.sub}</span>
                   </button>
