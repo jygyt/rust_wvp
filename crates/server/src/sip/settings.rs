@@ -16,6 +16,16 @@ impl Settings {
             lock: Mutex::new(()),
         }
     }
+    pub async fn platform_id(&self) -> String {
+        let _guard = self.lock.lock().await;
+        self.read()
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.platform_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "34020000002000000001".into())
+    }
     async fn read(&self) -> Result<Option<Config>, Code> {
         match tokio::fs::read(&self.path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)

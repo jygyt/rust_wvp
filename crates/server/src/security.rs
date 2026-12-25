@@ -25,7 +25,12 @@ use wvp_adapter_gb35114::{
     sgcc_b::{build_resource_ack_xml, parse_resource_push_xml},
 };
 
-const PLATFORM_ID: &str = "34020000002000000001";
+async fn active_platform_id(a: &App) -> String {
+    if let Some(pid) = a.presence.read().await.active_platform_id() {
+        return pid.to_owned();
+    }
+    a.settings.platform_id().await
+}
 
 #[derive(Default, Clone)]
 pub struct SecurityState(Arc<Mutex<HashMap<String, (String, i64)>>>);
@@ -140,11 +145,12 @@ pub async fn init_ca(
     };
     let ttl_secs = input.ttl_days.unwrap_or(3650).clamp(1, 7300) * 86400;
     let now = now_epoch();
+    let platform_id = active_platform_id(&a).await;
     let (ca, ca_kp) = issue_root_ca(subject, now - 60, ttl_secs).map_err(internal)?;
     let (srv, srv_kp) = issue_device_cert(
         &ca,
         &ca_kp.priv_hex,
-        PLATFORM_ID,
+        &platform_id,
         "CN=Rust-WVP-GB35114-Platform",
         false,
         now - 60,
@@ -339,9 +345,10 @@ pub async fn gb35114_challenge(
         .lock()
         .await
         .insert(dev_id.to_owned(), (random1.clone(), expires));
+    let platform_id = active_platform_id(&a).await;
     Ok(Json(json!({
         "device_id": dev_id,
-        "server_id": PLATFORM_ID,
+        "server_id": platform_id,
         "algorithm": "SM2",
         "random1": random1,
         "expires_at": expires,
@@ -368,9 +375,10 @@ pub async fn gb35114_verify(
     if now > exp {
         return Err(Code::UNAUTHORIZED);
     }
+    let platform_id = active_platform_id(&a).await;
     let reply = verify_and_countersign(
         &ca,
-        PLATFORM_ID,
+        &platform_id,
         &srv_cert,
         &srv_priv,
         &proof,

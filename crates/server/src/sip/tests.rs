@@ -967,13 +967,14 @@ async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
     }
 
     let state = Shared::default();
+    // Deliberately leave `passwords` empty: GB 35114 SM2 certificate devices do NOT require a legacy SIP password!
     let config = Config {
         tcp: false,
         auto_sync_info: false,
         listen: "127.0.0.1:5060".parse().unwrap(),
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
-        passwords: HashMap::from([(ID.into(), PW.into())]),
+        passwords: HashMap::new(),
     };
     let mut service = Registrar::new(config, db, state.clone()).await;
     let peer = Peer {

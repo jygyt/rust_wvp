@@ -146,6 +146,47 @@ impl FfmpegTranscodeWorker {
         Ok(job)
     }
 
+    pub async fn is_job_alive(&self, job_id: &str) -> bool {
+        let mut jobs = self.jobs.lock().await;
+        let Some(rj) = jobs.get_mut(job_id) else {
+            return false;
+        };
+        rj.child
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false)
+    }
+
+    pub async fn reap_orphan_jobs(&self, live: &crate::live::Pool) -> usize {
+        let mut to_kill = Vec::new();
+        {
+            let mut jobs = self.jobs.lock().await;
+            let keys: Vec<(String, String)> = jobs
+                .iter()
+                .map(|(k, rj)| (k.clone(), rj.job.source_stream.clone()))
+                .collect();
+            for (job_id, src) in keys {
+                let alive = jobs
+                    .get_mut(&job_id)
+                    .and_then(|rj| rj.child.as_mut())
+                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                if (!alive || !live.has_stream(&src).await)
+                    && let Some(rj) = jobs.remove(&job_id)
+                {
+                    to_kill.push(rj);
+                }
+            }
+        }
+        let count = to_kill.len();
+        for mut rj in to_kill {
+            if let Some(mut c) = rj.child.take() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+        }
+        count
+    }
+
     pub async fn shutdown_all(&self) {
         let mut jobs = self.jobs.lock().await;
         for (_, mut rj) in jobs.drain() {
@@ -250,18 +291,34 @@ pub async fn start_live_transcode(
 ) -> Result<Json<Value>, Code> {
     let actor = auth::authorize(&a, &h, "live:play", &channel_id).await?;
     let owner = token(&h)?;
-    let (stream, media, play_tok) = a
+    let (stream, media, flv_tok, ts_tok) = a
         .live
         .transcode_source_for_owner(&channel_id, &p.lease, owner.as_str())
         .await?;
     let output_stream = format!("{stream}_h264");
     let source_url = media.local_stream_url(&stream);
-    let target_url = media.rtmp_push_url(&output_stream, &play_tok);
+    let target_url = media.rtmp_push_url(&output_stream, &flv_tok);
     let job = a
         .ffmpeg
         .start_stream_transcode(&stream, &source_url, &target_url)
         .await
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+
+    // Wait briefly for FFmpeg to publish `{stream}_h264` onto ZLM before handing URLs to browser
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        if media.online(&job.output_stream).await == Some(true) {
+            break;
+        }
+        if !a.ffmpeg.is_job_alive(&job.job_id).await {
+            return Err(Code::BAD_GATEWAY);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
     crate::audit::record(
         &a.db,
         &actor,
@@ -274,7 +331,7 @@ pub async fn start_live_transcode(
         "job_id": job.job_id,
         "output_stream": job.output_stream,
         "video_codec": "H264",
-        "url": media.playback(&job.output_stream, &play_tok),
-        "ts_url": media.ts_playback(&job.output_stream, &play_tok),
+        "url": media.playback(&job.output_stream, &flv_tok),
+        "ts_url": media.ts_playback(&job.output_stream, &ts_tok),
     })))
 }

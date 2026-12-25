@@ -126,7 +126,8 @@ function Player({
     let active = true,
       lease = "",
       timer = 0,
-      firstFrame = 0;
+      firstFrame = 0,
+      reconnectTimer = 0;
     let hlsAttached = false;
     let tsRetried = false;
     let player:
@@ -169,6 +170,7 @@ function Player({
       active = false;
       window.clearTimeout(timer);
       window.clearTimeout(firstFrame);
+      window.clearTimeout(reconnectTimer);
       report("");
       release();
       closeRtc();
@@ -181,8 +183,18 @@ function Player({
           const nextTry = reconnectAttempt + 1;
           const waitSec = 2 ** reconnectAttempt * 2;
           set(`${message}，${waitSec} 秒后自动重连（${nextTry}/3）…`);
-          stop();
-          window.setTimeout(() => setReconnectAttempt(nextTry), waitSec * 1000);
+          active = false;
+          window.clearTimeout(timer);
+          window.clearTimeout(firstFrame);
+          report("");
+          release();
+          closeRtc();
+          closeHls();
+          closeMpeg();
+          reconnectTimer = window.setTimeout(
+            () => setReconnectAttempt(nextTry),
+            waitSec * 1000,
+          );
           return;
         }
         warn(message);
@@ -718,6 +730,7 @@ export function Live({
               aria-pressed={size === n}
               title={n + " 分屏"}
               onClick={() => {
+                zoomedFromRef.current = null;
                 const retained: Record<number, View> = {};
                 for (const [i, v] of Object.entries(views))
                   if (Number(i) < n) retained[Number(i)] = v;
@@ -743,7 +756,10 @@ export function Live({
           className="policy"
           aria-label="自动轮巡周期"
           value={patrolSec}
-          onChange={(e) => setPatrolSec(Number(e.target.value))}
+          onChange={(e) => {
+            zoomedFromRef.current = null;
+            setPatrolSec(Number(e.target.value));
+          }}
         >
           <option value={0}>轮巡：关闭</option>
           <option value={15}>轮巡：15 秒</option>
@@ -773,6 +789,7 @@ export function Live({
           size="sm"
           disabled={!Object.keys(views).length}
           onClick={() => {
+            zoomedFromRef.current = null;
             update({});
             setSoundTile(null);
             select(0);

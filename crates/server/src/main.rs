@@ -303,7 +303,7 @@ async fn batch_device_config(
         actor = authorize(&a, &h, "device:add", did).await?;
     }
     let mut tx = a.db.begin().await.map_err(internal)?;
-    let mut updated = 0usize;
+    let mut updated_ids = std::collections::HashSet::<&str>::new();
     for did in &p.device_ids {
         if let Some(ref z) = p.network_zone {
             let r = sqlx::query("UPDATE devices SET network_zone=? WHERE id=?")
@@ -313,7 +313,7 @@ async fn batch_device_config(
                 .await
                 .map_err(internal)?;
             if r.rows_affected() > 0 {
-                updated += 1;
+                updated_ids.insert(did.as_str());
             }
         }
         if let Some(ref m) = p.rtp_mode {
@@ -323,40 +323,47 @@ async fn batch_device_config(
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;
-            if r.rows_affected() > 0 && p.network_zone.is_none() {
-                updated += 1;
+            if r.rows_affected() > 0 {
+                updated_ids.insert(did.as_str());
             }
         }
         if let Some(gb) = p.gb35114_enabled {
-            sqlx::query("UPDATE devices SET gb35114_enabled=? WHERE id=?")
+            let r = sqlx::query("UPDATE devices SET gb35114_enabled=? WHERE id=?")
                 .bind(i64::from(gb))
                 .bind(did)
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;
+            if r.rows_affected() > 0 {
+                updated_ids.insert(did.as_str());
+            }
         }
         if let Some(sg) = p.sgcc_b_enabled {
-            sqlx::query("UPDATE devices SET sgcc_b_enabled=? WHERE id=?")
+            let r = sqlx::query("UPDATE devices SET sgcc_b_enabled=? WHERE id=?")
                 .bind(i64::from(sg))
                 .bind(did)
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;
+            if r.rows_affected() > 0 {
+                updated_ids.insert(did.as_str());
+            }
         }
     }
+    let updated = updated_ids.len();
     tx.commit().await.map_err(internal)?;
     audit::record(
         &a.db,
         &actor,
         "device.batch_config",
-        &format!("count={}", p.device_ids.len()),
+        &format!("count={updated}"),
         &format!(
             "zone={:?} rtp_mode={:?} gb35114={:?} sgcc_b={:?}",
             p.network_zone, p.rtp_mode, p.gb35114_enabled, p.sgcc_b_enabled
         ),
     )
     .await;
-    Ok(Json(json!({"updated": updated.max(p.device_ids.len())})))
+    Ok(Json(json!({"updated": updated})))
 }
 
 fn csv_cell(s: &str) -> String {
@@ -1683,12 +1690,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let db = app.db.clone();
         let presence = app.presence.clone();
         let live = app.live.clone();
+        let ffmpeg = app.ffmpeg.clone();
         async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
                 let _ = media.probe_all(&db, &presence, &live).await;
+                let _ = ffmpeg.reap_orphan_jobs(&live).await;
             }
         }
     });

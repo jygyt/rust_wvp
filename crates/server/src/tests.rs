@@ -6812,14 +6812,35 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
     assert!(rnv["ts_url"].as_str().unwrap().contains(".live.ts?token="));
     assert!(rnv["fmp4_hls_url"].as_str().unwrap().contains("/hls.fmp4.m3u8?token="));
 
-    // 3. Transcoded `{stream}_h264` alias is authorized by on_publish and on_play
-    let play_tok = rnv["ts_url"]
+    // WS-FLV and WS-TS carry distinct single-use tokens so FLV->TS H.265 fallback never hits 401
+    let flv_tok = rnv["url"]
         .as_str()
         .unwrap()
         .split("token=")
         .nth(1)
         .unwrap()
         .to_owned();
+    let ts_tok = rnv["ts_url"]
+        .as_str()
+        .unwrap()
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    assert_ne!(flv_tok, ts_tok);
+    assert!(
+        a.live
+            .authorize_play_request(&stream, &flv_tok, "sess-flv", "flv", "127.0.0.1")
+            .await
+    );
+    assert!(
+        !a.live
+            .authorize_play_request(&stream, &flv_tok, "sess-flv-2", "flv", "127.0.0.1")
+            .await
+    );
+
+    // 3. Transcoded `{stream}_h264` alias is authorized by on_publish and on_play using ts_tok
+    let play_tok = ts_tok;
     let h264_stream = format!("{stream}_h264");
     let pub_req = Request::builder()
         .method("POST")
@@ -6895,19 +6916,24 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
     assert_eq!(pgv["total"], 3);
     assert_eq!(pgv["items"].as_array().unwrap().len(), 2);
 
-    // 2. Batch config updates network_zone & rtp_mode atomically
+    // 2. Batch config updates network_zone & rtp_mode atomically and reports exact affected count
     let bc = call(
         &a,
         "devices/batch-config",
         &admin,
         Some(json!({
-            "device_ids": ["34020000001320000101", "34020000001320000102"],
+            "device_ids": ["34020000001320000101", "34020000001320000102", "34020000001320009999"],
             "network_zone": "wan",
             "rtp_mode": "tcp_passive"
         })),
     )
     .await;
     assert_eq!(bc.status(), 200);
+    let bcv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bc.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bcv["updated"], 2);
     let wan_pg = call(&a, "devices?page=1&page_size=10&zone=wan", &admin, None).await;
     let wan_v: Value = serde_json::from_slice(
         &axum::body::to_bytes(wan_pg.into_body(), 8192).await.unwrap(),

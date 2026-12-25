@@ -39,7 +39,7 @@ struct Viewer {
 impl Viewer {
     fn mint_token(&mut self, now: Instant) -> String {
         self.tokens.retain(|t| t.expires > now);
-        if self.tokens.len() >= 4 {
+        if self.tokens.len() >= 6 {
             self.tokens.remove(0);
         }
         let value = random();
@@ -49,20 +49,29 @@ impl Viewer {
         });
         value
     }
-    fn ws_token(&mut self, now: Instant) -> String {
+    /// Returns two distinct single-use tokens (for WS-FLV and WS-TS) so automatic
+    /// H.265 fallback from WS-FLV to WS-TS never collides on a consumed token.
+    fn ws_token_pair(&mut self, now: Instant) -> (String, String) {
         self.tokens.retain(|t| t.expires > now);
         if !self.sessions.is_empty() {
-            return String::new();
+            return (String::new(), String::new());
         }
-        if let Some(existing) = self
+        let fresh: Vec<String> = self
             .tokens
             .iter()
             .rev()
-            .find(|t| t.expires > now + TOKEN_REUSE_MARGIN)
-        {
-            return existing.value.clone();
+            .filter(|t| t.expires > now + TOKEN_REUSE_MARGIN)
+            .map(|t| t.value.clone())
+            .collect();
+        if fresh.len() >= 2 {
+            return (fresh[0].clone(), fresh[1].clone());
         }
-        self.mint_token(now)
+        let first = fresh
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.mint_token(now));
+        let second = self.mint_token(now);
+        (first, second)
     }
     fn hls_token(&mut self, now: Instant) -> String {
         if let Some(grant) = self.hls_grant.as_mut()
@@ -325,7 +334,7 @@ impl Pool {
         channel_id: &str,
         lease: &str,
         owner: &str,
-    ) -> Result<(String, Media, String), Code> {
+    ) -> Result<(String, Media, String, String), Code> {
         let mut all = self.0.lock().await;
         let now = Instant::now();
         let Some((_, src)) = all.iter_mut().find(|((ch, _), s)| {
@@ -339,8 +348,8 @@ impl Pool {
         };
         let media = src.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?;
         let v = src.viewers.get_mut(lease).unwrap();
-        let tok = v.ws_token(now);
-        Ok((src.stream.clone(), media, tok))
+        let (flv_tok, ts_tok) = v.ws_token_pair(now);
+        Ok((src.stream.clone(), media, flv_tok, ts_tok))
     }
     pub async fn shutdown_all(&self) {
         let mut to_close = Vec::new();
@@ -1499,17 +1508,17 @@ impl Pool {
         let v = src.viewers.get_mut(lease).unwrap();
         v.until = now + TTL;
         let (url, ts_url, hls_url, fmp4_hls_url) = if src.phase == "ready" {
-            let wt = v.ws_token(now);
+            let (flv_tok, ts_tok) = v.ws_token_pair(now);
             let ht = v.hls_token(now);
             let ws = src
                 .media
                 .as_ref()
-                .map(|m| m.playback(&src.stream, &wt))
+                .map(|m| m.playback(&src.stream, &flv_tok))
                 .or_else(|| src.url.clone());
             let ts = src
                 .media
                 .as_ref()
-                .map(|m| m.ts_playback(&src.stream, &wt));
+                .map(|m| m.ts_playback(&src.stream, &ts_tok));
             let hls = src
                 .media
                 .as_ref()
@@ -1726,17 +1735,17 @@ pub async fn renew(
             let v = src.viewers.get_mut(&p.lease).unwrap();
             v.until = now + TTL;
             let (url, ts_url, hls_url, fmp4_hls_url) = if src.phase == "ready" {
-                let wt = v.ws_token(now);
+                let (flv_tok, ts_tok) = v.ws_token_pair(now);
                 let ht = v.hls_token(now);
                 let ws = src
                     .media
                     .as_ref()
-                    .map(|m| m.playback(&src.stream, &wt))
+                    .map(|m| m.playback(&src.stream, &flv_tok))
                     .or_else(|| src.url.clone());
                 let ts = src
                     .media
                     .as_ref()
-                    .map(|m| m.ts_playback(&src.stream, &wt));
+                    .map(|m| m.ts_playback(&src.stream, &ts_tok));
                 let hls = src
                     .media
                     .as_ref()

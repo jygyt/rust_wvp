@@ -176,6 +176,12 @@ impl Presence {
         }
         None
     }
+    pub fn active_platform_id(&self) -> Option<&str> {
+        self.sender
+            .as_ref()
+            .map(|(_, pid, _, _)| pid.as_str())
+            .filter(|s| !s.is_empty())
+    }
     pub fn ssrc_domain(&self, device: &str) -> Option<String> {
         if self.status(device) != "online" {
             return None;
@@ -486,9 +492,6 @@ impl Registrar {
             }
             return Some(reply("200 OK", ""));
         }
-        let Some(password) = self.cfg.passwords.get(id) else {
-            return Some(reply("403 Forbidden", ""));
-        };
         if let Some(last) = self.replies.get(id)
             && last.peer == peer
             && last.until > now
@@ -508,6 +511,10 @@ impl Registrar {
         let Some((gb35114_enabled,)) = dev_flags else {
             return Some(reply("403 Forbidden", ""));
         };
+        let password = self.cfg.passwords.get(id);
+        if gb35114_enabled == 0 && password.is_none() {
+            return Some(reply("403 Forbidden", ""));
+        }
         let contact = *req.headers.get("contact")?;
         let expires = contact
             .split(';')
@@ -549,6 +556,9 @@ impl Registrar {
                 false
             }
         } else {
+            let Some(password) = password else {
+                return Some(reply("403 Forbidden", ""));
+            };
             let auth = req
                 .headers
                 .get("authorization")
