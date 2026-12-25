@@ -17,6 +17,7 @@ import { Jt808Panel } from "./jt808";
 import { OnvifDiscoverDialog, OnvifPanel } from "./onvif-dialog";
 import { VendorSdkPanel } from "./vendor";
 import { SecurityPanel } from "./security";
+import { AiDrawer } from "./ai-drawer";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -45,6 +46,7 @@ import {
   Copy,
   Check,
   FileText,
+  Bot,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -381,6 +383,7 @@ function Devices({
   const [tab, view] = useState("overview"),
     [deviceProto, setDeviceProto] = useState<"gb28181" | "jt808" | "onvif" | "vendor">("gb28181"),
     [onvifOpen, setOnvifOpen] = useState(false),
+    [aiOpen, setAiOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
@@ -521,6 +524,14 @@ function Devices({
     <>
       <header className="bar">
         <Brand />
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setAiOpen((v) => !v)}
+        >
+          <Bot size={15} />
+          AI 助手
+        </Button>
         <Theme />
         <Button
           variant="ghost"
@@ -1056,11 +1067,17 @@ function Devices({
           void load();
         }}
       />
-      <SipLogsDrawer
+        <SipLogsDrawer
           device={diagDevice}
           canAdd={canAdd}
           onRefreshDevices={() => void load()}
           onClose={() => setDiagDeviceId(null)}
+        />
+        <AiDrawer
+          open={aiOpen}
+          canConfig={canUsers || canSip}
+          onClose={() => setAiOpen(false)}
+          onNavigate={(t) => view(t)}
         />
         {canPlay && (
           <ShareDialog

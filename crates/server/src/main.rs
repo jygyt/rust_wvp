@@ -1,3 +1,4 @@
+mod ai_assistant;
 mod alarm;
 mod audit;
 mod auth;
@@ -1188,6 +1189,23 @@ fn router(a: App) -> Router {
         .route(
             "/api/v1/security/sgcc-b/resources",
             get(security::sgcc_b_resources),
+        )
+        .route(
+            "/api/v1/ai/config",
+            get(ai_assistant::get_config).post(ai_assistant::set_config),
+        )
+        .route("/api/v1/ai/chat", post(ai_assistant::chat))
+        .route(
+            "/api/v1/ai/proposals",
+            get(ai_assistant::list_proposals),
+        )
+        .route(
+            "/api/v1/ai/proposals/{id}/confirm",
+            post(ai_assistant::confirm_proposal),
+        )
+        .route(
+            "/api/v1/ai/proposals/{id}/reject",
+            post(ai_assistant::reject_proposal),
         )
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))

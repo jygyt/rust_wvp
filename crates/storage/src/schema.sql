@@ -545,3 +545,25 @@ CREATE TABLE IF NOT EXISTS sgcc_b_resources(
   device_id TEXT NOT NULL DEFAULT '',
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS ai_settings(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  provider TEXT NOT NULL DEFAULT 'local_rule',
+  base_url TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  api_key TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS ai_proposals(
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  target_channel_id TEXT NOT NULL DEFAULT '',
+  params_json TEXT NOT NULL DEFAULT '{}',
+  summary TEXT NOT NULL,
+  impact TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  decided_at TEXT
+);

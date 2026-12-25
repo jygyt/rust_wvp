@@ -6499,3 +6499,188 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     .unwrap();
     assert!(sbody.contains("10010000001310000099"));
 }
+
+#[tokio::test]
+async fn t23_ai_assistant_rbac_confirmation_and_audit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let step = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen_secret = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let step_c = step.clone();
+    let seen_c = seen_secret.clone();
+
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |body: String| {
+            let s = step_c.clone();
+            let f = seen_c.clone();
+            async move {
+                if body.contains("sk-leak-999999") {
+                    f.store(true, Ordering::SeqCst);
+                }
+                let n = s.fetch_add(1, Ordering::SeqCst);
+                let tool_call = match n {
+                    0 => json!({
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "ptz_move", "arguments": "{\"channel_id\":\"ch-ai-2\",\"direction\":\"left\"}"}
+                    }),
+                    _ => json!({
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "stop_session", "arguments": "{\"channel_id\":\"ch-ai-1\"}"}
+                    }),
+                };
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "正在处理您的指令。",
+                            "tool_calls": [tool_call]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(l, mock_llm).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/ai.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+    let lr = call(&a, "login", "", Some(json!({"password":"Ai-Admin-12345","setup":true}))).await;
+    assert_eq!(lr.status(), 204);
+    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+
+    // Seed two devices/channels & an active viewer on ch-ai-1
+    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','AI-NVR')")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-ai-1','34020000001320000001','34020000001320000001','授权通道1','34020000001320000001','ON',1),('ch-ai-2','34020000001320000001','34020000001320000002','越权通道2','34020000001320000001','ON',1)")
+        .execute(&a.db)
+        .await
+        .unwrap();
+
+    // Restricted role: only ch-ai-1
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({
+                "name": "ai_op",
+                "description": "AI受限值守",
+                "actions": ["device:list", "live:play", "ptz:control"],
+                "scopes": ["ch-ai-1"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({
+                "username": "op_ai",
+                "password": "OpAi-Password-1234",
+                "roles": ["ai_op"]
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+    let ol = call(&a, "login", "", Some(json!({"username":"op_ai","password":"OpAi-Password-1234"}))).await;
+    assert_eq!(ol.status(), 204);
+    let op_cookie = ol.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let op_tok = op_cookie.strip_prefix("wvp=").unwrap();
+    let (_lease, _st) = a
+        .live
+        .seed_ready_for_test("ch-ai-1", op_tok, "op_ai", zlm::Media::local(addr))
+        .await;
+
+    // Configure loopback OpenAI-compatible LLM & verify api_key masking
+    let cr = call(
+        &a,
+        "ai/config",
+        &admin,
+        Some(json!({
+            "provider": "openai_compat",
+            "base_url": format!("http://{addr}/v1"),
+            "model": "mock-gpt",
+            "api_key": "sk-admin-key-xyz",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(cr.status(), 200);
+    let gs = String::from_utf8(
+        axum::body::to_bytes(call(&a, "ai/config", &admin, None).await.into_body(), 4096)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!gs.contains("sk-admin-key-xyz"));
+
+    // 1. Unauthorized tool call on ch-ai-2 -> 403 + secret scrubbed outbound
+    let denied = call(
+        &a,
+        "ai/chat",
+        &op_cookie,
+        Some(json!({"message": "请向左转动越权通道 sk-leak-999999"})),
+    )
+    .await;
+    assert_eq!(denied.status(), 403);
+    assert!(!seen_secret.load(Ordering::SeqCst), "secret leaked to LLM!");
+
+    // 2. Authorized control tool creates pending proposal WITHOUT executing yet
+    let prop_r = call(
+        &a,
+        "ai/chat",
+        &op_cookie,
+        Some(json!({"message": "请断开授权通道1的活跃会话"})),
+    )
+    .await;
+    assert_eq!(prop_r.status(), 200);
+    let pv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(prop_r.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    let prop_id = pv["proposals"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(pv["proposals"][0]["status"], "pending");
+    assert_eq!(a.live.count_viewers_by_owner(op_tok).await, 1);
+
+    // 3. Confirming proposal executes stop_session & writes audit logs
+    let cf = call(
+        &a,
+        &format!("ai/proposals/{prop_id}/confirm"),
+        &op_cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(cf.status(), 200);
+    let cfv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cf.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfv["status"], "executed");
+    assert_eq!(a.live.count_viewers_by_owner(op_tok).await, 0);
+
+    let audit_rows: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_logs")
+        .fetch_all(&a.db)
+        .await
+        .unwrap();
+    for expected in ["ai.tool.denied", "ai.proposal.created", "ai.proposal.confirm", "ai.tool.execute"] {
+        assert!(audit_rows.iter().any(|x| x == expected), "missing audit action {expected}");
+    }
+
+    srv.abort();
+}
