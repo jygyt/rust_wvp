@@ -11,7 +11,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
-use wvp_sip::gb2022::{self, MaskConfig, OsdConfig, SnapShotConfig, VideoEncodeProfile};
+use wvp_sip::gb2022::{
+    self, DeviceAlarmConfig, DeviceRecordConfig, DeviceUpgradeRequest, MaskConfig, OsdConfig,
+    SmartTrackConfig, SnapShotConfig, VideoEncodeProfile,
+};
 
 fn next_sn() -> u32 {
     rand::random::<u32>() % 999_999 + 1
@@ -366,5 +369,231 @@ pub async fn save_flip(
     .await
     .map_err(internal)?;
     audit::record(&a.db, &actor, "gb2022.flip.save", &channel_id, &norm).await;
+    Ok(Code::ACCEPTED)
+}
+
+async fn ensure_ops_row(db: &sqlx::SqlitePool, device_id: &str) -> Result<(), Code> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+        .bind(device_id)
+        .fetch_one(db)
+        .await
+        .map_err(internal)?;
+    if !exists {
+        return Err(Code::NOT_FOUND);
+    }
+    sqlx::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
+        .bind(device_id)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+pub async fn get_ops(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Result<Json<Value>, Code> {
+    auth::authorize(&a, &h, "device:list", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let r = sqlx::query(
+        "SELECT smart_track_json,sd_cards_json,upgrade_status,upgrade_version,upgrade_progress,upgrade_message,device_record_json,device_alarm_json,updated FROM device_gb2022_ops WHERE device_id=?",
+    )
+    .bind(&device_id)
+    .fetch_one(&a.db)
+    .await
+    .map_err(internal)?;
+    let parse_json = |col: &str, fallback: Value| {
+        serde_json::from_str::<Value>(&r.get::<String, _>(col)).unwrap_or(fallback)
+    };
+    Ok(Json(json!({
+        "device_id": device_id,
+        "smart_track": parse_json("smart_track_json", json!({})),
+        "sd_cards": parse_json("sd_cards_json", json!([])),
+        "upgrade": {
+            "status": r.get::<String, _>("upgrade_status"),
+            "version": r.get::<String, _>("upgrade_version"),
+            "progress": r.get::<i64, _>("upgrade_progress"),
+            "message": r.get::<String, _>("upgrade_message"),
+        },
+        "device_record": parse_json("device_record_json", json!({})),
+        "device_alarm": parse_json("device_alarm_json", json!({})),
+        "updated": r.get::<String, _>("updated"),
+    })))
+}
+
+pub async fn query_ops(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(p): Json<QueryInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let kind = if p.kind.trim().is_empty() {
+        "all"
+    } else {
+        p.kind.trim()
+    };
+    let types: &[&str] = match kind {
+        "sd" | "SDCardStatus" => &["SDCardStatus"],
+        "record" | "RecordPlanOpt" => &["RecordPlanOpt"],
+        "alarm" | "AlarmParamOpt" => &["AlarmParamOpt"],
+        "all" => &["SDCardStatus", "RecordPlanOpt", "AlarmParamOpt"],
+        _ => return Err(Code::BAD_REQUEST),
+    };
+    for t in types {
+        let sn = next_sn();
+        let xml = gb2022::build_config_download_xml(&device_id, sn, t);
+        sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
+    }
+    audit::record(&a.db, &actor, "gb2022.ops.query", &device_id, kind).await;
+    Ok(Code::ACCEPTED)
+}
+
+pub async fn smart_track(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(p): Json<SmartTrackConfig>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "ptz:control", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let sn = next_sn();
+    let xml = gb2022::build_smart_track_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
+    sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
+    let raw = serde_json::to_string(&p).map_err(internal)?;
+    sqlx::query(
+        "UPDATE device_gb2022_ops SET smart_track_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+    )
+    .bind(raw)
+    .bind(&device_id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    audit::record(&a.db, &actor, "gb2022.ops.smart_track", &device_id, &p.mode).await;
+    Ok(Code::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+pub struct SdManageInput {
+    pub slot: u8,
+    pub action: String,
+}
+
+pub async fn sd_manage(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(p): Json<SdManageInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let sn = next_sn();
+    let xml =
+        gb2022::build_sd_manage_xml(&device_id, sn, p.slot, &p.action).ok_or(Code::BAD_REQUEST)?;
+    sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
+    audit::record(
+        &a.db,
+        &actor,
+        "gb2022.ops.sd_manage",
+        &device_id,
+        &format!("slot={} action={}", p.slot, p.action),
+    )
+    .await;
+    Ok(Code::ACCEPTED)
+}
+
+pub async fn device_upgrade(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(p): Json<DeviceUpgradeRequest>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let sn = next_sn();
+    let xml = gb2022::build_device_upgrade_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
+    sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
+    sqlx::query(
+        "UPDATE device_gb2022_ops SET upgrade_status='queued',upgrade_version=?,upgrade_progress=0,upgrade_message='已下发升级信令',updated=CURRENT_TIMESTAMP WHERE device_id=?",
+    )
+    .bind(p.firmware_version.trim())
+    .bind(&device_id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "gb2022.ops.upgrade",
+        &device_id,
+        p.firmware_version.trim(),
+    )
+    .await;
+    Ok(Code::ACCEPTED)
+}
+
+pub async fn save_device_record(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(p): Json<DeviceRecordConfig>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let sn = next_sn();
+    let xml =
+        gb2022::build_device_record_config_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
+    sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
+    let raw = serde_json::to_string(&p).map_err(internal)?;
+    sqlx::query(
+        "UPDATE device_gb2022_ops SET device_record_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+    )
+    .bind(raw)
+    .bind(&device_id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "gb2022.ops.record_config",
+        &device_id,
+        &format!("enabled={} days={}", p.enabled, p.retention_days),
+    )
+    .await;
+    Ok(Code::ACCEPTED)
+}
+
+pub async fn save_device_alarm(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(p): Json<DeviceAlarmConfig>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", &device_id).await?;
+    ensure_ops_row(&a.db, &device_id).await?;
+    let sn = next_sn();
+    let xml =
+        gb2022::build_device_alarm_config_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
+    sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
+    let raw = serde_json::to_string(&p).map_err(internal)?;
+    sqlx::query(
+        "UPDATE device_gb2022_ops SET device_alarm_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+    )
+    .bind(raw)
+    .bind(&device_id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "gb2022.ops.alarm_config",
+        &device_id,
+        &format!("enabled={} sens={}", p.enabled, p.sensitivity),
+    )
+    .await;
     Ok(Code::ACCEPTED)
 }

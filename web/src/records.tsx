@@ -193,6 +193,7 @@ export function Records({
   const [playOffset, setPlayOffset] = useState(0);
   const [paused, setPaused] = useState(false);
   const [scale, setScale] = useState("1");
+  const [keyframeOnly, setKeyframeOnly] = useState(false);
   const [pbHint, setPbHint] = useState("");
   const [pbProto, setPbProto] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -510,6 +511,7 @@ export function Records({
       setPlayOffset(0);
       setPaused(false);
       setScale("1");
+      setKeyframeOnly(false);
     } catch (e) {
       setPbHint("");
       setError((e as Error).message);
@@ -529,7 +531,7 @@ export function Records({
   }
 
   async function controlPlayback(
-    action: "play" | "pause" | "scale" | "seek",
+    action: "play" | "pause" | "scale" | "reverse" | "keyframe" | "seek",
     extra?: { scale?: number; offset_secs?: number },
   ) {
     if (!lease || !selectedId) return;
@@ -541,10 +543,19 @@ export function Records({
       });
       if (!r.ok) throw Error("流控指令发送失败");
       if (action === "pause") setPaused(true);
-      if (action === "play") setPaused(false);
-      if (action === "scale" && extra?.scale) {
+      if (action === "play") {
+        setPaused(false);
+        setKeyframeOnly(false);
+      }
+      if ((action === "scale" || action === "reverse") && extra?.scale) {
         setScale(String(extra.scale));
         setPaused(false);
+        setKeyframeOnly(false);
+      }
+      if (action === "keyframe") {
+        setScale(String(extra?.scale ?? 4));
+        setPaused(false);
+        setKeyframeOnly(true);
       }
       if (action === "seek" && typeof extra?.offset_secs === "number") {
         setPlayOffset(extra.offset_secs);
@@ -1032,7 +1043,7 @@ export function Records({
                 <span className="protocol">
                   {pbProto}
                   {sourceTab === "device"
-                    ? ` · ${scale}x${paused ? " · 已暂停" : ""}`
+                    ? ` · ${Number(scale) < 0 ? `倒放 ${scale}x` : `${scale}x`}${keyframeOnly ? " · 关键帧" : ""}${paused ? " · 已暂停" : ""}`
                     : ""}
                 </span>
               )}
@@ -1074,11 +1085,40 @@ export function Records({
                     })
                   }
                 >
+                  <option value="-4">-4.0x 倒放</option>
+                  <option value="-2">-2.0x 倒放</option>
+                  <option value="-1">-1.0x 倒放</option>
                   <option value="0.5">0.5x</option>
                   <option value="1">1.0x</option>
                   <option value="2">2.0x</option>
                   <option value="4">4.0x</option>
                 </select>
+                <Button
+                  size="sm"
+                  variant={Number(scale) < 0 ? "default" : "outline"}
+                  disabled={!lease}
+                  onClick={() =>
+                    void controlPlayback(
+                      Number(scale) < 0 ? "scale" : "reverse",
+                      { scale: Number(scale) < 0 ? 1 : -1 },
+                    )
+                  }
+                >
+                  {Number(scale) < 0 ? "恢复正放" : "倒放 -1x"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={keyframeOnly ? "default" : "outline"}
+                  disabled={!lease}
+                  onClick={() =>
+                    void controlPlayback(
+                      keyframeOnly ? "scale" : "keyframe",
+                      { scale: keyframeOnly ? 1 : 4 },
+                    )
+                  }
+                >
+                  {keyframeOnly ? "退出抽帧" : "关键帧抽帧"}
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"

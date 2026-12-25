@@ -863,6 +863,28 @@ fn router(a: App) -> Router {
         .route("/api/v1/channels/{id}/gb2022/osd", post(gb2022::save_osd))
         .route("/api/v1/channels/{id}/gb2022/mask", post(gb2022::save_mask))
         .route("/api/v1/channels/{id}/gb2022/flip", post(gb2022::save_flip))
+        .route("/api/v1/devices/{id}/gb2022-ops", get(gb2022::get_ops))
+        .route("/api/v1/devices/{id}/gb2022-ops/query", post(gb2022::query_ops))
+        .route(
+            "/api/v1/devices/{id}/gb2022-ops/smart-track",
+            post(gb2022::smart_track),
+        )
+        .route(
+            "/api/v1/devices/{id}/gb2022-ops/sd-manage",
+            post(gb2022::sd_manage),
+        )
+        .route(
+            "/api/v1/devices/{id}/gb2022-ops/upgrade",
+            post(gb2022::device_upgrade),
+        )
+        .route(
+            "/api/v1/devices/{id}/gb2022-ops/record-config",
+            post(gb2022::save_device_record),
+        )
+        .route(
+            "/api/v1/devices/{id}/gb2022-ops/alarm-config",
+            post(gb2022::save_device_alarm),
+        )
         .route("/api/v1/channels/{id}/talk", get(talk::status))
         .route("/api/v1/channels/{id}/talk/start", post(talk::start))
         .route("/api/v1/channels/{id}/talk/webrtc", post(talk::offer))

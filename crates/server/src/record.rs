@@ -37,6 +37,7 @@ struct PlaybackSession {
     phase: &'static str,
     paused: bool,
     scale: f64,
+    keyframe_only: bool,
     media: Option<Media>,
     expires: Instant,
     tokens: Vec<(String, Instant)>,
@@ -267,6 +268,7 @@ pub(crate) async fn playback_start_internal(
             phase: "starting",
             paused: false,
             scale: 1.0,
+            keyframe_only: false,
             media: Some(media.clone()),
             expires: Instant::now() + PB_TTL,
             tokens: Vec::new(),
@@ -478,6 +480,7 @@ pub async fn playback_renew(
         "hls_url": hls_url,
         "paused": s.paused,
         "scale": s.scale,
+        "keyframe_only": s.keyframe_only,
         "ssrc": s.ssrc,
     })))
 }
@@ -511,10 +514,24 @@ pub async fn playback_control(
         let body = sip::record::format_mansrtsp(&p.action, p.scale, p.offset_secs, 1)?;
         match p.action.as_str() {
             "pause" => s.paused = true,
-            "play" => s.paused = false,
+            "play" => {
+                s.paused = false;
+                s.keyframe_only = false;
+            }
             "scale" => {
                 s.paused = false;
                 s.scale = p.scale.unwrap_or(1.0);
+                s.keyframe_only = false;
+            }
+            "reverse" => {
+                s.paused = false;
+                s.scale = p.scale.unwrap_or(-1.0);
+                s.keyframe_only = false;
+            }
+            "keyframe" => {
+                s.paused = false;
+                s.scale = p.scale.unwrap_or(4.0);
+                s.keyframe_only = true;
             }
             "seek" => s.paused = false,
             _ => {}

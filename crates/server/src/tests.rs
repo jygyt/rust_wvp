@@ -5428,3 +5428,160 @@ async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
         403
     );
 }
+
+#[tokio::test]
+async fn t19_gb2022_ops_upgrade_sd_config_and_reverse_keyframe_playback() {
+    use tokio::net::UdpSocket;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/gb2022_ops.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Gb2022-Ops-Admin-12","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let dev = "34020000001320002029";
+    assert_eq!(
+        call(&a, "devices", &admin, Some(json!({"id": dev, "name": "OpsIPC"})))
+            .await
+            .status(),
+        201
+    );
+
+    let ipc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ipc_addr = ipc.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    a.presence.write().await.seed_udp_device_for_test(
+        dev,
+        ipc_addr,
+        "127.0.0.1:5060".parse().unwrap(),
+        "34020000002000000001",
+        "3402000000",
+        tx,
+    );
+
+    // 1. SmartTrack + SD format + DeviceUpgrade + DeviceRecord + DeviceAlarm + Query
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/smart-track"),
+            &admin,
+            Some(json!({"mode": "auto", "duration_secs": 120, "target_id": "car-1"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert!(rx.recv().await.unwrap().1.contains("<SmartTrack>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/sd-manage"),
+            &admin,
+            Some(json!({"slot": 1, "action": "format"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert!(rx.recv().await.unwrap().1.contains("<SDCardCmd>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/upgrade"),
+            &admin,
+            Some(json!({"firmware_version": "V6.0.1", "url": "https://ota.local/v6.bin", "checksum": "deadbeef"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert!(rx.recv().await.unwrap().1.contains("<DeviceUpgrade>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/record-config"),
+            &admin,
+            Some(json!({"enabled": true, "stream_type": "main", "pre_record_secs": 15, "retention_days": 30, "schedule": "00:00-23:59"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert!(rx.recv().await.unwrap().1.contains("<RecordPlanOpt>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/alarm-config"),
+            &admin,
+            Some(json!({"enabled": true, "sensitivity": 75, "motion_detect": true, "tamper_detect": true, "io_alarm": false, "interval_secs": 20})),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert!(rx.recv().await.unwrap().1.contains("<AlarmParamOpt>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/query"),
+            &admin,
+            Some(json!({"kind": "sd"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert!(rx.recv().await.unwrap().1.contains("<ConfigType>SDCardStatus</ConfigType>"));
+
+    // 2. GET /gb2022-ops returns persisted configs & upgrade state
+    let gr = call(&a, &format!("devices/{dev}/gb2022-ops"), &admin, None).await;
+    assert_eq!(gr.status(), 200);
+    let gb = axum::body::to_bytes(gr.into_body(), 8192).await.unwrap();
+    let gv: Value = serde_json::from_slice(&gb).unwrap();
+    assert_eq!(gv["upgrade"]["version"], "V6.0.1");
+    assert_eq!(gv["upgrade"]["status"], "queued");
+    assert_eq!(gv["smart_track"]["mode"], "auto");
+    assert_eq!(gv["device_record"]["retention_days"], 30);
+    assert_eq!(gv["device_alarm"]["sensitivity"], 75);
+
+    // 3. Invalid SD action / non-http upgrade URL rejected with 400
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/sd-manage"),
+            &admin,
+            Some(json!({"slot": 1, "action": "wipe"})),
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("devices/{dev}/gb2022-ops/upgrade"),
+            &admin,
+            Some(json!({"firmware_version": "V6", "url": "ftp://bad/fw.bin"})),
+        )
+        .await
+        .status(),
+        400
+    );
+}

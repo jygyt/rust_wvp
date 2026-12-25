@@ -448,6 +448,9 @@ impl Registrar {
                 if let Some(code) = self.receive_alarm_or_position(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
+                if let Some(code) = self.receive_gb2022_response(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
                 return Some(reply("400 Bad Request", ""));
             }
             if !keepalive(&req.body, id) {

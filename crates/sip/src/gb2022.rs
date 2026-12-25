@@ -409,6 +409,250 @@ pub fn parse_video_encode_xml(body: &str) -> Option<VideoEncodeProfile> {
     Some(VideoEncodeProfile { main, sub })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartTrackConfig {
+    pub mode: String,
+    pub duration_secs: u32,
+    #[serde(default)]
+    pub target_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdCardInfo {
+    pub slot: u8,
+    pub status: String,
+    pub total_mb: u64,
+    pub free_mb: u64,
+    pub format: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceUpgradeRequest {
+    pub firmware_version: String,
+    pub url: String,
+    #[serde(default)]
+    pub checksum: String,
+    #[serde(default)]
+    pub manufacturer: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeNotify {
+    pub status: String,
+    pub progress: u8,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRecordConfig {
+    pub enabled: bool,
+    pub stream_type: String,
+    pub pre_record_secs: u32,
+    pub retention_days: u32,
+    pub schedule: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAlarmConfig {
+    pub enabled: bool,
+    pub sensitivity: u8,
+    pub motion_detect: bool,
+    pub tamper_detect: bool,
+    pub io_alarm: bool,
+    pub interval_secs: u32,
+}
+
+pub fn build_smart_track_xml(
+    device_code: &str,
+    sn: u32,
+    cfg: &SmartTrackConfig,
+) -> Option<String> {
+    let mode = cfg.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "off" | "auto" | "manual")
+        || cfg.duration_secs > 3600
+        || cfg.target_id.chars().count() > 32
+    {
+        return None;
+    }
+    Some(format!(
+        "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceControl</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID><SmartTrack><Mode>{mode}</Mode><Duration>{}</Duration><TargetID>{}</TargetID></SmartTrack></Control>\r\n",
+        xml_escape(device_code),
+        cfg.duration_secs,
+        xml_escape(cfg.target_id.trim())
+    ))
+}
+
+pub fn build_sd_manage_xml(
+    device_code: &str,
+    sn: u32,
+    slot: u8,
+    action: &str,
+) -> Option<String> {
+    let act = action.trim().to_ascii_lowercase();
+    if !(1..=8).contains(&slot) || !matches!(act.as_str(), "format" | "unmount" | "repair") {
+        return None;
+    }
+    Some(format!(
+        "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceControl</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID><SDCardCmd><Slot>{slot}</Slot><Action>{act}</Action></SDCardCmd></Control>\r\n",
+        xml_escape(device_code)
+    ))
+}
+
+pub fn parse_sd_status_xml(body: &str) -> Option<Vec<SdCardInfo>> {
+    let doc = Document::parse(body).ok()?;
+    let root = doc.root_element();
+    let container = xml_child(root, "SDCardStatus")?;
+    let mut cards = Vec::new();
+    for card in container.children().filter(|c| c.has_tag_name("Card")) {
+        let slot = xml_text(card, "Slot").and_then(|v| v.parse().ok()).unwrap_or(1);
+        let status = xml_text(card, "Status").unwrap_or("unknown").to_owned();
+        let total_mb = xml_text(card, "TotalMB").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let free_mb = xml_text(card, "FreeMB").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let format = xml_text(card, "Format").unwrap_or("").to_owned();
+        cards.push(SdCardInfo {
+            slot,
+            status,
+            total_mb,
+            free_mb,
+            format,
+        });
+    }
+    Some(cards)
+}
+
+pub fn build_device_upgrade_xml(
+    device_code: &str,
+    sn: u32,
+    req: &DeviceUpgradeRequest,
+) -> Option<String> {
+    let ver = req.firmware_version.trim();
+    let url = req.url.trim();
+    if ver.is_empty()
+        || ver.chars().count() > 64
+        || !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.len() > 512
+        || req.checksum.chars().count() > 128
+        || req.manufacturer.chars().count() > 64
+    {
+        return None;
+    }
+    Some(format!(
+        "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceControl</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID><DeviceUpgrade><FirmwareVersion>{}</FirmwareVersion><URL>{}</URL><Checksum>{}</Checksum><Manufacturer>{}</Manufacturer></DeviceUpgrade></Control>\r\n",
+        xml_escape(device_code),
+        xml_escape(ver),
+        xml_escape(url),
+        xml_escape(req.checksum.trim()),
+        xml_escape(req.manufacturer.trim())
+    ))
+}
+
+pub fn parse_upgrade_notify_xml(body: &str) -> Option<UpgradeNotify> {
+    let doc = Document::parse(body).ok()?;
+    let root = doc.root_element();
+    if xml_text(root, "CmdType")? != "DeviceUpgrade" {
+        return None;
+    }
+    let container = xml_child(root, "DeviceUpgrade").unwrap_or(root);
+    let status = xml_text(container, "Status")
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let progress = xml_text(container, "Progress")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+        .min(100);
+    let message = xml_text(container, "Message")
+        .or_else(|| xml_text(container, "Result"))
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    Some(UpgradeNotify {
+        status,
+        progress,
+        message,
+    })
+}
+
+pub fn build_device_record_config_xml(
+    device_code: &str,
+    sn: u32,
+    cfg: &DeviceRecordConfig,
+) -> Option<String> {
+    let st = cfg.stream_type.trim().to_ascii_lowercase();
+    let sched = cfg.schedule.trim();
+    if !matches!(st.as_str(), "main" | "sub")
+        || cfg.pre_record_secs > 600
+        || !(1..=3650).contains(&cfg.retention_days)
+        || sched.is_empty()
+        || sched.chars().count() > 64
+    {
+        return None;
+    }
+    Some(format!(
+        "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceConfig</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID><RecordPlanOpt><Enabled>{}</Enabled><StreamType>{st}</StreamType><PreRecordSecs>{}</PreRecordSecs><RetentionDays>{}</RetentionDays><Schedule>{}</Schedule></RecordPlanOpt></Control>\r\n",
+        xml_escape(device_code),
+        u8::from(cfg.enabled),
+        cfg.pre_record_secs,
+        cfg.retention_days,
+        xml_escape(sched)
+    ))
+}
+
+pub fn parse_device_record_config_xml(body: &str) -> Option<DeviceRecordConfig> {
+    let doc = Document::parse(body).ok()?;
+    let root = doc.root_element();
+    let node = xml_child(root, "RecordPlanOpt")?;
+    Some(DeviceRecordConfig {
+        enabled: matches!(xml_text(node, "Enabled"), Some("1" | "true" | "ON")),
+        stream_type: xml_text(node, "StreamType").unwrap_or("main").to_owned(),
+        pre_record_secs: xml_text(node, "PreRecordSecs")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        retention_days: xml_text(node, "RetentionDays")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7),
+        schedule: xml_text(node, "Schedule").unwrap_or("00:00-23:59").to_owned(),
+    })
+}
+
+pub fn build_device_alarm_config_xml(
+    device_code: &str,
+    sn: u32,
+    cfg: &DeviceAlarmConfig,
+) -> Option<String> {
+    if !(1..=100).contains(&cfg.sensitivity) || cfg.interval_secs > 3600 {
+        return None;
+    }
+    Some(format!(
+        "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceConfig</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID><AlarmParamOpt><Enabled>{}</Enabled><Sensitivity>{}</Sensitivity><MotionDetect>{}</MotionDetect><TamperDetect>{}</TamperDetect><IOAlarm>{}</IOAlarm><IntervalSecs>{}</IntervalSecs></AlarmParamOpt></Control>\r\n",
+        xml_escape(device_code),
+        u8::from(cfg.enabled),
+        cfg.sensitivity,
+        u8::from(cfg.motion_detect),
+        u8::from(cfg.tamper_detect),
+        u8::from(cfg.io_alarm),
+        cfg.interval_secs
+    ))
+}
+
+pub fn parse_device_alarm_config_xml(body: &str) -> Option<DeviceAlarmConfig> {
+    let doc = Document::parse(body).ok()?;
+    let root = doc.root_element();
+    let node = xml_child(root, "AlarmParamOpt")?;
+    Some(DeviceAlarmConfig {
+        enabled: matches!(xml_text(node, "Enabled"), Some("1" | "true" | "ON")),
+        sensitivity: xml_text(node, "Sensitivity")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50),
+        motion_detect: matches!(xml_text(node, "MotionDetect"), Some("1" | "true" | "ON")),
+        tamper_detect: matches!(xml_text(node, "TamperDetect"), Some("1" | "true" | "ON")),
+        io_alarm: matches!(xml_text(node, "IOAlarm"), Some("1" | "true" | "ON")),
+        interval_secs: xml_text(node, "IntervalSecs")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +780,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed_enc, enc);
+    }
+
+    #[test]
+    fn gb2022_ops_track_sd_upgrade_record_and_alarm_roundtrip() {
+        let track = SmartTrackConfig {
+            mode: "auto".into(),
+            duration_secs: 60,
+            target_id: "t-1".into(),
+        };
+        assert!(
+            build_smart_track_xml("34020000001320000001", 21, &track)
+                .unwrap()
+                .contains("<SmartTrack>")
+        );
+
+        assert!(
+            build_sd_manage_xml("34020000001320000001", 22, 1, "format")
+                .unwrap()
+                .contains("<SDCardCmd>")
+        );
+        assert!(build_sd_manage_xml("34020000001320000001", 22, 1, "destroy").is_none());
+
+        let cards = parse_sd_status_xml(
+            "<Response><CmdType>ConfigDownload</CmdType><SN>23</SN><DeviceID>34020000001320000001</DeviceID><SDCardStatus><Card><Slot>1</Slot><Status>normal</Status><TotalMB>65536</TotalMB><FreeMB>12000</FreeMB><Format>FAT32</Format></Card></SDCardStatus></Response>",
+        )
+        .unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].total_mb, 65536);
+
+        let upg = DeviceUpgradeRequest {
+            firmware_version: "V5.8.2".into(),
+            url: "https://ota.local/fw.bin".into(),
+            checksum: "abc123".into(),
+            manufacturer: "HIK".into(),
+        };
+        assert!(
+            build_device_upgrade_xml("34020000001320000001", 24, &upg)
+                .unwrap()
+                .contains("<DeviceUpgrade>")
+        );
+        let notif = parse_upgrade_notify_xml(
+            "<Notify><CmdType>DeviceUpgrade</CmdType><SN>25</SN><DeviceID>34020000001320000001</DeviceID><Status>flashing</Status><Progress>75</Progress><Message>writing</Message></Notify>",
+        )
+        .unwrap();
+        assert_eq!(notif.status, "flashing");
+        assert_eq!(notif.progress, 75);
+
+        let rec = DeviceRecordConfig {
+            enabled: true,
+            stream_type: "main".into(),
+            pre_record_secs: 10,
+            retention_days: 15,
+            schedule: "00:00-23:59".into(),
+        };
+        let rec_xml = build_device_record_config_xml("34020000001320000001", 26, &rec).unwrap();
+        assert_eq!(
+            parse_device_record_config_xml(&rec_xml.replace("<Control>", "<Response>").replace("</Control>", "</Response>")).unwrap(),
+            rec
+        );
+
+        let alm = DeviceAlarmConfig {
+            enabled: true,
+            sensitivity: 80,
+            motion_detect: true,
+            tamper_detect: false,
+            io_alarm: true,
+            interval_secs: 30,
+        };
+        let alm_xml = build_device_alarm_config_xml("34020000001320000001", 27, &alm).unwrap();
+        assert_eq!(
+            parse_device_alarm_config_xml(&alm_xml.replace("<Control>", "<Response>").replace("</Control>", "</Response>")).unwrap(),
+            alm
+        );
     }
 }

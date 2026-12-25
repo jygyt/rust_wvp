@@ -217,11 +217,33 @@ pub fn format_mansrtsp(
         )),
         "scale" => {
             let s = scale.ok_or(Code::BAD_REQUEST)?;
-            if !s.is_finite() || !(0.5..=4.0).contains(&s) {
+            let ok = s.is_finite()
+                && ((0.5..=4.0).contains(&s) || (-4.0..=-1.0).contains(&s));
+            if !ok {
                 return Err(Code::BAD_REQUEST);
             }
             Ok(format!(
                 "PLAY MANSRTSP/1.0\r\nCSeq: {cseq}\r\nScale: {s:.1}\r\n"
+            ))
+        }
+        "reverse" => {
+            let s = scale.unwrap_or(-1.0);
+            if !s.is_finite() || !(-4.0..=-1.0).contains(&s) {
+                return Err(Code::BAD_REQUEST);
+            }
+            Ok(format!(
+                "PLAY MANSRTSP/1.0\r\nCSeq: {cseq}\r\nScale: {s:.1}\r\n"
+            ))
+        }
+        "keyframe" => {
+            let s = scale.unwrap_or(4.0);
+            let ok = s.is_finite()
+                && ((1.0..=8.0).contains(&s) || (-4.0..=-1.0).contains(&s));
+            if !ok {
+                return Err(Code::BAD_REQUEST);
+            }
+            Ok(format!(
+                "PLAY MANSRTSP/1.0\r\nCSeq: {cseq}\r\nScale: {s:.1}\r\nX-Keyframe-Only: 1\r\n"
             ))
         }
         "seek" => {
@@ -231,5 +253,22 @@ pub fn format_mansrtsp(
             ))
         }
         _ => Err(Code::BAD_REQUEST),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t19_mansrtsp_supports_reverse_negative_scale_and_keyframe() {
+        let rev = format_mansrtsp("scale", Some(-2.0), None, 3).unwrap();
+        assert!(rev.contains("Scale: -2.0"));
+        assert!(format_mansrtsp("scale", Some(-5.0), None, 3).is_err());
+        assert!(format_mansrtsp("scale", Some(0.0), None, 3).is_err());
+        let rev_cmd = format_mansrtsp("reverse", Some(-1.0), None, 4).unwrap();
+        assert!(rev_cmd.contains("Scale: -1.0"));
+        let kf = format_mansrtsp("keyframe", Some(4.0), None, 5).unwrap();
+        assert!(kf.contains("X-Keyframe-Only: 1"));
     }
 }

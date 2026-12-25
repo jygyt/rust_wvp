@@ -427,3 +427,15 @@ CREATE TABLE IF NOT EXISTS channel_gb2022_configs(
   last_snapshot_at TEXT,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS device_gb2022_ops(
+  device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+  smart_track_json TEXT NOT NULL DEFAULT '{}',
+  sd_cards_json TEXT NOT NULL DEFAULT '[]',
+  upgrade_status TEXT NOT NULL DEFAULT 'idle',
+  upgrade_version TEXT NOT NULL DEFAULT '',
+  upgrade_progress INTEGER NOT NULL DEFAULT 0,
+  upgrade_message TEXT NOT NULL DEFAULT '',
+  device_record_json TEXT NOT NULL DEFAULT '{}',
+  device_alarm_json TEXT NOT NULL DEFAULT '{}',
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

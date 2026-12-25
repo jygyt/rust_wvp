@@ -46,13 +46,89 @@ impl Registrar {
     ) -> Option<&'static str> {
         let doc = roxmltree::Document::parse(body).ok()?;
         let root = doc.root_element();
-        if !root.has_tag_name("Response") {
+        if !(root.has_tag_name("Response") || root.has_tag_name("Notify")) {
             return None;
         }
         let cmd = xml_text(root, "CmdType")?;
-        if !matches!(cmd, "PTZPosition" | "ConfigDownload" | "DeviceConfig") {
+        if !matches!(
+            cmd,
+            "PTZPosition" | "ConfigDownload" | "DeviceConfig" | "DeviceUpgrade"
+        ) {
             return None;
         }
+
+        // Device-level 2022 ops responses/notifications (Upgrade / SDCardStatus / RecordPlanOpt / AlarmParamOpt)
+        if cmd == "DeviceUpgrade" {
+            let notif = gb2022::parse_upgrade_notify_xml(body)?;
+            let _ = sqlx::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
+                .bind(device_id)
+                .execute(&self.db)
+                .await;
+            let _ = sqlx::query(
+                "UPDATE device_gb2022_ops SET upgrade_status=?,upgrade_progress=?,upgrade_message=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+            )
+            .bind(&notif.status)
+            .bind(i64::from(notif.progress))
+            .bind(&notif.message)
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
+            return Some("200 OK");
+        }
+
+        let mut handled_ops = false;
+        if let Some(cards) = gb2022::parse_sd_status_xml(body)
+            && let Ok(raw) = serde_json::to_string(&cards)
+        {
+            let _ = sqlx::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
+                .bind(device_id)
+                .execute(&self.db)
+                .await;
+            let _ = sqlx::query(
+                "UPDATE device_gb2022_ops SET sd_cards_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+            )
+            .bind(raw)
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
+            handled_ops = true;
+        }
+        if let Some(rec) = gb2022::parse_device_record_config_xml(body)
+            && let Ok(raw) = serde_json::to_string(&rec)
+        {
+            let _ = sqlx::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
+                .bind(device_id)
+                .execute(&self.db)
+                .await;
+            let _ = sqlx::query(
+                "UPDATE device_gb2022_ops SET device_record_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+            )
+            .bind(raw)
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
+            handled_ops = true;
+        }
+        if let Some(alm) = gb2022::parse_device_alarm_config_xml(body)
+            && let Ok(raw) = serde_json::to_string(&alm)
+        {
+            let _ = sqlx::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
+                .bind(device_id)
+                .execute(&self.db)
+                .await;
+            let _ = sqlx::query(
+                "UPDATE device_gb2022_ops SET device_alarm_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
+            )
+            .bind(raw)
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
+            handled_ops = true;
+        }
+        if handled_ops {
+            return Some("200 OK");
+        }
+
         let target_code = xml_text(root, "DeviceID").unwrap_or(device_id);
         let channel_id: Option<String> = sqlx::query_scalar(
             "SELECT channel_id FROM channels WHERE device_id=? AND code=? LIMIT 1",
