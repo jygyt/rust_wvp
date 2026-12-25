@@ -64,12 +64,9 @@ pub async fn save_config(
 ) -> Result<Json<Value>, Code> {
     let actor = authorize(&a, &h, "sip:configure", "*").await?;
     let _guard = a.settings.lock.lock().await;
-    let mut passwords = a
-        .settings
-        .read()
-        .await?
-        .map(|cfg| cfg.passwords)
-        .unwrap_or_default();
+    let existing = a.settings.read().await?;
+    let auto_sync_info = existing.as_ref().is_none_or(|cfg| cfg.auto_sync_info);
+    let mut passwords = existing.map(|cfg| cfg.passwords).unwrap_or_default();
     for (id, password) in change.passwords {
         if !digits(&id, 20) || password.trim().is_empty() || password.len() > 256 {
             return Err(Code::BAD_REQUEST);
@@ -89,6 +86,7 @@ pub async fn save_config(
         platform_id: change.platform_id,
         realm: change.realm,
         tcp: change.tcp,
+        auto_sync_info,
         passwords,
     };
     cfg.validate().map_err(|_| Code::BAD_REQUEST)?;

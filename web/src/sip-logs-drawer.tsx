@@ -1,6 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, RefreshCw, X } from "lucide-react";
+import { Check, Copy, RefreshCw, Rss, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+
+export type DeviceInfoSummary = {
+  id: string;
+  name: string;
+  status?: string;
+  manufacturer?: string;
+  model?: string;
+  firmware?: string;
+  max_channels?: number;
+  device_status?: string;
+  device_reason?: string;
+  info_updated?: string | null;
+  status_updated?: string | null;
+  subscribed?: boolean;
+};
 
 type TraceEntry = {
   time_ms: number;
@@ -23,11 +38,24 @@ function fmtTime(ms: number) {
   ).padStart(3, "0")}`;
 }
 
+function fmtIso(raw?: string | null) {
+  if (!raw) return "—";
+  const iso = raw.includes("T") ? raw : raw.replace(" ", "T") + "Z";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? raw
+    : d.toLocaleString("zh-CN", { hour12: false });
+}
+
 export function SipLogsDrawer({
   device,
+  canAdd = false,
+  onRefreshDevices,
   onClose,
 }: {
-  device: { id: string; name: string } | null;
+  device: DeviceInfoSummary | null;
+  canAdd?: boolean;
+  onRefreshDevices?: () => void;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -35,6 +63,8 @@ export function SipLogsDrawer({
   const [dir, setDir] = useState<"ALL" | "IN" | "OUT">("ALL");
   const [auto, setAuto] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState("");
+  const [actionMsg, setActionMsg] = useState("");
   const [error, setError] = useState("");
   const [updated, setUpdated] = useState("");
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -61,19 +91,57 @@ export function SipLogsDrawer({
     }
   }, [device]);
 
+  async function trigger(kind: "info" | "subscribe") {
+    if (!device) return;
+    setActionBusy(kind);
+    setActionMsg("");
+    setError("");
+    try {
+      const res = await fetch(`/api/v1/devices/${device.id}/${kind}`, {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!res.ok) {
+        if (res.status === 401) location.reload();
+        throw Error(
+          res.status === 409
+            ? "设备当前不在线，无法发送指令"
+            : res.status === 403
+              ? "没有设备配置权限"
+              : "指令下发失败",
+        );
+      }
+      setActionMsg(
+        kind === "info"
+          ? "已排队发送 DeviceInfo / DeviceStatus 查询，稍后刷新查看。"
+          : "已排队发送 Catalog SUBSCRIBE 目录订阅。",
+      );
+      setTimeout(() => {
+        void load();
+        onRefreshDevices?.();
+      }, 600);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setActionBusy("");
+    }
+  }
+
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     if (device) {
       setEntries(undefined);
       setError("");
+      setActionMsg("");
       setDir("ALL");
       if (!dialog.open) dialog.showModal();
       void load();
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [device, load]);
+  }, [device?.id, load]);
 
   useEffect(() => {
     if (!device || !auto) return;
@@ -111,7 +179,7 @@ export function SipLogsDrawer({
       <div className="drawer-head">
         <div>
           <h1 id="sip-drawer-title">
-            SIP 信令诊断 · {device?.name ?? "—"}
+            设备详情与信令 · {device?.name ?? "—"}
           </h1>
           <small className="mono">
             {device?.id ?? "—"}
@@ -122,6 +190,80 @@ export function SipLogsDrawer({
           <X size={18} />
         </button>
       </div>
+
+      {device && (
+        <div className="drawer-meta">
+          <div className="drawer-kv">
+            <div>
+              <span>厂商</span>
+              <strong>{device.manufacturer || "—"}</strong>
+            </div>
+            <div>
+              <span>型号</span>
+              <strong className="mono">{device.model || "—"}</strong>
+            </div>
+            <div>
+              <span>固件版本</span>
+              <strong className="mono">{device.firmware || "—"}</strong>
+            </div>
+            <div>
+              <span>声明通道数</span>
+              <strong className="num">
+                {device.max_channels && device.max_channels > 0
+                  ? device.max_channels
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <span>运行状态</span>
+              <strong>
+                {device.device_status || "—"}
+                {device.device_reason ? ` (${device.device_reason})` : ""}
+              </strong>
+            </div>
+            <div>
+              <span>目录订阅</span>
+              <strong>{device.subscribed ? "已订阅" : "未订阅"}</strong>
+            </div>
+          </div>
+          <div className="drawer-meta-bar">
+            <small className="mono">
+              信息同步：{fmtIso(device.info_updated)}
+            </small>
+            {canAdd && (
+              <div className="ov-row-actions">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={
+                    device.status !== "online" || actionBusy === "info"
+                  }
+                  onClick={() => void trigger("info")}
+                >
+                  <RefreshCw size={13} />
+                  {actionBusy === "info" ? "下发中…" : "同步信息"}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={
+                    device.status !== "online" || actionBusy === "subscribe"
+                  }
+                  onClick={() => void trigger("subscribe")}
+                >
+                  <Rss size={13} />
+                  {actionBusy === "subscribe" ? "订阅中…" : "订阅目录"}
+                </Button>
+              </div>
+            )}
+          </div>
+          {actionMsg && (
+            <p className="drawer-note" role="status">
+              {actionMsg}
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="drawer-tools">
         <div className="drawer-filter" role="group" aria-label="方向筛选">

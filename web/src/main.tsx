@@ -60,6 +60,15 @@ type Device = {
   transport: string | null;
   sync: keyof typeof phases;
   status: keyof typeof statuses;
+  subscribed?: boolean;
+  manufacturer?: string;
+  model?: string;
+  firmware?: string;
+  max_channels?: number;
+  device_status?: string;
+  device_reason?: string;
+  info_updated?: string | null;
+  status_updated?: string | null;
 };
 function Status({ status }: { status: Device["status"] }) {
   const [Icon, label] = statuses[status] ?? statuses.unconfigured;
@@ -443,9 +452,7 @@ function Devices({
   const canUsers = permissions.includes("user:manage");
   const [tab, view] = useState("overview"),
     [initial, choose] = useState<Channel | null>(null),
-    [diagDevice, setDiagDevice] = useState<{ id: string; name: string } | null>(
-      null,
-    ),
+    [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels = tab === "catalog" || tab === "live" || tab === "access",
     [channels, setChannels] = useState<Channel[]>([]),
     [feedback, notice] = useState(""),
@@ -528,9 +535,11 @@ function Devices({
       return d.status === "offline" || ["partial", "failed"].includes(d.sync);
     return d.status === statusFilter;
   });
+  const diagDevice =
+    (diagDeviceId && rows?.find((d) => d.id === diagDeviceId)) || null;
   useEffect(() => {
     function nav(e: KeyboardEvent) {
-      if (tab !== "devices" || modal.current?.open || diagDevice || shareOpen)
+      if (tab !== "devices" || modal.current?.open || diagDeviceId || shareOpen)
         return;
       const target = e.target as HTMLElement | null;
       if (
@@ -550,12 +559,12 @@ function Devices({
         setSelectedDeviceIdx((i) => Math.max(0, i - 1));
       } else if (e.key === "Enter" && results[selectedDeviceIdx]) {
         const d = results[selectedDeviceIdx];
-        setDiagDevice({ id: d.id, name: d.name });
+        setDiagDeviceId(d.id);
       }
     }
     window.addEventListener("keydown", nav);
     return () => window.removeEventListener("keydown", nav);
-  }, [tab, results, selectedDeviceIdx, diagDevice, shareOpen]);
+  }, [tab, results, selectedDeviceIdx, diagDeviceId, shareOpen]);
   async function copyDeviceId(id: string) {
     try {
       await navigator.clipboard.writeText(id);
@@ -690,7 +699,7 @@ function Devices({
               setSelectedDeviceIdx(0);
               view("devices");
             }}
-            onOpenSipLogs={(d) => setDiagDevice(d)}
+            onOpenSipLogs={(d) => setDiagDeviceId(d.id)}
             onOpenAudit={() => view("audit")}
             onOpenLive={() => {
               choose(null);
@@ -741,6 +750,7 @@ function Devices({
                 setShareChannelId(channel.id);
                 setShareOpen(true);
               }}
+              reload={() => void load()}
             />
           </>
         ) : (
@@ -872,12 +882,10 @@ function Devices({
                                 <Button
                                   variant="outline"
                                   size="sm"
-                                  onClick={() =>
-                                    setDiagDevice({ id: d.id, name: d.name })
-                                  }
+                                  onClick={() => setDiagDeviceId(d.id)}
                                 >
                                   <FileText size={14} />
-                                  信令日志
+                                  详情/信令
                                 </Button>
                               </div>
                             </td>
@@ -920,7 +928,9 @@ function Devices({
         )}
         <SipLogsDrawer
           device={diagDevice}
-          onClose={() => setDiagDevice(null)}
+          canAdd={canAdd}
+          onRefreshDevices={() => void load()}
+          onClose={() => setDiagDeviceId(null)}
         />
         {canPlay && (
           <ShareDialog

@@ -1,6 +1,18 @@
 CREATE TABLE IF NOT EXISTS sessions(k TEXT PRIMARY KEY,v TEXT NOT NULL,deadline REAL);
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS devices(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  manufacturer TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  firmware TEXT NOT NULL DEFAULT '',
+  max_channels INTEGER NOT NULL DEFAULT 0,
+  device_status TEXT NOT NULL DEFAULT '',
+  device_reason TEXT NOT NULL DEFAULT '',
+  info_updated TEXT,
+  status_updated TEXT,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS grants(account TEXT,role TEXT,action TEXT,scope TEXT,PRIMARY KEY(account,role,action,scope));
 CREATE TABLE IF NOT EXISTS channels(
   channel_id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
@@ -8,6 +20,9 @@ CREATE TABLE IF NOT EXISTS channels(
   code TEXT NOT NULL,
   name TEXT NOT NULL,
   parent TEXT NOT NULL,
+  civil_code TEXT NOT NULL DEFAULT '',
+  business_group TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'gb28181',
   status TEXT NOT NULL,
   revision INTEGER NOT NULL,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,

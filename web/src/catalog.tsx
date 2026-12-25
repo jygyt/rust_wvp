@@ -1,5 +1,14 @@
-import { useMemo, useState } from "react";
-import { Cctv, ChevronRight, Network, RefreshCw, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Cctv,
+  ChevronRight,
+  FolderTree,
+  Network,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -11,113 +20,281 @@ export const phases = {
   partial: "目录不完整",
   failed: "同步失败",
 };
+
 export type Channel = {
   id: string;
   device: string;
   code: string;
   parent: string;
+  civil_code?: string;
+  business_group?: string;
+  source_type?: string;
   name: string;
   updated: string;
   status: "ON" | "OFF" | "UNKNOWN";
 };
+
+type TreeMode = "device" | "civil" | "group";
+
+type TreeNode = {
+  key: string;
+  label: string;
+  kind: string;
+  count: number;
+  children: TreeNode[];
+  channels: { id: string }[];
+};
+
 type Source = {
   id: string;
   name: string;
   status: string;
   sync: keyof typeof phases;
 };
+
+function collectIds(node: TreeNode): Set<string> {
+  const out = new Set<string>();
+  for (const ch of node.channels) out.add(ch.id);
+  for (const child of node.children) {
+    for (const id of collectIds(child)) out.add(id);
+  }
+  return out;
+}
+
+function findNode(
+  nodes: TreeNode[],
+  path: string,
+  prefix = "",
+): TreeNode | null {
+  for (const node of nodes) {
+    const full = prefix ? `${prefix}/${node.key}` : node.key;
+    if (full === path) return node;
+    const hit = findNode(node.children, path, full);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 export function Catalog({
   devices,
   channels,
   sync,
   play,
   share,
+  reload,
   canSync = true,
   canPlay = true,
 }: {
   play: (c: Channel) => void;
   share?: (c: Channel) => void;
+  reload?: () => void;
   devices: Source[];
   channels: Channel[];
   sync: (id: string) => Promise<void>;
   canSync?: boolean;
   canPlay?: boolean;
 }) {
-  const [device, choose] = useState(""),
-    [channel, select] = useState(""),
-    [q, setQ] = useState(""),
-    [page, go] = useState(0);
-  const grouped = useMemo(() => {
-    const m = new Map<string, Channel[]>();
-    for (const c of channels) {
-      if (!m.has(c.device)) m.set(c.device, []);
-      m.get(c.device)!.push(c);
-    }
-    return m;
-  }, [channels]);
-  const sources = new Map(devices.map((d) => [d.id, d]));
-  const d = sources.get(device);
-  const filtered = (device ? (grouped.get(device) ?? []) : channels).filter(
-    (c) =>
-      (!channel || c.id === channel) &&
-      (c.name + c.code).toLowerCase().includes(q.trim().toLowerCase()),
+  const [mode, setMode] = useState<TreeMode>("device");
+  const [treeNodes, setTreeNodes] = useState<TreeNode[]>([]);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [selectedPath, setSelectedPath] = useState("");
+  const [q, setQ] = useState("");
+  const [page, go] = useState(0);
+
+  const addRef = useRef<HTMLDialogElement>(null);
+  const [mDevice, setMDevice] = useState("");
+  const [mCode, setMCode] = useState("");
+  const [mName, setMName] = useState("");
+  const [mParent, setMParent] = useState("");
+  const [mCivil, setMCivil] = useState("");
+  const [mGroup, setMGroup] = useState("");
+  const [mStatus, setMStatus] = useState("ON");
+  const [mErr, setMErr] = useState("");
+  const [mBusy, setMBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetch(`/api/v1/channels/tree?mode=${mode}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        setTreeNodes((data.nodes as TreeNode[]) ?? []);
+      })
+      .catch(() => {
+        if (active) setTreeNodes([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, channels.length]);
+
+  const sources = useMemo(
+    () => new Map(devices.map((d) => [d.id, d])),
+    [devices],
   );
-  const pages = Math.max(1, Math.ceil(filtered.length / 25)),
-    index = Math.min(page, pages - 1);
-  function focus(id = "", child = "") {
-    choose(id);
-    select(child);
-    go(0);
-    setQ("");
+
+  const selectedIds = useMemo(() => {
+    if (!selectedPath) return null;
+    const node = findNode(treeNodes, selectedPath);
+    return node ? collectIds(node) : new Set<string>();
+  }, [treeNodes, selectedPath]);
+
+  const selectedDevice =
+    mode === "device" && selectedPath && !selectedPath.includes("/")
+      ? sources.get(selectedPath)
+      : undefined;
+
+  const filtered = channels.filter((c) => {
+    if (selectedIds && !selectedIds.has(c.id)) return false;
+    const kw = q.trim().toLowerCase();
+    if (!kw) return true;
+    return (
+      c.name +
+      c.code +
+      (c.civil_code ?? "") +
+      (c.business_group ?? "") +
+      (sources.get(c.device)?.name ?? "")
+    )
+      .toLowerCase()
+      .includes(kw);
+  });
+
+  const pages = Math.max(1, Math.ceil(filtered.length / 25));
+  const index = Math.min(page, pages - 1);
+
+  function toggleExpand(path: string) {
+    setExpanded((old) => {
+      const next = new Set(old);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
   }
+
+  function renderNodes(nodes: TreeNode[], prefix = "", depth = 0) {
+    return nodes.map((node) => {
+      const full = prefix ? `${prefix}/${node.key}` : node.key;
+      const isOpen = expanded.has(full);
+      const hasChildren = node.children.length > 0;
+      return (
+        <div key={full}>
+          <button
+            title={node.key}
+            style={{ paddingLeft: `${8 + depth * 14}px` }}
+            aria-expanded={hasChildren ? isOpen : undefined}
+            aria-pressed={selectedPath === full}
+            onClick={() => {
+              setSelectedPath((cur) => (cur === full ? "" : full));
+              go(0);
+              if (hasChildren) toggleExpand(full);
+            }}
+          >
+            {hasChildren ? (
+              <ChevronRight size={14} />
+            ) : (
+              <FolderTree size={14} />
+            )}
+            <span>{node.label}</span>
+            <b>{node.count}</b>
+          </button>
+          {hasChildren && isOpen && renderNodes(node.children, full, depth + 1)}
+        </div>
+      );
+    });
+  }
+
+  function openManual() {
+    setMErr("");
+    if (!mDevice && devices.length) setMDevice(devices[0].id);
+    addRef.current?.showModal();
+  }
+
+  async function submitManual(e: React.FormEvent) {
+    e.preventDefault();
+    setMBusy(true);
+    setMErr("");
+    try {
+      const res = await fetch("/api/v1/channels", {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          device_id: mDevice,
+          code: mCode.trim(),
+          name: mName.trim(),
+          parent: mParent.trim(),
+          civil_code: mCivil.trim(),
+          business_group: mGroup.trim(),
+          status: mStatus,
+        }),
+      });
+      if (!res.ok) {
+        if (res.status === 401) location.reload();
+        throw Error(
+          res.status === 409
+            ? "该设备下已存在相同 20 位通道编号"
+            : res.status === 400
+              ? "请检查设备、20 位通道编号和名称"
+              : "手工补充通道失败",
+        );
+      }
+      setMCode("");
+      setMName("");
+      setMParent("");
+      setMCivil("");
+      setMGroup("");
+      addRef.current?.close();
+      reload?.();
+    } catch (err) {
+      setMErr((err as Error).message);
+    } finally {
+      setMBusy(false);
+    }
+  }
+
   return (
     <div className="catalog panel">
-      <aside aria-label="设备树">
+      <aside aria-label="目录分组树">
+        <div className="tree-modes" role="group" aria-label="分组视图">
+          {(
+            [
+              ["device", "按设备"],
+              ["civil", "行政区划"],
+              ["group", "业务分组"],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={mode === k}
+              onClick={() => {
+                setMode(k);
+                setSelectedPath("");
+                setExpanded(new Set());
+                go(0);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <button
           className="tree-root"
-          aria-pressed={!device}
-          onClick={() => focus()}
+          aria-pressed={!selectedPath}
+          onClick={() => {
+            setSelectedPath("");
+            go(0);
+          }}
         >
           <Network size={16} />
           全部通道 <b>{channels.length}</b>
         </button>
-        {devices.map((source) => {
-          const list = grouped.get(source.id) ?? [];
-          return (
-            <div key={source.id}>
-              <button
-                title={source.id}
-                aria-expanded={device === source.id}
-                aria-pressed={device === source.id && !channel}
-                onClick={() =>
-                  focus(device === source.id && !channel ? "" : source.id)
-                }
-              >
-                <ChevronRight size={15} />
-                <span>{source.name}</span>
-                <b>{list.length}</b>
-              </button>
-              {device === source.id &&
-                list.map((c) => (
-                  <button
-                    key={c.id}
-                    className="leaf"
-                    aria-pressed={channel === c.id}
-                    onClick={() => focus(source.id, c.id)}
-                  >
-                    <Cctv size={14} />
-                    <span>{c.name}</span>
-                  </button>
-                ))}
-            </div>
-          );
-        })}
+        {renderNodes(treeNodes)}
       </aside>
       <section>
         <div className="row">
           <Search size={16} />
           <Input
-            placeholder="搜索通道名称或编号"
+            placeholder="搜索通道名称、编号、区划或分组"
             aria-label="搜索通道"
             value={q}
             onChange={(e) => {
@@ -125,23 +302,29 @@ export function Catalog({
               go(0);
             }}
           />
-          {d && (
+          {selectedDevice && (
             <>
-              <span>{phases[d.sync]}</span>
+              <span>{phases[selectedDevice.sync]}</span>
               {canSync && (
                 <Button
                   variant="outline"
                   disabled={
-                    d.status !== "online" ||
-                    ["queued", "syncing"].includes(d.sync)
+                    selectedDevice.status !== "online" ||
+                    ["queued", "syncing"].includes(selectedDevice.sync)
                   }
-                  onClick={() => sync(d.id)}
+                  onClick={() => sync(selectedDevice.id)}
                 >
                   <RefreshCw />
                   同步目录
                 </Button>
               )}
             </>
+          )}
+          {canSync && (
+            <Button variant="outline" size="sm" onClick={openManual}>
+              <Plus size={14} />
+              补充通道
+            </Button>
           )}
         </div>
         <div className="scroll">
@@ -151,6 +334,7 @@ export function Catalog({
                 <th>通道名称</th>
                 <th>国标编号</th>
                 <th>所属设备</th>
+                <th>区划 / 分组</th>
                 <th>目录状态</th>
                 <th>上次同步</th>
                 <th>操作</th>
@@ -159,14 +343,21 @@ export function Catalog({
             <tbody>
               {filtered.slice(index * 25, index * 25 + 25).map((c) => {
                 const source = sources.get(c.device);
+                const groupMeta = [c.civil_code, c.business_group]
+                  .filter(Boolean)
+                  .join(" · ");
                 return (
                   <tr key={c.id}>
                     <td>
                       <Cctv size={16} />
                       {c.name}
+                      {c.source_type === "manual" && (
+                        <span className="session-tag">手工</span>
+                      )}
                     </td>
-                    <td>{c.code}</td>
+                    <td className="mono">{c.code}</td>
                     <td>{source?.name ?? c.device}</td>
+                    <td className="mono">{groupMeta || "—"}</td>
                     <td>
                       {source?.status !== "online"
                         ? "设备未连接"
@@ -174,7 +365,7 @@ export function Catalog({
                             c.status
                           ]}
                     </td>
-                    <td>
+                    <td className="mono">
                       {new Date(
                         c.updated.replace(" ", "T") + "Z",
                       ).toLocaleString("zh-CN", { hour12: false })}
@@ -213,11 +404,18 @@ export function Catalog({
         {!filtered.length && (
           <div className="empty">
             <Cctv />
-            {q || channel
+            {q || selectedPath
               ? "没有匹配通道"
               : "暂无通道，设备注册后将自动查询目录。"}
-            {(q || channel) && (
-              <Button variant="outline" onClick={() => focus(device)}>
+            {(q || selectedPath) && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setQ("");
+                  setSelectedPath("");
+                  go(0);
+                }}
+              >
                 清空筛选
               </Button>
             )}
@@ -242,6 +440,101 @@ export function Catalog({
           </Button>
         </footer>
       </section>
+
+      <dialog ref={addRef} aria-label="手工补充通道">
+        <form onSubmit={(e) => void submitManual(e)}>
+          <div className="row">
+            <h1>手工补充通道</h1>
+            <button
+              type="button"
+              aria-label="关闭"
+              onClick={() => addRef.current?.close()}
+            >
+              <X />
+            </button>
+          </div>
+          <label>
+            所属设备
+            <select
+              className="policy w-full mt-2"
+              value={mDevice}
+              onChange={(e) => setMDevice(e.target.value)}
+              required
+            >
+              {devices.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name} ({d.id})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            通道编号
+            <Input
+              required
+              pattern="[0-9]{20}"
+              maxLength={20}
+              inputMode="numeric"
+              value={mCode}
+              onChange={(e) => setMCode(e.target.value)}
+              placeholder="20 位国标数字编号"
+            />
+          </label>
+          <label>
+            通道名称
+            <Input
+              required
+              maxLength={128}
+              value={mName}
+              onChange={(e) => setMName(e.target.value)}
+              placeholder="例如，地下室东口"
+            />
+          </label>
+          <label>
+            父节点 ParentID（可选）
+            <Input
+              maxLength={64}
+              value={mParent}
+              onChange={(e) => setMParent(e.target.value)}
+              placeholder="留空默认所属设备"
+            />
+          </label>
+          <label>
+            行政区划 CivilCode（可选）
+            <Input
+              maxLength={32}
+              value={mCivil}
+              onChange={(e) => setMCivil(e.target.value)}
+              placeholder="例如，340202"
+            />
+          </label>
+          <label>
+            业务分组 BusinessGroupID（可选）
+            <Input
+              maxLength={64}
+              value={mGroup}
+              onChange={(e) => setMGroup(e.target.value)}
+              placeholder="例如，BG-PARK-01"
+            />
+          </label>
+          <label>
+            初始状态
+            <select
+              className="policy w-full mt-2"
+              value={mStatus}
+              onChange={(e) => setMStatus(e.target.value)}
+            >
+              <option value="ON">在线 ON</option>
+              <option value="OFF">离线 OFF</option>
+              <option value="UNKNOWN">未知</option>
+            </select>
+          </label>
+          {mErr && <p role="alert">{mErr}</p>}
+          <Button className="mt-6 w-full" disabled={mBusy || !devices.length}>
+            {mBusy ? "保存中…" : "保存通道"}
+          </Button>
+        </form>
+      </dialog>
     </div>
   );
 }

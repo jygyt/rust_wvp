@@ -33,11 +33,45 @@ fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
     Code::INTERNAL_SERVER_ERROR
 }
+async fn ensure_column(
+    db: &SqlitePool,
+    table: &str,
+    col: &str,
+    definition: &str,
+) -> Result<(), sqlx::Error> {
+    use sqlx::Row;
+    let pragma = format!("PRAGMA table_info({table})");
+    let rows = sqlx::query(&pragma).fetch_all(db).await?;
+    let exists = rows
+        .iter()
+        .any(|r| r.get::<String, _>("name") == col);
+    if !exists {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {definition}");
+        sqlx::query(&alter).execute(db).await?;
+    }
+    Ok(())
+}
+
 async fn init(url: &str) -> Result<App, sqlx::Error> {
     let db = SqlitePool::connect(url).await?;
     sqlx::raw_sql(include_str!("schema.sql"))
         .execute(&db)
         .await?;
+    for (table, col, def) in [
+        ("devices", "manufacturer", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "model", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "firmware", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "max_channels", "INTEGER NOT NULL DEFAULT 0"),
+        ("devices", "device_status", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "device_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("devices", "info_updated", "TEXT"),
+        ("devices", "status_updated", "TEXT"),
+        ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
+        ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
+        ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+    ] {
+        ensure_column(&db, table, col, def).await?;
+    }
     let auth = SaTokenState::builder()
         .storage(Arc::new(store::Store(db.clone())))
         .timeout(86400)
@@ -84,9 +118,10 @@ async fn logout(
     )])
 }
 async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT d.id,d.name,d.created FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+    let rows = sqlx::query(
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.info_updated,d.status_updated FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -95,7 +130,26 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     let state = a.presence.read().await;
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|(id, name, created)| json!({ "id":id,"name":name,"created":created,"status":state.status(&id),"transport":state.transport(&id),"sync":state.sync_status(&id) }))
+            .map(|r| {
+                let id: String = r.get("id");
+                json!({
+                    "id": id,
+                    "name": r.get::<String, _>("name"),
+                    "created": r.get::<String, _>("created"),
+                    "status": state.status(&id),
+                    "transport": state.transport(&id),
+                    "sync": state.sync_status(&id),
+                    "subscribed": state.is_subscribed(&id),
+                    "manufacturer": r.get::<String, _>("manufacturer"),
+                    "model": r.get::<String, _>("model"),
+                    "firmware": r.get::<String, _>("firmware"),
+                    "max_channels": r.get::<i64, _>("max_channels"),
+                    "device_status": r.get::<String, _>("device_status"),
+                    "device_reason": r.get::<String, _>("device_reason"),
+                    "info_updated": r.get::<Option<String>, _>("info_updated"),
+                    "status_updated": r.get::<Option<String>, _>("status_updated"),
+                })
+            })
             .collect(),
     )))
 }
@@ -103,7 +157,7 @@ async fn channels(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.status,c.updated FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
+        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -111,8 +165,320 @@ async fn channels(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     .map_err(internal)?;
     Ok(Json(Value::Array(rows.into_iter().map(|row|{
         let field=|k:&str|row.get::<String,_>(k);
-        json!({"id":field("channel_id"),"device":field("device_id"),"code":field("code"),"name":field("name"),"parent":field("parent"),"status":field("status"),"updated":field("updated")})
+        json!({
+            "id":field("channel_id"),
+            "device":field("device_id"),
+            "code":field("code"),
+            "name":field("name"),
+            "parent":field("parent"),
+            "civil_code":field("civil_code"),
+            "business_group":field("business_group"),
+            "source_type":field("source_type"),
+            "status":field("status"),
+            "updated":field("updated")
+        })
     }).collect())))
+}
+#[derive(Deserialize)]
+struct TreeQuery {
+    #[serde(default)]
+    mode: String,
+}
+async fn channels_tree(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<TreeQuery>,
+) -> Result<Json<Value>, Code> {
+    use sqlx::Row;
+    use std::collections::BTreeMap;
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let dev_rows: Vec<(String, String)> = sqlx::query_as("SELECT id,name FROM devices")
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
+    let dev_names: std::collections::HashMap<String, String> = dev_rows.into_iter().collect();
+    let rows = sqlx::query(
+        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
+    )
+    .bind(&user)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+
+    #[derive(Default)]
+    struct NodeBuf {
+        label: String,
+        kind: &'static str,
+        children: BTreeMap<String, NodeBuf>,
+        channels: Vec<Value>,
+    }
+    impl NodeBuf {
+        fn into_json(self, key: String) -> Value {
+            let children: Vec<Value> = self
+                .children
+                .into_iter()
+                .map(|(k, v)| v.into_json(k))
+                .collect();
+            let count = self.channels.len()
+                + children
+                    .iter()
+                    .map(|c| c["count"].as_u64().unwrap_or(0) as usize)
+                    .sum::<usize>();
+            json!({
+                "key": key,
+                "label": self.label,
+                "kind": self.kind,
+                "count": count,
+                "children": children,
+                "channels": self.channels,
+            })
+        }
+    }
+
+    let mode = match q.mode.as_str() {
+        "civil" => "civil",
+        "group" => "group",
+        _ => "device",
+    };
+    let mut roots: BTreeMap<String, NodeBuf> = BTreeMap::new();
+    for r in rows {
+        let ch_id: String = r.get("channel_id");
+        let dev_id: String = r.get("device_id");
+        let code: String = r.get("code");
+        let name: String = r.get("name");
+        let parent: String = r.get("parent");
+        let civil: String = r.get("civil_code");
+        let bg: String = r.get("business_group");
+        let status: String = r.get("status");
+        let source_type: String = r.get("source_type");
+        let leaf = json!({
+            "id": ch_id,
+            "device": dev_id,
+            "code": code,
+            "name": name,
+            "parent": parent,
+            "civil_code": civil,
+            "business_group": bg,
+            "source_type": source_type,
+            "status": status,
+        });
+        match mode {
+            "civil" => {
+                if civil.is_empty() {
+                    let node = roots.entry("unassigned".into()).or_insert_with(|| NodeBuf {
+                        label: "未分配行政区划".into(),
+                        kind: "civil",
+                        ..Default::default()
+                    });
+                    node.channels.push(leaf);
+                } else {
+                    let mut steps = Vec::new();
+                    for n in [2usize, 4, 6, 8, 10] {
+                        if civil.len() > n {
+                            steps.push(civil[..n].to_owned());
+                        }
+                    }
+                    steps.push(civil.clone());
+                    let mut map = &mut roots;
+                    let mut last_key = String::new();
+                    for (idx, step) in steps.iter().enumerate() {
+                        last_key = step.clone();
+                        let entry = map.entry(step.clone()).or_insert_with(|| NodeBuf {
+                            label: step.clone(),
+                            kind: "civil",
+                            ..Default::default()
+                        });
+                        if idx + 1 == steps.len() {
+                            entry.channels.push(leaf);
+                            break;
+                        }
+                        map = &mut entry.children;
+                    }
+                    let _ = last_key;
+                }
+            }
+            "group" => {
+                let g_key = if bg.is_empty() {
+                    "unassigned".to_owned()
+                } else {
+                    bg.clone()
+                };
+                let g_label = if bg.is_empty() {
+                    "未分配业务分组".to_owned()
+                } else {
+                    bg.clone()
+                };
+                let g_node = roots.entry(g_key).or_insert_with(|| NodeBuf {
+                    label: g_label,
+                    kind: "group",
+                    ..Default::default()
+                });
+                if !parent.is_empty() && parent != dev_id {
+                    let p_node = g_node
+                        .children
+                        .entry(parent.clone())
+                        .or_insert_with(|| NodeBuf {
+                            label: parent.clone(),
+                            kind: "parent",
+                            ..Default::default()
+                        });
+                    p_node.channels.push(leaf);
+                } else {
+                    g_node.channels.push(leaf);
+                }
+            }
+            _ => {
+                let d_label = dev_names
+                    .get(&dev_id)
+                    .cloned()
+                    .unwrap_or_else(|| dev_id.clone());
+                let d_node = roots.entry(dev_id.clone()).or_insert_with(|| NodeBuf {
+                    label: d_label,
+                    kind: "device",
+                    ..Default::default()
+                });
+                if !parent.is_empty() && parent != dev_id && parent != "root" {
+                    let p_node = d_node
+                        .children
+                        .entry(parent.clone())
+                        .or_insert_with(|| NodeBuf {
+                            label: parent.clone(),
+                            kind: "parent",
+                            ..Default::default()
+                        });
+                    p_node.channels.push(leaf);
+                } else {
+                    d_node.channels.push(leaf);
+                }
+            }
+        }
+    }
+    Ok(Json(json!({
+        "mode": mode,
+        "nodes": roots
+            .into_iter()
+            .map(|(k, v)| v.into_json(k))
+            .collect::<Vec<_>>(),
+    })))
+}
+#[derive(Deserialize)]
+struct ManualChannel {
+    device_id: String,
+    code: String,
+    name: String,
+    #[serde(default)]
+    parent: String,
+    #[serde(default)]
+    civil_code: String,
+    #[serde(default)]
+    business_group: String,
+    #[serde(default)]
+    status: String,
+}
+async fn add_channel(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<ManualChannel>,
+) -> Result<(Code, Json<Value>), Code> {
+    let actor = authorize(&a, &h, "device:add", &p.device_id).await?;
+    let name = p.name.trim();
+    if p.device_id.len() != 20
+        || !p.device_id.bytes().all(|b| b.is_ascii_digit())
+        || p.code.len() != 20
+        || !p.code.bytes().all(|b| b.is_ascii_digit())
+        || !(1..=128).contains(&name.chars().count())
+        || p.civil_code.chars().count() > 32
+        || p.business_group.chars().count() > 64
+        || p.parent.chars().count() > 64
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    let dev_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+        .bind(&p.device_id)
+        .fetch_one(&a.db)
+        .await
+        .map_err(internal)?;
+    if !dev_exists {
+        return Err(Code::NOT_FOUND);
+    }
+    let status = match p.status.trim() {
+        "ON" => "ON",
+        "OFF" => "OFF",
+        _ => "UNKNOWN",
+    };
+    let parent = if p.parent.trim().is_empty() {
+        p.device_id.as_str()
+    } else {
+        p.parent.trim()
+    };
+    let channel_id = format!("{:032x}", rand::random::<u128>());
+    let res = sqlx::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,?,?,'manual',?,0) ON CONFLICT(device_id,code) DO NOTHING",
+    )
+    .bind(&channel_id)
+    .bind(&p.device_id)
+    .bind(&p.code)
+    .bind(name)
+    .bind(parent)
+    .bind(p.civil_code.trim())
+    .bind(p.business_group.trim())
+    .bind(status)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    if res.rows_affected() == 0 {
+        return Err(Code::CONFLICT);
+    }
+    audit::record(
+        &a.db,
+        &actor,
+        "channel.manual.add",
+        &channel_id,
+        &format!("device={} code={}", p.device_id, p.code),
+    )
+    .await;
+    Ok((
+        Code::CREATED,
+        Json(json!({
+            "id": channel_id,
+            "device": p.device_id,
+            "code": p.code,
+            "name": name,
+            "parent": parent,
+            "civil_code": p.civil_code.trim(),
+            "business_group": p.business_group.trim(),
+            "source_type": "manual",
+            "status": status,
+        })),
+    ))
+}
+async fn sync_info(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Code, Code> {
+    let actor = authorize(&a, &h, "device:list", &id).await?;
+    authorize(&a, &h, "device:add", &id).await?;
+    if a.presence.write().await.request_info(&id) {
+        audit::record(&a.db, &actor, "device.info.sync", &id, "").await;
+        Ok(Code::ACCEPTED)
+    } else {
+        Err(Code::CONFLICT)
+    }
+}
+async fn subscribe_catalog(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Code, Code> {
+    let actor = authorize(&a, &h, "device:list", &id).await?;
+    authorize(&a, &h, "device:add", &id).await?;
+    if a.presence.write().await.request_subscribe(&id) {
+        audit::record(&a.db, &actor, "device.catalog.subscribe", &id, "").await;
+        Ok(Code::ACCEPTED)
+    } else {
+        Err(Code::CONFLICT)
+    }
 }
 async fn sync_catalog(
     State(a): State<App>,
@@ -301,8 +667,11 @@ fn router(a: App) -> Router {
         .route("/api/v1/media/check", post(check_zlm))
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
-        .route("/api/v1/channels", get(channels))
+        .route("/api/v1/channels", get(channels).post(add_channel))
+        .route("/api/v1/channels/tree", get(channels_tree))
         .route("/api/v1/devices/{id}/catalog", post(sync_catalog))
+        .route("/api/v1/devices/{id}/info", post(sync_info))
+        .route("/api/v1/devices/{id}/subscribe", post(subscribe_catalog))
         .route("/api/v1/devices", get(devices).post(add))
         .layer(middleware::from_fn(
             |req: axum::extract::Request, next: middleware::Next| async move {

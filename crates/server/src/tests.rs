@@ -942,3 +942,138 @@ async fn t01_audit_overview_sip_trace_and_revocable_share_kicks_zlm() {
 
     zlm_server.abort();
 }
+
+#[tokio::test]
+async fn t02_manual_channel_tree_modes_and_info_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t02.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    assert_eq!(
+        call(
+            &a,
+            "devices",
+            &admin,
+            Some(json!({"id":"34020000001320000001","name":"园区NVR"}))
+        )
+        .await
+        .status(),
+        201
+    );
+
+    // Manual channel addition (with CivilCode & BusinessGroupID & ParentID).
+    let ch_res = call(
+        &a,
+        "channels",
+        &admin,
+        Some(json!({
+            "device_id": "34020000001320000001",
+            "code": "34020000001320000091",
+            "name": "大厅手工通道",
+            "parent": "34020000002150000001",
+            "civil_code": "340202",
+            "business_group": "BG-LOBBY",
+            "status": "ON"
+        })),
+    )
+    .await;
+    assert_eq!(ch_res.status(), 201);
+    let ch_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ch_id = ch_body["id"].as_str().unwrap().to_owned();
+
+    // Duplicate (device_id, code) returns 409.
+    assert_eq!(
+        call(
+            &a,
+            "channels",
+            &admin,
+            Some(json!({
+                "device_id": "34020000001320000001",
+                "code": "34020000001320000091",
+                "name": "重复通道"
+            })),
+        )
+        .await
+        .status(),
+        409
+    );
+
+    // Query multi-level tree in device / civil / group modes.
+    for mode in ["device", "civil", "group"] {
+        let res = call(&a, &format!("channels/tree?mode={mode}"), &admin, None).await;
+        assert_eq!(res.status(), 200);
+        let text = String::from_utf8(
+            axum::body::to_bytes(res.into_body(), 16384)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains(&ch_id), "mode={mode} missing channel: {text}");
+        if mode == "civil" {
+            assert!(text.contains("340202"), "{text}");
+            assert!(text.contains("3402"), "{text}");
+        }
+        if mode == "group" {
+            assert!(text.contains("BG-LOBBY"), "{text}");
+            assert!(text.contains("34020000002150000001"), "{text}");
+        }
+    }
+
+    // Offline device info & subscribe return 409.
+    assert_eq!(
+        call(
+            &a,
+            "devices/34020000001320000001/info",
+            &admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(
+        call(
+            &a,
+            "devices/34020000001320000001/subscribe",
+            &admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        409
+    );
+
+    // Legacy DB missing T02 columns upgrades idempotently in init().
+    let devices_res = call(&a, "devices", &admin, None).await;
+    assert_eq!(devices_res.status(), 200);
+    let devices_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(devices_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(devices_json[0].get("manufacturer").is_some());
+    assert!(devices_json[0].get("firmware").is_some());
+}

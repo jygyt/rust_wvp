@@ -70,6 +70,7 @@ async fn udp_registration() {
     client.connect(addr).await.unwrap();
     let config = Config {
         tcp: false,
+        auto_sync_info: false,
         listen: "127.0.0.1:5060".parse().unwrap(),
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
@@ -171,6 +172,7 @@ async fn fixture() -> (Registrar, SqlitePool, Shared) {
         .unwrap();
     let config = Config {
         tcp: true,
+        auto_sync_info: false,
         listen: "127.0.0.1:5060".parse().unwrap(),
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
@@ -350,4 +352,208 @@ pub(crate) async fn camera() -> (Shared, UdpSocket, tokio::task::JoinHandle<()>)
     let sn = query_sn(std::str::from_utf8(&buf[..n]).unwrap());
     exchange(&ipc, &catalog(sn, 1, A, "IPC"), 200).await;
     (state, ipc, task)
+}
+
+#[tokio::test]
+async fn t02_register_date_info_status_and_catalog_notify() {
+    let (mut service, db, state) = fixture().await;
+    let peer = Peer {
+        addr: "127.0.0.1:5061".parse().unwrap(),
+        connection: None,
+    };
+    let challenge = service
+        .process(register(1, 3600, "").as_bytes(), peer)
+        .await
+        .unwrap();
+    let ok = service
+        .process(register(2, 3600, &sign(&challenge, PW)).as_bytes(), peer)
+        .await
+        .unwrap();
+    // REGISTER 200 OK must contain an ISO-8601 Date platform time sync header.
+    let date_line = ok
+        .lines()
+        .find(|l| l.starts_with("Date: "))
+        .expect("missing Date header in REGISTER 200 OK");
+    assert!(
+        date_line.len() >= 25 && date_line.contains('T') && date_line.contains(':'),
+        "{date_line}"
+    );
+
+    // Request DeviceInfo + DeviceStatus sync and verify XML outbound queries.
+    assert!(state.write().await.request_info(ID));
+    let out = service.poll_catalogs().await;
+    assert!(
+        out.iter().any(|(_, m)| m.contains("<CmdType>DeviceInfo</CmdType>")),
+        "missing DeviceInfo query: {out:?}"
+    );
+    assert!(
+        out.iter().any(|(_, m)| m.contains("<CmdType>DeviceStatus</CmdType>")),
+        "missing DeviceStatus query: {out:?}"
+    );
+
+    // Feed DeviceInfo and DeviceStatus responses and confirm DB persistence.
+    let info_xml = format!(
+        "<?xml version=\"1.0\"?><Response><CmdType>DeviceInfo</CmdType><SN>11</SN><DeviceID>{ID}</DeviceID><Result>OK</Result><Manufacturer>Hikvision</Manufacturer><Model>DS-2CD2T46</Model><Firmware>V5.7.12</Firmware><Channel>4</Channel></Response>"
+    );
+    let info_pkt = packet(
+        "MESSAGE",
+        11,
+        "Content-Type: Application/MANSCDP+xml\r\n",
+        &info_xml,
+    );
+    assert!(
+        service
+            .process(info_pkt.as_bytes(), peer)
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let status_xml = format!(
+        "<?xml version=\"1.0\"?><Response><CmdType>DeviceStatus</CmdType><SN>12</SN><DeviceID>{ID}</DeviceID><Result>OK</Result><Online>ONLINE</Online><Status>OK</Status><Reason>normal</Reason></Response>"
+    );
+    let status_pkt = packet(
+        "MESSAGE",
+        12,
+        "Content-Type: Application/MANSCDP+xml\r\n",
+        &status_xml,
+    );
+    assert!(
+        service
+            .process(status_pkt.as_bytes(), peer)
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let (mfr, model, fw, max_ch, dev_st, dev_reason): (String, String, String, i64, String, String) =
+        sqlx::query_as(
+            "SELECT manufacturer,model,firmware,max_channels,device_status,device_reason FROM devices WHERE id=?",
+        )
+        .bind(ID)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(mfr, "Hikvision");
+    assert_eq!(model, "DS-2CD2T46");
+    assert_eq!(fw, "V5.7.12");
+    assert_eq!(max_ch, 4);
+    assert_eq!(dev_st, "OK");
+    assert_eq!(dev_reason, "normal");
+
+    // Request Catalog SUBSCRIBE and verify outbound SUBSCRIBE frame.
+    assert!(state.write().await.request_subscribe(ID));
+    let sub_out = service.poll_catalogs().await;
+    assert!(
+        sub_out
+            .iter()
+            .any(|(_, m)| m.starts_with("SUBSCRIBE sip:") && m.contains("Event: Catalog")),
+        "missing SUBSCRIBE packet: {sub_out:?}"
+    );
+
+    // Send Catalog NOTIFY ADD (with CivilCode & BusinessGroupID), UPDATE, OFF, and DEL.
+    let notify_add = format!(
+        "<Notify><CmdType>Catalog</CmdType><SN>21</SN><DeviceID>{ID}</DeviceID><SumNum>2</SumNum><DeviceList Num=\"2\"><Item><DeviceID>{A}</DeviceID><Name>东门枪机</Name><ParentID>34020000002150000001</ParentID><CivilCode>3402000000</CivilCode><BusinessGroupID>BG001</BusinessGroupID><Status>ON</Status><Event>ADD</Event></Item><Item><DeviceID>{B}</DeviceID><Name>西门球机</Name><ParentID>34020000002150000001</ParentID><CivilCode>3402000001</CivilCode><BusinessGroupID>BG002</BusinessGroupID><Status>ON</Status><Event>ADD</Event></Item></DeviceList></Notify>"
+    );
+    let pkt_add = packet(
+        "NOTIFY",
+        21,
+        "Event: Catalog\r\nContent-Type: Application/MANSCDP+xml\r\n",
+        &notify_add,
+    );
+    assert!(
+        service
+            .process(pkt_add.as_bytes(), peer)
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let (name_a, civil_a, bg_a, st_a): (String, String, String, String) = sqlx::query_as(
+        "SELECT name,civil_code,business_group,status FROM channels WHERE device_id=? AND code=?",
+    )
+    .bind(ID)
+    .bind(A)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(name_a, "东门枪机");
+    assert_eq!(civil_a, "3402000000");
+    assert_eq!(bg_a, "BG001");
+    assert_eq!(st_a, "ON");
+
+    // UPDATE channel A name & status OFF via Event: OFF (must preserve civil_code/business_group).
+    let notify_upd = format!(
+        "<Notify><CmdType>Catalog</CmdType><SN>22</SN><DeviceID>{ID}</DeviceID><SumNum>1</SumNum><DeviceList Num=\"1\"><Item><DeviceID>{A}</DeviceID><Name>东门高清</Name><CivilCode>3402000000</CivilCode><BusinessGroupID>BG001</BusinessGroupID><Status>ON</Status><Event>UPDATE</Event></Item></DeviceList></Notify>"
+    );
+    assert!(
+        service
+            .process(
+                packet(
+                    "NOTIFY",
+                    22,
+                    "Event: Catalog\r\nContent-Type: Application/MANSCDP+xml\r\n",
+                    &notify_upd
+                )
+                .as_bytes(),
+                peer
+            )
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let notify_off = format!(
+        "<Notify><CmdType>Catalog</CmdType><SN>23</SN><DeviceID>{ID}</DeviceID><SumNum>1</SumNum><DeviceList Num=\"1\"><Item><DeviceID>{A}</DeviceID><Event>OFF</Event></Item></DeviceList></Notify>"
+    );
+    assert!(
+        service
+            .process(
+                packet(
+                    "NOTIFY",
+                    23,
+                    "Event: Catalog\r\nContent-Type: Application/MANSCDP+xml\r\n",
+                    &notify_off
+                )
+                .as_bytes(),
+                peer
+            )
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let (name_a2, civil_a2, st_a2): (String, String, String) = sqlx::query_as(
+        "SELECT name,civil_code,status FROM channels WHERE device_id=? AND code=?",
+    )
+    .bind(ID)
+    .bind(A)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(name_a2, "东门高清");
+    assert_eq!(civil_a2, "3402000000");
+    assert_eq!(st_a2, "OFF");
+
+    // DEL channel B.
+    let notify_del = format!(
+        "<Notify><CmdType>Catalog</CmdType><SN>24</SN><DeviceID>{ID}</DeviceID><SumNum>1</SumNum><DeviceList Num=\"1\"><Item><DeviceID>{B}</DeviceID><Event>DEL</Event></Item></DeviceList></Notify>"
+    );
+    assert!(
+        service
+            .process(
+                packet(
+                    "NOTIFY",
+                    24,
+                    "Event: Catalog\r\nContent-Type: Application/MANSCDP+xml\r\n",
+                    &notify_del
+                )
+                .as_bytes(),
+                peer
+            )
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+        .bind(ID)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 1);
 }

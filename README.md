@@ -57,8 +57,9 @@ cargo run --locked
 - 设备首次注册、离线后重新注册或切换连接时自动请求 Catalog。普通续注册不触发重复同步。管理端可在设备列表点击「同步目录」，或在「通道目录」中展开设备后重试。TCP 复用设备入向连接，断线即标记离线。
 - 按设备和 SN 去重。每个设备最多 10000 个 20 位编号的目录条目。以设备上报的 SumNum 为准，累计数量相等时在事务中替换该设备目录，完整的空目录会移除旧通道。设备少报 SumNum 可能导致提前完成，需要在真机联调时核对。
 - 8 秒没有新条目或查询持续 60 秒后结束。部分结果仅更新已收到的条目，保留旧通道并标为「目录不完整」。无响应时标为「同步失败」，可手动重试。暂未实现查询事务重传和目录订阅。同步进度保存在内存中，通道保存在 SQLite 中。
-- 通道目录按设备分组，支持名称、编号搜索和前端分页。状态为最近一次目录上报值，未连接时优先显示设备未连接。ParentID 已保存，当前界面仅展示设备和通道两级。多个设备使用相同国标编号的通道时，按所属设备区分。
-- GET /api/v1/devices 与 GET /api/v1/channels 按当前登录账户的 `device:list` 角色直接下推范围过滤（全局 `*`、整机 `device:{id}` 或单通道 `channel_id`）。POST /api/v1/devices/{id}/catalog 同时检查目标设备的同角色查看与 `device:add` 权限，排队成功返回 202，未连接返回 409。沿用现有登录 Cookie 和 X-WVP 请求头。
+- 通道目录支持 `按设备 / 行政区划 / 业务分组` 多级树切换（`GET /api/v1/channels/tree?mode=device|civil|group`），支持名称、编号、区划与分组搜索、前端分页，并支持管理员手工补充通道（`POST /api/v1/channels`，标记为 `manual`）。多个设备使用相同国标编号的通道时，按所属设备区分。
+- SIP `REGISTER` 200 OK 响应附带 ISO-8601 `Date` 平台校时头；设备上线（可配置 `auto_sync_info`）或手动触发（`POST /api/v1/devices/{id}/info`）会查询 `DeviceInfo` 与 `DeviceStatus` 并入库展示厂商/型号/固件版本/通道数/状态。支持发起 Catalog `SUBSCRIBE`（`POST /api/v1/devices/{id}/subscribe`）与接收增量 `NOTIFY`（`ADD`/`UPDATE`/`ON`/`OFF`/`DEL` 及 `CivilCode`/`BusinessGroupID` 同步）。
+- GET /api/v1/devices 与 GET /api/v1/channels 按当前登录账户的 `device:list` 角色直接下推范围过滤（全局 `*`、整机 `device:{id}` 或单通道 `channel_id`）。POST /api/v1/devices/{id}/catalog、`/info`、`/subscribe` 同时检查目标设备的同角色查看与 `device:add` 权限，排队成功返回 202，未连接返回 409。沿用现有登录 Cookie 和 X-WVP 请求头。
 
 ## 多用户与同角色通道范围联检
 

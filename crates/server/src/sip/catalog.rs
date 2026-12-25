@@ -5,6 +5,8 @@ const LIMIT: usize = 10000;
 struct Item {
     name: String,
     parent: String,
+    civil_code: String,
+    business_group: String,
     status: String,
 }
 struct Page {
@@ -71,6 +73,16 @@ fn parse(body: &str, id: &str) -> Option<Page> {
                     .chars()
                     .take(64)
                     .collect(),
+                civil_code: text(node, "CivilCode")
+                    .unwrap_or_default()
+                    .chars()
+                    .take(32)
+                    .collect(),
+                business_group: text(node, "BusinessGroupID")
+                    .unwrap_or_default()
+                    .chars()
+                    .take(64)
+                    .collect(),
                 status: status.into(),
             },
         );
@@ -122,8 +134,8 @@ impl Batch {
                 .await?;
         }
         for (code, item) in &self.items {
-            sqlx::query("INSERT INTO channels(device_id,code,name,parent,status,revision) VALUES(?,?,?,?,?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP")
-                .bind(id).bind(code).bind(&item.name).bind(&item.parent).bind(&item.status).bind(self.sn).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=excluded.civil_code,business_group=excluded.business_group,source_type='gb28181',status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP")
+                .bind(id).bind(code).bind(&item.name).bind(&item.parent).bind(&item.civil_code).bind(&item.business_group).bind(&item.status).bind(self.sn).execute(&mut *tx).await?;
         }
         if complete {
             sqlx::query("DELETE FROM channels WHERE device_id=? AND revision<>?")
@@ -179,13 +191,127 @@ impl Registrar {
         }
         Some("200 OK")
     }
+    pub(super) async fn receive_notify(&self, id: &str, body: &str) -> Option<&'static str> {
+        let xml = roxmltree::Document::parse(body).ok()?;
+        let root = xml.root_element();
+        if !root.has_tag_name("Notify")
+            || text(root, "CmdType")? != "Catalog"
+            || text(root, "DeviceID")? != id
+        {
+            return None;
+        }
+        let sn = text(root, "SN")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let list = root.children().find(|n| n.has_tag_name("DeviceList"))?;
+        let mut tx = match self.db.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return Some("500 Server Internal Error"),
+        };
+        let mut count = 0usize;
+        for node in list.children().filter(Node::is_element) {
+            if !node.has_tag_name("Item") {
+                return None;
+            }
+            count += 1;
+            let code = text(node, "DeviceID")?;
+            if !digits(code, 20) || count > LIMIT {
+                return None;
+            }
+            let event = text(node, "Event")
+                .unwrap_or("UPDATE")
+                .to_ascii_uppercase();
+            if event == "DEL" {
+                if sqlx::query("DELETE FROM channels WHERE device_id=? AND code=?")
+                    .bind(id)
+                    .bind(code)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                {
+                    return Some("500 Server Internal Error");
+                }
+                continue;
+            }
+            if matches!(event.as_str(), "ON" | "OFF" | "VLOST" | "DEFECT") {
+                let status = if event == "ON" { "ON" } else { "OFF" };
+                let updated = sqlx::query(
+                    "UPDATE channels SET status=?,updated=CURRENT_TIMESTAMP WHERE device_id=? AND code=?",
+                )
+                .bind(status)
+                .bind(id)
+                .bind(code)
+                .execute(&mut *tx)
+                .await;
+                let Ok(res) = updated else {
+                    return Some("500 Server Internal Error");
+                };
+                if res.rows_affected() > 0 {
+                    continue;
+                }
+            }
+            let name: String = text(node, "Name")
+                .unwrap_or(code)
+                .chars()
+                .take(128)
+                .collect();
+            let parent: String = text(node, "ParentID")
+                .unwrap_or(id)
+                .chars()
+                .take(64)
+                .collect();
+            let civil_code: String = text(node, "CivilCode")
+                .unwrap_or_default()
+                .chars()
+                .take(32)
+                .collect();
+            let business_group: String = text(node, "BusinessGroupID")
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect();
+            let status = match (event.as_str(), text(node, "Status")) {
+                ("ON", _) | (_, Some("ON")) => "ON",
+                ("OFF" | "VLOST" | "DEFECT", _) | (_, Some("OFF")) => "OFF",
+                _ => "UNKNOWN",
+            };
+            if sqlx::query(
+                "INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=CASE WHEN excluded.civil_code='' THEN channels.civil_code ELSE excluded.civil_code END,business_group=CASE WHEN excluded.business_group='' THEN channels.business_group ELSE excluded.business_group END,status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP",
+            )
+            .bind(id)
+            .bind(code)
+            .bind(name)
+            .bind(parent)
+            .bind(civil_code)
+            .bind(business_group)
+            .bind(status)
+            .bind(sn)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+            {
+                return Some("500 Server Internal Error");
+            }
+        }
+        if tx.commit().await.is_err() {
+            return Some("500 Server Internal Error");
+        }
+        Some("200 OK")
+    }
     pub(super) async fn poll_catalogs(&mut self) -> Vec<(Peer, String)> {
         let now = Instant::now();
         let mut send = Vec::new();
         let mut expired = Vec::new();
         {
             let mut state = self.presence.write().await;
-            let Presence { devices, sync, .. } = &mut *state;
+            let Presence {
+                devices,
+                sync,
+                info_queue,
+                subscribe_queue,
+                subscribed,
+                ..
+            } = &mut *state;
             for (id, status) in sync.iter_mut() {
                 let reg = devices
                     .get(id)
@@ -210,6 +336,48 @@ impl Registrar {
                         || now.duration_since(b.start) >= Duration::from_secs(60))
                 {
                     expired.push(id.clone());
+                }
+            }
+            let infos: Vec<String> = info_queue.drain().collect();
+            for id in infos {
+                if let Some(reg) = devices
+                    .get(&id)
+                    .and_then(Option::as_ref)
+                    .filter(|r| r.online(now))
+                {
+                    send.push((
+                        reg.peer,
+                        info::query_packet(&self.cfg, reg.peer, &id, "DeviceInfo"),
+                    ));
+                    send.push((
+                        reg.peer,
+                        info::query_packet(&self.cfg, reg.peer, &id, "DeviceStatus"),
+                    ));
+                }
+            }
+            let subs: Vec<String> = subscribe_queue.drain().collect();
+            for id in subs {
+                if let Some(reg) = devices
+                    .get(&id)
+                    .and_then(Option::as_ref)
+                    .filter(|r| r.online(now))
+                {
+                    let sn = rand::random::<u32>() % 999_999 + 1;
+                    let body = format!(
+                        "<?xml version=\"1.0\"?>\r\n<Query><CmdType>Catalog</CmdType><SN>{sn}</SN><DeviceID>{id}</DeviceID></Query>\r\n"
+                    );
+                    let tag = rand::random::<u64>();
+                    let from = &self.cfg.platform_id;
+                    let realm = &self.cfg.realm;
+                    let local = self.cfg.listen;
+                    let protocol = reg.peer.protocol();
+                    let remote = reg.peer.addr;
+                    let len = body.len();
+                    let pkt = format!(
+                        "SUBSCRIBE sip:{id}@{remote} SIP/2.0\r\nVia: SIP/2.0/{protocol} {local};branch=z9hG4bK{tag};rport\r\nMax-Forwards: 70\r\nFrom: <sip:{from}@{realm}>;tag={tag}\r\nTo: <sip:{id}@{realm}>\r\nCall-ID: {tag}@{local}\r\nCSeq: {sn} SUBSCRIBE\r\nContact: <sip:{from}@{local}>\r\nEvent: Catalog;id={sn}\r\nExpires: 3600\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {len}\r\n\r\n{body}"
+                    );
+                    send.push((reg.peer, pkt));
+                    subscribed.insert(id, true);
                 }
             }
         }

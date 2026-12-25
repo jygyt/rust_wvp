@@ -1,6 +1,7 @@
 //! Direct GB/T 28181 endpoints. One event loop owns SIP transactions.
 mod catalog;
 mod dialog;
+mod info;
 pub mod ptz;
 pub mod settings;
 pub use dialog::{Dialog, Snapshot as DialogSnapshot};
@@ -113,12 +114,17 @@ pub fn sanitize_sip(raw: &str) -> String {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddrV4,
     #[serde(default)]
     tcp: bool,
+    #[serde(default = "default_true")]
+    auto_sync_info: bool,
     platform_id: String,
     realm: String,
     passwords: HashMap<String, String>,
@@ -168,6 +174,9 @@ pub struct Presence {
     listening: Option<(SocketAddrV4, bool)>,
     routes: HashMap<String, dialog::Route>,
     sync: HashMap<String, &'static str>,
+    info_queue: std::collections::HashSet<String>,
+    subscribe_queue: std::collections::HashSet<String>,
+    subscribed: HashMap<String, bool>,
     devices: HashMap<String, Option<Registration>>,
     traces: HashMap<String, VecDeque<TraceEntry>>,
 }
@@ -253,6 +262,23 @@ impl Presence {
             self.sync.insert(id.into(), "queued");
         }
         true
+    }
+    pub fn request_info(&mut self, id: &str) -> bool {
+        if self.status(id) != "online" {
+            return false;
+        }
+        self.info_queue.insert(id.into());
+        true
+    }
+    pub fn request_subscribe(&mut self, id: &str) -> bool {
+        if self.status(id) != "online" {
+            return false;
+        }
+        self.subscribe_queue.insert(id.into());
+        true
+    }
+    pub fn is_subscribed(&self, id: &str) -> bool {
+        self.status(id) == "online" && self.subscribed.get(id).copied().unwrap_or(false)
     }
     pub fn transport(&self, id: &str) -> Option<&'static str> {
         self.devices.get(id)?.as_ref().map(|r| r.peer.protocol())
@@ -359,7 +385,7 @@ impl Registrar {
         if req.uri.split_once('@')?.0 != format!("sip:{}", self.cfg.platform_id) {
             return Some(reply("404 Not Found", ""));
         }
-        if req.method == "MESSAGE" {
+        if req.method == "MESSAGE" || req.method == "NOTIFY" {
             let mut state = self.presence.write().await;
             let Some(Some(reg)) = state.devices.get_mut(id) else {
                 return Some(reply("403 Forbidden", ""));
@@ -367,9 +393,19 @@ impl Registrar {
             if reg.peer != peer || !reg.online(now) {
                 return Some(reply("403 Forbidden", ""));
             }
+            if req.method == "NOTIFY" {
+                drop(state);
+                if let Some(code) = self.receive_notify(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
+                return Some(reply("400 Bad Request", ""));
+            }
             if !keepalive(&req.body, id) {
                 drop(state);
                 if let Some(code) = self.receive_catalog(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
+                if let Some(code) = self.receive_info_or_status(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
                 return Some(reply("400 Bad Request", ""));
@@ -455,6 +491,13 @@ impl Registrar {
                 state
                     .sync
                     .insert(id.to_owned(), if ttl == 0 { "idle" } else { "queued" });
+                if ttl == 0 {
+                    state.subscribed.remove(id);
+                    state.info_queue.remove(id);
+                    state.subscribe_queue.remove(id);
+                } else if self.cfg.auto_sync_info {
+                    state.info_queue.insert(id.to_owned());
+                }
             }
             state.devices.insert(
                 id.to_owned(),
@@ -465,7 +508,7 @@ impl Registrar {
                     last_message: None,
                 }),
             );
-            let mut fields = format!("Expires: {ttl}\r\n");
+            let mut fields = format!("Expires: {ttl}\r\nDate: {}\r\n", info::date_header());
             if ttl > 0 {
                 fields.push_str(&format!(
                     "Contact: {};expires={ttl}\r\n",
@@ -531,7 +574,7 @@ impl<'a> Request<'a> {
         };
         let mut lines = head.split("\r\n");
         let (method, uri) = lines.next()?.strip_suffix(" SIP/2.0")?.split_once(' ')?;
-        if !matches!(method, "REGISTER" | "MESSAGE") {
+        if !matches!(method, "REGISTER" | "MESSAGE" | "NOTIFY") {
             return None;
         }
         // Preserve the exact request URI for Digest and the original header values for replies.

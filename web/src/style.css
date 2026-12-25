@@ -1291,6 +1291,81 @@ dialog.share-dialog {
     min-height: 44px;
   }
 }
+/* T02 Device metadata & multi-level tree modes */
+.drawer-meta {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.drawer-kv {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.drawer-kv > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.drawer-kv span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.drawer-kv strong {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drawer-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.drawer-meta-bar small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.drawer-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--info);
+}
+.tree-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  margin-bottom: 8px;
+  padding: 3px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.catalog aside .tree-modes button {
+  justify-content: center;
+  padding: 4px 2px;
+  font-size: 11px;
+  border-radius: 4px;
+  color: var(--muted);
+  min-height: 28px;
+}
+.catalog aside .tree-modes button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--blue);
+  box-shadow: 0 1px 2px #081c401a;
+}
+@media (max-width: 640px) {
+  .drawer-kv {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 .ov-wrap {
   margin-top: 16px;
   display: flex;
