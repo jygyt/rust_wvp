@@ -5,6 +5,7 @@ mod cascade;
 mod cloud_record;
 mod cluster;
 mod compat;
+mod gb2022;
 mod hook;
 mod jt808_gw;
 mod live;
@@ -142,7 +143,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.gb_version,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -172,6 +173,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
                     "rtp_mode": r.get::<String, _>("rtp_mode"),
                     "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
                     "network_zone": r.get::<String, _>("network_zone"),
+                    "gb_version": r.get::<String, _>("gb_version"),
                     "info_updated": r.get::<Option<String>, _>("info_updated"),
                     "status_updated": r.get::<Option<String>, _>("status_updated"),
                 })
@@ -850,6 +852,17 @@ fn router(a: App) -> Router {
             post(sip::ptz::home_position),
         )
         .route("/api/v1/channels/{id}/ptz/aux", post(sip::ptz::aux_control))
+        .route("/api/v1/channels/{id}/gb2022", get(gb2022::get_config))
+        .route("/api/v1/channels/{id}/gb2022/query", post(gb2022::query_device))
+        .route(
+            "/api/v1/channels/{id}/gb2022/ptz-precise",
+            post(gb2022::ptz_precise),
+        )
+        .route("/api/v1/channels/{id}/gb2022/snapshot", post(gb2022::snapshot))
+        .route("/api/v1/channels/{id}/gb2022/encode", post(gb2022::save_encode))
+        .route("/api/v1/channels/{id}/gb2022/osd", post(gb2022::save_osd))
+        .route("/api/v1/channels/{id}/gb2022/mask", post(gb2022::save_mask))
+        .route("/api/v1/channels/{id}/gb2022/flip", post(gb2022::save_flip))
         .route("/api/v1/channels/{id}/talk", get(talk::status))
         .route("/api/v1/channels/{id}/talk/start", post(talk::start))
         .route("/api/v1/channels/{id}/talk/webrtc", post(talk::offer))

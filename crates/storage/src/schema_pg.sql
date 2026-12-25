@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS devices(
   source_type TEXT NOT NULL DEFAULT 'gb28181',
   network_zone TEXT NOT NULL DEFAULT 'lan',
   lease_epoch BIGINT NOT NULL DEFAULT 0,
+  gb_version TEXT NOT NULL DEFAULT '2016',
   created TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -46,6 +47,9 @@ CREATE TABLE IF NOT EXISTS channels(
   civil_code TEXT NOT NULL DEFAULT '',
   business_group TEXT NOT NULL DEFAULT '',
   source_type TEXT NOT NULL DEFAULT 'gb28181',
+  ptz_type INTEGER NOT NULL DEFAULT 0,
+  resolution TEXT NOT NULL DEFAULT '',
+  ext_2022_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL,
   revision INTEGER NOT NULL,
   updated TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -404,5 +408,19 @@ CREATE TABLE IF NOT EXISTS device_leases(
   lease_epoch BIGINT NOT NULL DEFAULT 1,
   stream_gen BIGINT NOT NULL DEFAULT 1,
   expires_at BIGINT NOT NULL,
+  updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS channel_gb2022_configs(
+  channel_id TEXT PRIMARY KEY REFERENCES channels(channel_id) ON DELETE CASCADE,
+  encode_json TEXT NOT NULL DEFAULT '{}',
+  osd_json TEXT NOT NULL DEFAULT '{}',
+  mask_json TEXT NOT NULL DEFAULT '{}',
+  flip_mode TEXT NOT NULL DEFAULT 'none',
+  ptz_pan DOUBLE PRECISION,
+  ptz_tilt DOUBLE PRECISION,
+  ptz_zoom DOUBLE PRECISION,
+  last_snapshot_url TEXT NOT NULL DEFAULT '',
+  last_snapshot_at TEXT,
   updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

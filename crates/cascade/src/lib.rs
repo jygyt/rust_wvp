@@ -156,6 +156,15 @@ pub struct RegisterEndpoint<'a> {
     pub advertise_ip: &'a str,
 }
 
+/// Attach `X-GB-Ver: 3.0` to a REGISTER message when negotiating GB/T 28181-2022.
+pub fn attach_gb_ver_header(packet: String, gb_version: &str) -> String {
+    if gb_version == "2022" || gb_version == "3.0" {
+        packet.replacen("Content-Length: 0", "X-GB-Ver: 3.0\r\nContent-Length: 0", 1)
+    } else {
+        packet
+    }
+}
+
 pub fn build_register(
     ep: &RegisterEndpoint<'_>,
     local_addr: SocketAddr,
@@ -261,6 +270,9 @@ mod tests {
             None,
         );
         assert!(reg.contains("Contact: <sip:34020000002000000001@192.168.88.10:5061>"));
+        let reg22 = attach_gb_ver_header(reg.clone(), "2022");
+        assert!(reg22.contains("X-GB-Ver: 3.0"));
+        assert!(!reg.contains("X-GB-Ver:"));
 
         let dups = detect_mapped_code_conflicts(["34020000001320000001", "34020000001320000001"]);
         assert_eq!(dups, vec!["34020000001320000001"]);

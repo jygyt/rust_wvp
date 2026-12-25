@@ -1,5 +1,7 @@
 //! GB/T 28181 SIP protocol utilities: packet sanitization, PTZCmd codec, XML escaping, and time conversion.
 
+pub mod gb2022;
+
 fn redact_quoted_param(line: &str, key: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let needle = format!("{key}=\"");

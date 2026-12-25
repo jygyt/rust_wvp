@@ -2,6 +2,7 @@
 mod alarm;
 mod catalog;
 mod dialog;
+pub mod gb2022;
 mod info;
 pub mod ptz;
 pub mod record;
@@ -466,6 +467,9 @@ impl Registrar {
                 if let Some(code) = self.receive_record_info(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
+                if let Some(code) = self.receive_gb2022_response(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
                 return Some(reply("400 Bad Request", ""));
             }
             let seq = (req.headers["call-id"].to_owned(), req.seq);
@@ -570,7 +574,24 @@ impl Registrar {
                     last_message: None,
                 }),
             );
+            let peer_ver = req
+                .headers
+                .get("x-gb-ver")
+                .or_else(|| req.headers.get("user-agent"))
+                .copied();
+            let neg_ver = wvp_sip::gb2022::negotiate_gb_version(
+                wvp_sip::gb2022::GbVersion::V2022,
+                peer_ver,
+            );
+            let _ = sqlx::query("UPDATE devices SET gb_version=? WHERE id=?")
+                .bind(neg_ver.as_str())
+                .bind(id)
+                .execute(&self.db)
+                .await;
             let mut fields = format!("Expires: {ttl}\r\nDate: {}\r\n", info::date_header());
+            if let Some(xv) = neg_ver.x_gb_ver_header() {
+                fields.push_str(&format!("X-GB-Ver: {xv}\r\n"));
+            }
             if ttl > 0 {
                 fields.push_str(&format!(
                     "Contact: {};expires={ttl}\r\n",

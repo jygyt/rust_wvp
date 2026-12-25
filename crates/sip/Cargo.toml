@@ -5,3 +5,5 @@ edition = "2024"
 
 [dependencies]
 encoding_rs = "0.8"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }

@@ -8,6 +8,9 @@ struct Item {
     civil_code: String,
     business_group: String,
     status: String,
+    ptz_type: i64,
+    resolution: String,
+    ext_2022_json: String,
 }
 struct Page {
     sn: u32,
@@ -60,6 +63,31 @@ fn parse(body: &str, id: &str) -> Option<Page> {
             Some("OFF") => "OFF",
             _ => "UNKNOWN",
         };
+        let info_node = node.children().find(|n| n.has_tag_name("Info"));
+        let ext_field = |k: &str| {
+            info_node
+                .and_then(|n| text(n, k))
+                .or_else(|| text(node, k))
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect::<String>()
+        };
+        let ptz_type = ext_field("PTZType").parse::<i64>().unwrap_or(0).clamp(0, 99);
+        let resolution = ext_field("Resolution");
+        let ext = wvp_sip::gb2022::CatalogExt2022 {
+            ptz_type,
+            position_type: ext_field("PositionType"),
+            room_type: ext_field("RoomType"),
+            use_type: ext_field("UseType"),
+            supply_light_type: ext_field("SupplyLightType"),
+            direction_type: ext_field("DirectionType"),
+            resolution: resolution.clone(),
+            download_speed: ext_field("DownloadSpeed"),
+            svc_space_support_mod: ext_field("SVCSpaceSupportMod"),
+            svc_time_support_mod: ext_field("SVCTimeSupportMod"),
+        };
+        let ext_2022_json = serde_json::to_string(&ext).unwrap_or_else(|_| "{}".into());
         items.insert(
             code.to_owned(),
             Item {
@@ -84,6 +112,9 @@ fn parse(body: &str, id: &str) -> Option<Page> {
                     .take(64)
                     .collect(),
                 status: status.into(),
+                ptz_type,
+                resolution,
+                ext_2022_json,
             },
         );
     }
@@ -134,8 +165,8 @@ impl Batch {
                 .await?;
         }
         for (code, item) in &self.items {
-            sqlx::query("INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=excluded.civil_code,business_group=excluded.business_group,source_type='gb28181',status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP")
-                .bind(id).bind(code).bind(&item.name).bind(&item.parent).bind(&item.civil_code).bind(&item.business_group).bind(&item.status).bind(self.sn).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,ptz_type,resolution,ext_2022_json,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?,?,?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=excluded.civil_code,business_group=excluded.business_group,source_type='gb28181',ptz_type=excluded.ptz_type,resolution=excluded.resolution,ext_2022_json=excluded.ext_2022_json,status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP")
+                .bind(id).bind(code).bind(&item.name).bind(&item.parent).bind(&item.civil_code).bind(&item.business_group).bind(item.ptz_type).bind(&item.resolution).bind(&item.ext_2022_json).bind(&item.status).bind(self.sn).execute(&mut *tx).await?;
         }
         if complete {
             sqlx::query("DELETE FROM channels WHERE device_id=? AND revision<>?")

@@ -5202,3 +5202,229 @@ async fn t17_dual_instance_fencing_forwarding_and_multidialect_parity() {
 
     srv_b.abort();
 }
+
+#[tokio::test]
+async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
+    use tokio::net::UdpSocket;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/gb2022.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    // Bootstrap admin & device + channel
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Gb2022-Admin-12345","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let dev = "34020000001320002022";
+    let code = "34020000001320002101";
+    assert_eq!(
+        call(&a, "devices", &admin, Some(json!({"id": dev, "name": "2022IPC"})))
+            .await
+            .status(),
+        201
+    );
+    let rc = call(
+        &a,
+        "channels",
+        &admin,
+        Some(json!({"device_id": dev, "code": code, "name": "超清球机", "status": "ON"})),
+    )
+    .await;
+    assert_eq!(rc.status(), 201);
+    let ch_body = axum::body::to_bytes(rc.into_body(), 4096).await.unwrap();
+    let ch_id = serde_json::from_slice::<Value>(&ch_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed mock UDP device listening on loopback
+    let ipc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ipc_addr = ipc.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    a.presence.write().await.seed_udp_device_for_test(
+        dev,
+        ipc_addr,
+        "127.0.0.1:5060".parse().unwrap(),
+        "34020000002000000001",
+        "3402000000",
+        tx,
+    );
+
+    // 1. Save encode / OSD / mask / flip / snapshot / precise PTZ
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/encode"),
+            &admin,
+            Some(json!({
+                "main": {"codec": "H.265", "width": 2560, "height": 1440, "fps": 30, "bitrate_kbps": 6144, "gop": 30, "bitrate_mode": "CBR"},
+                "sub": {"codec": "H.264", "width": 640, "height": 360, "fps": 15, "bitrate_kbps": 512, "gop": 15, "bitrate_mode": "VBR"}
+            })),
+        )
+        .await
+        .status(),
+        202
+    );
+    let (_, p1) = rx.recv().await.unwrap();
+    assert!(p1.contains("<VideoParamOpt>"));
+    assert!(p1.contains("H.265"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/osd"),
+            &admin,
+            Some(json!({
+                "show_time": true,
+                "time_pos_x": 16,
+                "time_pos_y": 16,
+                "items": [{"text": "北门主摄", "pos_x": 50, "pos_y": 80, "enabled": true}]
+            })),
+        )
+        .await
+        .status(),
+        202
+    );
+    let (_, p2) = rx.recv().await.unwrap();
+    assert!(p2.contains("<OSDConfig>"));
+    assert!(p2.contains("北门主摄"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/mask"),
+            &admin,
+            Some(json!({"enabled": true, "areas": [{"x": 10, "y": 20, "width": 100, "height": 80}]})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let (_, p3) = rx.recv().await.unwrap();
+    assert!(p3.contains("<MaskConfig>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/flip"),
+            &admin,
+            Some(json!({"mode": "horizontal"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let (_, p4) = rx.recv().await.unwrap();
+    assert!(p4.contains("<ImageFlip><Mode>horizontal</Mode></ImageFlip>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/snapshot"),
+            &admin,
+            Some(json!({"snap_num": 2, "interval": 1, "upload_url": "http://127.0.0.1:18080/up", "session_id": "s22"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let (_, p5) = rx.recv().await.unwrap();
+    assert!(p5.contains("<SnapShotConfig>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/ptz-precise"),
+            &admin,
+            Some(json!({"mode": "absolute", "pan": 90.5, "tilt": -10.0, "zoom": 3.5, "speed": 64})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let (_, p6) = rx.recv().await.unwrap();
+    assert!(p6.contains("<PTZPreciseCtrl>"));
+
+    // 2. Query read-back and verify stored config via GET /api/v1/channels/{id}/gb2022
+    assert_eq!(
+        call(&a, &format!("channels/{ch_id}/gb2022/query"), &admin, Some(json!({"kind": "ptz_position"})))
+            .await
+            .status(),
+        202
+    );
+    let (_, pq) = rx.recv().await.unwrap();
+    assert!(pq.contains("<CmdType>PTZPosition</CmdType>"));
+
+    // Invalid flip mode rejected with 400
+    assert_eq!(
+        call(&a, &format!("channels/{ch_id}/gb2022/flip"), &admin, Some(json!({"mode": "skew"})))
+            .await
+            .status(),
+        400
+    );
+
+    let g = call(&a, &format!("channels/{ch_id}/gb2022"), &admin, None).await;
+    assert_eq!(g.status(), 200);
+    let gb = axum::body::to_bytes(g.into_body(), 8192).await.unwrap();
+    let gv: Value = serde_json::from_slice(&gb).unwrap();
+    assert_eq!(gv["encode"]["main"]["codec"], "H.265");
+    assert_eq!(gv["flip_mode"], "horizontal");
+    assert_eq!(gv["mask"]["enabled"], true);
+    assert_eq!(gv["osd"]["items"][0]["text"], "北门主摄");
+
+    // Restricted viewer without device:add cannot write encode config (403)
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({"name": "ro22", "description": "ro", "actions": ["device:list"], "scopes": [ch_id]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username": "rouser", "password": "Ro-Password-12345", "roles": ["ro22"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username": "rouser", "password": "Ro-Password-12345"})),
+    )
+    .await;
+    let ro_cookie = lr.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(call(&a, &format!("channels/{ch_id}/gb2022"), &ro_cookie, None).await.status(), 200);
+    assert_eq!(
+        call(&a, &format!("channels/{ch_id}/gb2022/flip"), &ro_cookie, Some(json!({"mode": "none"})))
+            .await
+            .status(),
+        403
+    );
+}

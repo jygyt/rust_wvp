@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, RefreshCw, Rss, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Gb2022Panel } from "@/gb2022-panel";
 
 export type DeviceInfoSummary = {
   id: string;
@@ -15,6 +16,7 @@ export type DeviceInfoSummary = {
   rtp_mode?: string;
   strict_ssrc?: boolean | null;
   network_zone?: string;
+  gb_version?: string;
   info_updated?: string | null;
   status_updated?: string | null;
   subscribed?: boolean;
@@ -416,6 +418,11 @@ export function SipLogsDrawer({
               {actionMsg}
             </p>
           )}
+          <Gb2022Panel
+            deviceId={device.id}
+            online={device.status === "online"}
+            canAdd={canAdd}
+          />
         </div>
       )}
 
