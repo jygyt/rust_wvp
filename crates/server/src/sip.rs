@@ -408,6 +408,9 @@ impl Registrar {
                 if let Some(code) = self.receive_info_or_status(id, &req.body).await {
                     return Some(reply(code, ""));
                 }
+                if let Some(code) = self.receive_preset_query(id, &req.body).await {
+                    return Some(reply(code, ""));
+                }
                 return Some(reply("400 Bad Request", ""));
             }
             let seq = (req.headers["call-id"].to_owned(), req.seq);

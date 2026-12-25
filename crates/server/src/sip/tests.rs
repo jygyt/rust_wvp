@@ -336,6 +336,40 @@ async fn partial_preserves_old_channels() {
     );
 }
 
+pub(crate) async fn camera_on_db(
+    db: SqlitePool,
+) -> (Shared, UdpSocket, tokio::task::JoinHandle<()>) {
+    sqlx::query("INSERT OR IGNORE INTO devices(id,name) VALUES(?,'NVR')")
+        .bind(ID)
+        .execute(&db)
+        .await
+        .unwrap();
+    let config = Config {
+        tcp: false,
+        auto_sync_info: false,
+        listen: "127.0.0.1:5060".parse().unwrap(),
+        platform_id: "34020000002000000001".into(),
+        realm: "3402000000".into(),
+        passwords: HashMap::from([(ID.into(), PW.into())]),
+    };
+    let state = Shared::default();
+    let service = Registrar::new(config, db, state.clone()).await;
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ipc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    ipc.connect(server.local_addr().unwrap()).await.unwrap();
+    let task = tokio::spawn(service.run(server, None));
+    let challenge = exchange(&ipc, &register(1, 3600, ""), 401).await;
+    exchange(&ipc, &register(2, 3600, &sign(&challenge, PW)), 200).await;
+    let mut buf = [0; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let sn = query_sn(std::str::from_utf8(&buf[..n]).unwrap());
+    exchange(&ipc, &catalog(sn, 1, A, "IPC"), 200).await;
+    (state, ipc, task)
+}
+
 pub(crate) async fn camera() -> (Shared, UdpSocket, tokio::task::JoinHandle<()>) {
     let (service, _, state) = fixture().await;
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();

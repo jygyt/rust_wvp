@@ -747,6 +747,23 @@ fn router(a: App) -> Router {
             get(sip::settings::get_config).post(sip::settings::save_config),
         )
         .route("/api/v1/live-sessions/{id}/ptz", post(sip::ptz::control))
+        .route(
+            "/api/v1/channels/{id}/presets",
+            get(sip::ptz::list_presets).post(sip::ptz::preset_action),
+        )
+        .route(
+            "/api/v1/channels/{id}/presets/query",
+            post(sip::ptz::query_presets),
+        )
+        .route(
+            "/api/v1/channels/{id}/ptz/cruise",
+            post(sip::ptz::cruise_action),
+        )
+        .route(
+            "/api/v1/channels/{id}/ptz/home",
+            post(sip::ptz::home_position),
+        )
+        .route("/api/v1/channels/{id}/ptz/aux", post(sip::ptz::aux_control))
         .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))

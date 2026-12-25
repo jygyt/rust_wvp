@@ -1284,3 +1284,288 @@ async fn t03_device_transport_config_hls_hook_revoke_and_h265_fallback() {
     a.live.stop_for_owner("ch-t03", &lease, &admin_tok).await;
     assert_eq!(send_hls_hook("192.168.1.10", "h4").await["code"], 401);
 }
+
+#[tokio::test]
+async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t04.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+
+    // Bring up a loopback SIP camera and bind its shared presence to App.
+    let (sip_state, ipc, sip_task) = sip::tests::camera_on_db(a.db.clone()).await;
+    a.presence = sip_state;
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let ch_id: String = sqlx::query_scalar(
+        "SELECT channel_id FROM channels WHERE device_id='34020000001320000001' LIMIT 1",
+    )
+    .fetch_one(&a.db)
+    .await
+    .unwrap();
+
+    // 1. Trigger PresetQuery -> receive SIP Query -> reply PresetQuery Response -> verify GET presets.
+    let q_res = call(
+        &a,
+        &format!("channels/{ch_id}/presets/query"),
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(q_res.status(), 202);
+    let mut buf = [0u8; 4096];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let q_pkt = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(q_pkt.contains("<CmdType>PresetQuery</CmdType>"), "{q_pkt}");
+    assert!(q_pkt.contains("<DeviceID>34020000001320000010</DeviceID>"), "{q_pkt}");
+
+    let preset_resp_body = "<Response><CmdType>PresetQuery</CmdType><SN>55</SN><DeviceID>34020000001320000010</DeviceID><PresetList Num=\"2\"><Item><PresetID>1</PresetID><PresetName>东门</PresetName></Item><Item><PresetID>2</PresetID><PresetName>岗亭</PresetName></Item></PresetList></Response>";
+    let preset_pkt = format!(
+        "MESSAGE sip:34020000002000000001@3402000000 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK55;rport\r\nFrom: <sip:34020000001320000001@3402000000>;tag=123\r\nTo: <sip:34020000002000000001@3402000000>\r\nCall-ID: test-preset@localhost\r\nCSeq: 55 MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n{}",
+        preset_resp_body.len(),
+        preset_resp_body
+    );
+    ipc.send(preset_pkt.as_bytes()).await.unwrap();
+    let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n2]).unwrap().starts_with("SIP/2.0 200"));
+
+    let list_res = call(&a, &format!("channels/{ch_id}/presets"), &admin, None).await;
+    assert_eq!(list_res.status(), 200);
+    let presets: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(presets.as_array().unwrap().len(), 2);
+    assert_eq!(presets[0]["name"], "东门");
+
+    // 2. Preset set / call / rename / delete.
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/presets"),
+            &admin,
+            Some(json!({"action":"set","preset_id":3,"name":"地库入口"})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F018100030039</PTZCmd>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/presets"),
+            &admin,
+            Some(json!({"action":"rename","preset_id":3,"name":"地库主入口"})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/presets"),
+            &admin,
+            Some(json!({"action":"call","preset_id":3})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F01820003003A</PTZCmd>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/presets"),
+            &admin,
+            Some(json!({"action":"delete","preset_id":3})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F01830003003B</PTZCmd>"));
+
+    // 3. Cruise + HomePosition + Auxiliary (wiper_on).
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/ptz/cruise"),
+            &admin,
+            Some(json!({"action":"start","group_id":1})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F01880100003E</PTZCmd>"));
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/ptz/home"),
+            &admin,
+            Some(json!({"enabled":true,"reset_time":30,"preset_id":1})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let home_pkt = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(home_pkt.contains("<HomePosition>") && home_pkt.contains("<Enabled>1</Enabled>") && home_pkt.contains("<ResetTime>30</ResetTime>") && home_pkt.contains("<PresetIndex>1</PresetIndex>"), "{home_pkt}");
+
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/ptz/aux"),
+            &admin,
+            Some(json!({"action":"wiper_on","aux_id":1})),
+        )
+        .await
+        .status(),
+        202
+    );
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F018C01000042</PTZCmd>"));
+
+    // 4. Cross-role / missing ptz:control must return 403.
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({"name":"watch_only","description":"只看","actions":["device:list","live:play"],"scopes":["*"]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"watcher","password":"Watch-strong-pass-123","roles":["watch_only"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let w_login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"watcher","password":"Watch-strong-pass-123"})),
+    )
+    .await;
+    let watcher = w_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        call(&a, &format!("channels/{ch_id}/presets"), &watcher, None)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/ptz/cruise"),
+            &watcher,
+            Some(json!({"action":"start","group_id":1})),
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/ptz/home"),
+            &watcher,
+            Some(json!({"enabled":true,"reset_time":10,"preset_id":1})),
+        )
+        .await
+        .status(),
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/ptz/aux"),
+            &watcher,
+            Some(json!({"action":"wiper_on"})),
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // 5. Verify audit logs recorded PTZ preset/cruise/home/aux actions.
+    let audit_res = call(&a, "audit-logs", &admin, None).await;
+    let audit_text = String::from_utf8(
+        axum::body::to_bytes(audit_res.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(audit_text.contains("ptz.preset.set"), "{audit_text}");
+    assert!(audit_text.contains("ptz.cruise.start"), "{audit_text}");
+    assert!(audit_text.contains("ptz.home"), "{audit_text}");
+    assert!(audit_text.contains("ptz.aux"), "{audit_text}");
+
+    sip_task.abort();
+}

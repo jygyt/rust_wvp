@@ -103,7 +103,7 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 
 单画面优先使用 WebRTC，多画面默认 WS-FLV，工具栏可切换。浏览器通过 POST /api/v1/live-sessions/{id}/webrtc 提交租约与视频 SDP，服务端为该次协商签发独立单次 `play_token` 并固定使用当前流和 play 模式向 ZLM 协商（若 ZLM 返回会话 `id` 也会同步绑定到当前租约以便撤权踢断），媒体由浏览器直连。初次协商或出图超过 6.5 秒会尝试 WS-FLV。需要 ZLM 开启 WebRTC，ICE 地址及端口须对浏览器可达。运行中的 WebRTC 断开后可手动重试。
 
-选中正在播放的画面，展开「云台」。八方向、变焦及停止使用 SIP DeviceControl。前端在窗口失焦和切换控制对象时尝试停转，后端每次点动 350 ms 后排队发送停止，UDP 额外重发一次。返回 202 仅代表入队，无法保证物理设备已执行。请先在测试设备上确认停止行为。升级时为内置管理员一次性补充 sip:configure、ptz:control，云台接口同时校验 live:play、目标通道及当前观看租约。
+选中正在播放的画面，展开「云台」。八方向、变焦及停止使用 SIP DeviceControl。前端在窗口失焦和切换控制对象时尝试停转，后端每次点动 350 ms 后排队发送停止，UDP 额外重发一次。返回 202 仅代表入队，无法保证物理设备已执行。请先在测试设备上确认停止行为。云台面板同时按折叠分区提供**预置位管理**（`GET/POST /api/v1/channels/{id}/presets`、`POST /api/v1/channels/{id}/presets/query` 对应 `PresetQuery` 与 `PTZCmd` `0x81`/`0x82`/`0x83`，支持备注重命名与删除确认）、**巡航组**（`POST /api/v1/channels/{id}/ptz/cruise` 对应 `0x84`–`0x88`）、**看守位**（`POST /api/v1/channels/{id}/ptz/home` 对应 `<HomePosition>` XML）及**光圈/聚焦/雨刷**（`POST /api/v1/channels/{id}/ptz/aux` 对应 `0x41`/`0x42`/`0x44`/`0x48`/`0x40`/`0x8C`/`0x8D`），所有扩展控制均复用同角色 `ptz:control` 通道联检并写入审计日志。升级时为内置管理员一次性补充 sip:configure、ptz:control，云台点动同时校验 live:play、目标通道及当前观看租约。
 
 ## 可选的 ZLM 回调与逐连接撤权
 

@@ -235,7 +235,9 @@
   padding: 2px 6px;
 }
 .live aside.ptz {
-  padding: 16px;
+  width: 280px;
+  padding: 12px 14px;
+  border-left: 1px solid var(--border);
 }
 .ptz h2 {
   font-size: 15px;
@@ -244,6 +246,146 @@
 .ptz p {
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+.ptz-speed {
+  margin-top: 8px;
+  font-size: 12px;
+}
+.ptz-status {
+  margin: 8px 0 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ptz-section {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+.ptz-section summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 4px 0;
+}
+.ptz-sec-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+.ptz-btn-row {
+  display: flex;
+  gap: 6px;
+}
+.ptz-preset-form {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  gap: 4px;
+  align-items: center;
+}
+.live .ptz .ptz-preset-form input,
+.live .ptz .ptz-mini-grid input,
+.live .ptz .ptz-rename {
+  height: 30px !important;
+  padding: 0 6px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--card);
+  color: var(--fg);
+  font-size: 12px;
+}
+.ptz-empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ptz-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow: auto;
+}
+.ptz-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: 12px;
+}
+.ptz-pid {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.ptz-pname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live .ptz .ptz-preset-row button {
+  width: auto;
+  padding: 4px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.live .ptz .ptz-preset-row button:hover {
+  color: var(--blue);
+}
+.ptz-del-warn {
+  flex: 1;
+  color: var(--danger);
+  font-size: 11px;
+}
+.live .ptz .ptz-preset-row .ptz-del-yes {
+  color: var(--danger);
+  font-weight: 500;
+}
+.ptz-subhead {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 500;
+  margin-top: 4px;
+}
+.ptz-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.live .ptz .ptz-mini-grid label {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ptz-btn-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.live .ptz .ptz-btn-grid button {
+  width: 100%;
+  justify-content: center;
+  padding: 0 4px;
+  font-size: 12px;
+}
+.ptz-home-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.live .ptz .drawer-auto input {
+  width: 15px !important;
+  height: 15px !important;
 }
 .pad {
   display: grid;
@@ -328,6 +470,8 @@ dialog.sessions-dialog {
 }
 @media (max-width: 850px) {
   .live aside.ptz {
+    width: 100%;
+    border-left: none;
     max-height: none;
   }
   .live-tools .policy {
