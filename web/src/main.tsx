@@ -1,6 +1,11 @@
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
 import { AccessControl } from "./access-control";
+import { Overview } from "./overview";
+import { AuditLogs } from "./audit-logs";
+import { PublicShare } from "./public-share";
+import { ShareDialog } from "./shares";
+import { SipLogsDrawer } from "./sip-logs-drawer";
 import { Live } from "./live";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
@@ -26,6 +31,10 @@ import {
   Server,
   UserRound,
   LockKeyhole,
+  Link2,
+  Copy,
+  Check,
+  FileText,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -432,11 +441,21 @@ function Devices({
   const canPtz = permissions.includes("ptz:control");
   const canSip = permissions.includes("sip:configure");
   const canUsers = permissions.includes("user:manage");
-  const [tab, view] = useState("devices"),
+  const [tab, view] = useState("overview"),
     [initial, choose] = useState<Channel | null>(null),
-    needChannels = tab !== "devices",
+    [diagDevice, setDiagDevice] = useState<{ id: string; name: string } | null>(
+      null,
+    ),
+    needChannels = tab === "catalog" || tab === "live" || tab === "access",
     [channels, setChannels] = useState<Channel[]>([]),
-    [feedback, notice] = useState("");
+    [feedback, notice] = useState(""),
+    [statusFilter, setStatusFilter] = useState("all"),
+    [selectedDeviceIdx, setSelectedDeviceIdx] = useState(0),
+    [copiedId, setCopiedId] = useState(""),
+    [shareOpen, setShareOpen] = useState(false),
+    [shareChannelId, setShareChannelId] = useState<string | undefined>(
+      undefined,
+    );
   async function sync(id: string) {
     notice("");
     try {
@@ -499,9 +518,53 @@ function Devices({
       window.removeEventListener("keydown", key);
     };
   }, [needChannels]);
-  const results = rows?.filter((d) =>
-    (d.id + d.name).toLowerCase().includes(q.toLowerCase().trim()),
-  );
+  const results = rows?.filter((d) => {
+    const matchText = (d.id + d.name)
+      .toLowerCase()
+      .includes(q.toLowerCase().trim());
+    if (!matchText) return false;
+    if (statusFilter === "all") return true;
+    if (statusFilter === "issues")
+      return d.status === "offline" || ["partial", "failed"].includes(d.sync);
+    return d.status === statusFilter;
+  });
+  useEffect(() => {
+    function nav(e: KeyboardEvent) {
+      if (tab !== "devices" || modal.current?.open || diagDevice || shareOpen)
+        return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      )
+        return;
+      if (!results?.length) return;
+      if (e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        setSelectedDeviceIdx((i) => Math.min(results.length - 1, i + 1));
+      } else if (e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        setSelectedDeviceIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === "Enter" && results[selectedDeviceIdx]) {
+        const d = results[selectedDeviceIdx];
+        setDiagDevice({ id: d.id, name: d.name });
+      }
+    }
+    window.addEventListener("keydown", nav);
+    return () => window.removeEventListener("keydown", nav);
+  }, [tab, results, selectedDeviceIdx, diagDevice, shareOpen]);
+  async function copyDeviceId(id: string) {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((v) => (v === id ? "" : v)), 1500);
+    } catch {
+      /* ignore */
+    }
+  }
   function open() {
     warn("");
     modal.current?.showModal();
@@ -526,13 +589,31 @@ function Devices({
       <main className="devices">
         <div className="row">
           <h1>
-            {tab === "live"
-              ? "实时监控"
-              : tab === "access"
-                ? "访问权限"
-                : "国标设备"}
+            {tab === "overview"
+              ? "运行概览"
+              : tab === "live"
+                ? "实时监控"
+                : tab === "access"
+                  ? "访问权限"
+                  : tab === "audit"
+                    ? "审计日志"
+                    : tab === "catalog"
+                      ? "通道目录"
+                      : "国标设备"}
           </h1>
           <div className="flex flex-wrap gap-2 justify-end">
+            {canPlay && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setShareChannelId(undefined);
+                  setShareOpen(true);
+                }}
+              >
+                <Link2 />
+                分享管理
+              </Button>
+            )}
             {canPlay && <LiveSessions channels={channels} />}
             {canSip && <SipSettings devices={rows ?? []} reload={load} />}
             {canAdd && <MediaCheck />}
@@ -551,7 +632,13 @@ function Devices({
             : "—"}{" "}
           {updated && ` · 上次更新 ${updated}`}
         </p>
-        <nav className="tabs" aria-label="设备视图">
+        <nav className="tabs" aria-label="主导航">
+          <button
+            aria-pressed={tab === "overview"}
+            onClick={() => view("overview")}
+          >
+            运行概览
+          </button>
           <button
             aria-pressed={tab === "devices"}
             onClick={() => view("devices")}
@@ -583,9 +670,37 @@ function Devices({
               访问权限
             </button>
           )}
+          {canUsers && (
+            <button
+              aria-pressed={tab === "audit"}
+              onClick={() => view("audit")}
+            >
+              审计日志
+            </button>
+          )}
         </nav>
         {feedback && <p role="alert">{feedback}</p>}
-        {tab === "access" && canUsers ? (
+        {tab === "overview" ? (
+          <Overview
+            canUsers={canUsers}
+            canPlay={canPlay}
+            canAdd={canAdd}
+            onDrillDevices={(filter) => {
+              setStatusFilter(filter);
+              setSelectedDeviceIdx(0);
+              view("devices");
+            }}
+            onOpenSipLogs={(d) => setDiagDevice(d)}
+            onOpenAudit={() => view("audit")}
+            onOpenLive={() => {
+              choose(null);
+              view("live");
+            }}
+            onAddDevice={open}
+          />
+        ) : tab === "audit" && canUsers ? (
+          <AuditLogs />
+        ) : tab === "access" && canUsers ? (
           <AccessControl
             currentUser={user}
             devices={rows ?? []}
@@ -622,20 +737,53 @@ function Devices({
                 choose(channel);
                 view("live");
               }}
+              share={(channel) => {
+                setShareChannelId(channel.id);
+                setShareOpen(true);
+              }}
             />
           </>
         ) : (
           <div className="panel">
-            <div className="row">
-              <Search size={16} />
-              <Input
-                aria-label="搜索设备"
-                ref={input}
-                value={q}
-                onChange={(e) => search(e.target.value)}
-                placeholder="搜索设备名称或编号"
-              />
-              <kbd>Ctrl K</kbd>
+            <div className="filter-bar">
+              <div className="search-box">
+                <Search size={15} />
+                <Input
+                  aria-label="搜索设备"
+                  ref={input}
+                  value={q}
+                  onChange={(e) => {
+                    search(e.target.value);
+                    setSelectedDeviceIdx(0);
+                  }}
+                  placeholder="搜索设备名称或编号"
+                />
+              </div>
+              <div className="filter-chips" role="group" aria-label="状态筛选">
+                {(
+                  [
+                    ["all", "全部"],
+                    ["issues", "异常"],
+                    ["online", "在线"],
+                    ["offline", "离线"],
+                    ["pending", "等待注册"],
+                    ["unconfigured", "未配置"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={statusFilter === key}
+                    onClick={() => {
+                      setStatusFilter(key);
+                      setSelectedDeviceIdx(0);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <kbd>Ctrl K · J/K · Enter</kbd>
             </div>
             {error && (
               <p role="alert">
@@ -666,13 +814,38 @@ function Devices({
                             ))}
                           </tr>
                         ))
-                      : results?.map((d) => (
-                          <tr key={d.id}>
+                      : results?.map((d, idx) => (
+                          <tr
+                            key={d.id}
+                            className={
+                              idx === selectedDeviceIdx
+                                ? "row-selected"
+                                : undefined
+                            }
+                            onClick={() => setSelectedDeviceIdx(idx)}
+                          >
                             <td>
                               <Cctv size={16} />
                               {d.name}
                             </td>
-                            <td>{d.id}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="copy-id mono"
+                                title="复制国标编号"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void copyDeviceId(d.id);
+                                }}
+                              >
+                                {d.id}
+                                {copiedId === d.id ? (
+                                  <Check size={13} />
+                                ) : (
+                                  <Copy size={13} />
+                                )}
+                              </button>
+                            </td>
                             <td>
                               {new Date(
                                 d.created.replace(" ", "T") + "Z",
@@ -683,18 +856,30 @@ function Devices({
                             </td>
                             <td>{phases[d.sync]}</td>
                             <td>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                disabled={
-                                  !canAdd ||
-                                  d.status !== "online" ||
-                                  ["queued", "syncing"].includes(d.sync)
-                                }
-                                onClick={() => sync(d.id)}
-                              >
-                                同步目录
-                              </Button>
+                              <div className="ov-row-actions">
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={
+                                    !canAdd ||
+                                    d.status !== "online" ||
+                                    ["queued", "syncing"].includes(d.sync)
+                                  }
+                                  onClick={() => sync(d.id)}
+                                >
+                                  同步目录
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() =>
+                                    setDiagDevice({ id: d.id, name: d.name })
+                                  }
+                                >
+                                  <FileText size={14} />
+                                  信令日志
+                                </Button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -716,15 +901,34 @@ function Devices({
                 {(rows?.length || canAdd) && (
                   <Button
                     variant="outline"
-                    onClick={rows?.length ? () => search("") : open}
+                    onClick={
+                      rows?.length
+                        ? () => {
+                            search("");
+                            setStatusFilter("all");
+                          }
+                        : open
+                    }
                   >
-                    {rows?.length ? "清空搜索" : "登记第一台设备"}
+                    {rows?.length ? "清空筛选" : "登记第一台设备"}
                   </Button>
                 )}
               </div>
             )}
             <footer>共 {results?.length ?? "—"} 台设备</footer>
           </div>
+        )}
+        <SipLogsDrawer
+          device={diagDevice}
+          onClose={() => setDiagDevice(null)}
+        />
+        {canPlay && (
+          <ShareDialog
+            open={shareOpen}
+            initialChannelId={shareChannelId}
+            channels={channels}
+            onClose={() => setShareOpen(false)}
+          />
         )}
         <dialog ref={modal} aria-label="添加设备">
           <form
@@ -780,13 +984,16 @@ function Devices({
   );
 }
 function App() {
+  const shareToken = new URLSearchParams(location.search).get("share");
   const [me, set] = useState<Me>(),
     [error, fail] = useState(false);
   useEffect(() => {
+    if (shareToken) return;
     api<Me>("me")
       .then(set)
       .catch(() => fail(true));
-  }, []);
+  }, [shareToken]);
+  if (shareToken) return <PublicShare token={shareToken} />;
   if (error)
     return (
       <div className="empty">

@@ -106,3 +106,23 @@ SELECT DISTINCT role,scope FROM grants
 WHERE NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
 INSERT OR IGNORE INTO applied_changes VALUES('rbac-v1');
 COMMIT;
+CREATE TABLE IF NOT EXISTS audit_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC);
+CREATE TABLE IF NOT EXISTS share_tokens(
+  id TEXT PRIMARY KEY,
+  token TEXT NOT NULL UNIQUE,
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+  profile TEXT NOT NULL DEFAULT 'main',
+  label TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

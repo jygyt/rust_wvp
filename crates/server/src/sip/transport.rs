@@ -81,9 +81,22 @@ async fn connection(
 async fn send(
     socket: &UdpSocket,
     outputs: &HashMap<Peer, mpsc::Sender<String>>,
+    presence: &Shared,
     peer: Peer,
     packet: String,
 ) {
+    {
+        let mut state = presence.write().await;
+        if let Some(dev) = state.device_for_peer(peer, &packet) {
+            state.record_trace(
+                &dev,
+                "OUT",
+                peer.protocol(),
+                &peer.addr.to_string(),
+                &packet,
+            );
+        }
+    }
     if peer.connection.is_some() {
         if let Some(tx) = outputs.get(&peer) {
             let _ = tx.try_send(packet);
@@ -104,7 +117,7 @@ impl Registrar {
             let event = tokio::select! {
                 _=tick.tick()=>{
                     for (peer,packet) in self.poll_catalogs().await{
-                        send(&socket,&outputs,peer,packet).await;
+                        send(&socket,&outputs,&self.presence,peer,packet).await;
                     }
                     continue
                 }
@@ -121,18 +134,30 @@ impl Registrar {
                     tokio::spawn(connection(stream,peer,events.clone(),rx));
                     continue
                 }
-                Some((peer,packet))=self.outbox.recv()=>{send(&socket,&outputs,peer,packet).await;continue}
+                Some((peer,packet))=self.outbox.recv()=>{send(&socket,&outputs,&self.presence,peer,packet).await;continue}
                 Some(event)=incoming.recv()=>event
             };
             match event {
                 Event::Packet(peer, packet) => {
+                    if let Ok(text) = std::str::from_utf8(&packet) {
+                        let mut state = self.presence.write().await;
+                        if let Some(dev) = state.device_for_peer(peer, text) {
+                            state.record_trace(
+                                &dev,
+                                "IN",
+                                peer.protocol(),
+                                &peer.addr.to_string(),
+                                text,
+                            );
+                        }
+                    }
                     let reply = if packet.starts_with(b"SIP/2.0 ") || packet.starts_with(b"BYE ") {
                         self.presence.read().await.route(peer, &packet)
                     } else {
                         self.process(&packet, peer).await
                     };
                     if let Some(reply) = reply {
-                        send(&socket, &outputs, peer, reply).await;
+                        send(&socket, &outputs, &self.presence, peer, reply).await;
                     }
                 }
                 Event::Closed(peer) => {

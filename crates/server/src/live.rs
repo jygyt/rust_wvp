@@ -720,6 +720,211 @@ impl Pool {
             all.remove(&key);
         }
     }
+    pub async fn count_viewers_by_owner(&self, owner: &str) -> usize {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .await
+            .values()
+            .flat_map(|s| s.viewers.values())
+            .filter(|v| v.owner == owner && v.until > now)
+            .count()
+    }
+    pub async fn summary(&self, visible_all: bool, visible_channels: &HashSet<String>) -> Value {
+        let now = Instant::now();
+        let all = self.0.lock().await;
+        let mut sources = 0usize;
+        let mut viewers = 0usize;
+        let mut main_sources = 0usize;
+        let mut sub_sources = 0usize;
+        for ((ch, profile), src) in all.iter() {
+            if !(visible_all || visible_channels.contains(ch)) {
+                continue;
+            }
+            sources += 1;
+            match profile {
+                Profile::Main => main_sources += 1,
+                Profile::Sub => sub_sources += 1,
+            }
+            viewers += src.viewers.values().filter(|v| v.until > now).count();
+        }
+        json!({
+            "sources": sources,
+            "viewers": viewers,
+            "main_sources": main_sources,
+            "sub_sources": sub_sources,
+        })
+    }
+    pub async fn start_for_owner(
+        &self,
+        db: &SqlitePool,
+        presence: &sip::Shared,
+        channel_id: &str,
+        profile: Profile,
+        owner: &str,
+        account: &str,
+    ) -> Result<String, Code> {
+        let (device, code): (String, String) =
+            sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+                .bind(channel_id)
+                .fetch_optional(db)
+                .await
+                .map_err(internal)?
+                .ok_or(Code::NOT_FOUND)?;
+        let joined = {
+            let mut all = self.0.lock().await;
+            let key = (channel_id.to_owned(), profile);
+            if let Some(src) = all.get_mut(&key) {
+                if !matches!(src.phase, "starting" | "ready") {
+                    return Err(Code::CONFLICT);
+                }
+                let lease = random();
+                src.viewers.insert(
+                    lease.clone(),
+                    Viewer {
+                        id: format!("{:016x}", rand::random::<u64>()),
+                        owner: owner.into(),
+                        account: account.into(),
+                        until: Instant::now() + TTL,
+                        tokens: Vec::new(),
+                        sessions: HashSet::new(),
+                    },
+                );
+                src.empty_since = None;
+                Some(lease)
+            } else {
+                None
+            }
+        };
+        if let Some(lease) = joined {
+            return Ok(lease);
+        }
+        let domain = presence
+            .read()
+            .await
+            .ssrc_domain(&device)
+            .ok_or(Code::CONFLICT)?;
+        let media = Media::load().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let (lease, launch) = self
+            .acquire(channel_id, profile, owner, account, &domain)
+            .await?;
+        if let Some((stream, ssrc)) = launch {
+            let pool = self.clone();
+            let presence = presence.clone();
+            let db = db.clone();
+            let key = (channel_id.to_owned(), profile);
+            tokio::spawn(async move {
+                if let Some(dialog) = sip::Dialog::create(&presence, &device, &code, &stream).await
+                {
+                    pool.run(key, stream, ssrc, media, dialog, Some(db)).await;
+                } else {
+                    pool.0.lock().await.remove(&key);
+                }
+            });
+        }
+        Ok(lease)
+    }
+    pub async fn renew_for_owner(
+        &self,
+        channel_id: &str,
+        lease: &str,
+        owner: &str,
+    ) -> Result<Value, Code> {
+        let mut all = self.0.lock().await;
+        let now = Instant::now();
+        let Some(((_, profile), src)) = all.iter_mut().find(|((ch, _), s)| {
+            ch == channel_id
+                && s.viewers
+                    .get(lease)
+                    .is_some_and(|v| v.owner == owner && v.until > now)
+        }) else {
+            return Err(Code::NOT_FOUND);
+        };
+        let profile_name = profile.as_str();
+        let v = src.viewers.get_mut(lease).unwrap();
+        v.until = now + TTL;
+        let url = if src.phase == "ready" {
+            src.media
+                .as_ref()
+                .map(|m| m.playback(&src.stream, &v.ws_token(now)))
+                .or_else(|| src.url.clone())
+        } else {
+            None
+        };
+        Ok(json!({"state":src.phase,"profile":profile_name,"url":url}))
+    }
+    pub async fn offer_for_owner(
+        &self,
+        channel_id: &str,
+        lease: &str,
+        owner: &str,
+        sdp: String,
+    ) -> Result<Value, Code> {
+        if sdp.len() > 65536 || !sdp.starts_with("v=0") || !sdp.contains("m=video ") {
+            return Err(Code::BAD_REQUEST);
+        }
+        let (stream, media, play_token) = {
+            let mut all = self.0.lock().await;
+            let has_ready = all
+                .iter()
+                .any(|((ch, _), s)| ch == channel_id && s.phase == "ready");
+            if !has_ready {
+                return Err(Code::CONFLICT);
+            }
+            let now = Instant::now();
+            let Some(src) = all
+                .iter_mut()
+                .filter(|((ch, _), s)| ch == channel_id && s.phase == "ready")
+                .map(|(_, s)| s)
+                .find(|s| {
+                    s.viewers
+                        .get(lease)
+                        .is_some_and(|v| v.owner == owner && v.until > now)
+                })
+            else {
+                return Err(Code::FORBIDDEN);
+            };
+            let play_token = src.viewers.get_mut(lease).unwrap().mint_token(now);
+            (
+                src.stream.clone(),
+                src.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?,
+                play_token,
+            )
+        };
+        let (answer, session) = media
+            .negotiate(&stream, &play_token, sdp)
+            .await
+            .ok_or(Code::BAD_GATEWAY)?;
+        if !self.owns(channel_id, lease, owner).await {
+            if let Some(sid) = session {
+                let _ = media.kick(&sid).await;
+            }
+            return Err(Code::FORBIDDEN);
+        }
+        if let Some(sid) = session {
+            self.attach_session(channel_id, lease, owner, &sid).await;
+        }
+        Ok(json!({"type":"answer","sdp":answer}))
+    }
+    pub async fn stop_for_owner(&self, channel_id: &str, lease: &str, owner: &str) {
+        let mut kick = Vec::new();
+        {
+            let mut all = self.0.lock().await;
+            for ((ch, _), s) in all.iter_mut() {
+                if ch != channel_id {
+                    continue;
+                }
+                if s.viewers.get(lease).is_some_and(|v| v.owner == owner)
+                    && let Some(removed) = s.viewers.remove(lease)
+                    && !removed.sessions.is_empty()
+                    && let Some(media) = s.media.clone()
+                {
+                    kick.push((media, removed.sessions.into_iter().collect()));
+                }
+            }
+        }
+        kick_all(kick).await;
+    }
 }
 pub async fn start(
     State(a): State<App>,
@@ -730,36 +935,10 @@ pub async fn start(
     let profile = p.profile;
     let user = authorize(&a, &h, "live:play", &id).await?;
     let owner = token(&h)?;
-    let (device, code): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?
-            .ok_or(Code::NOT_FOUND)?;
-    let domain = a
-        .presence
-        .read()
-        .await
-        .ssrc_domain(&device)
-        .ok_or(Code::CONFLICT)?;
-    let media = Media::load().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
-    let (lease, launch) = a
+    let lease = a
         .live
-        .acquire(&id, profile, owner.as_str(), &user, &domain)
+        .start_for_owner(&a.db, &a.presence, &id, profile, owner.as_str(), &user)
         .await?;
-    if let Some((stream, ssrc)) = launch {
-        tokio::spawn(async move {
-            let key = (id, profile);
-            if let Some(dialog) = sip::Dialog::create(&a.presence, &device, &code, &stream).await {
-                a.live
-                    .run(key, stream, ssrc, media, dialog, Some(a.db))
-                    .await;
-            } else {
-                a.live.0.lock().await.remove(&key);
-            }
-        });
-    }
     Ok(Json(json!({"lease":lease,"profile":profile.as_str()})))
 }
 #[derive(Deserialize)]
@@ -812,6 +991,7 @@ pub async fn revoke(
         return Err(Code::FORBIDDEN);
     }
     if a.live.revoke_viewer(&id, &p.viewer).await {
+        crate::audit::record(&a.db, &caller, "live.revoke", &id, &p.viewer).await;
         Ok(Code::NO_CONTENT)
     } else {
         Err(Code::NOT_FOUND)
@@ -825,53 +1005,10 @@ pub async fn offer(
 ) -> Result<Json<Value>, Code> {
     authorize(&a, &h, "live:play", &id).await?;
     let owner = token(&h)?;
-    if p.sdp.len() > 65536 || !p.sdp.starts_with("v=0") || !p.sdp.contains("m=video ") {
-        return Err(Code::BAD_REQUEST);
-    }
-    let (stream, media, play_token) = {
-        let mut all = a.live.0.lock().await;
-        let has_ready = all
-            .iter()
-            .any(|((ch, _), s)| ch == &id && s.phase == "ready");
-        if !has_ready {
-            return Err(Code::CONFLICT);
-        }
-        let now = Instant::now();
-        let Some(src) = all
-            .iter_mut()
-            .filter(|((ch, _), s)| ch == &id && s.phase == "ready")
-            .map(|(_, s)| s)
-            .find(|s| {
-                s.viewers
-                    .get(&p.lease)
-                    .is_some_and(|v| v.owner == owner.as_str() && v.until > now)
-            })
-        else {
-            return Err(Code::FORBIDDEN);
-        };
-        let play_token = src.viewers.get_mut(&p.lease).unwrap().mint_token(now);
-        (
-            src.stream.clone(),
-            src.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?,
-            play_token,
-        )
-    };
-    let (answer, session) = media
-        .negotiate(&stream, &play_token, p.sdp)
+    a.live
+        .offer_for_owner(&id, &p.lease, owner.as_str(), p.sdp)
         .await
-        .ok_or(Code::BAD_GATEWAY)?;
-    if !a.live.owns(&id, &p.lease, owner.as_str()).await {
-        if let Some(sid) = session {
-            let _ = media.kick(&sid).await;
-        }
-        return Err(Code::FORBIDDEN);
-    }
-    if let Some(sid) = session {
-        a.live
-            .attach_session(&id, &p.lease, owner.as_str(), &sid)
-            .await;
-    }
-    Ok(Json(json!({"type":"answer","sdp":answer})))
+        .map(Json)
 }
 pub async fn renew(
     State(a): State<App>,
@@ -927,25 +1064,7 @@ pub async fn stop(
 ) -> Result<Code, Code> {
     crate::account(&a, &h).await?;
     let owner = token(&h)?;
-    let mut kick = Vec::new();
-    {
-        let mut all = a.live.0.lock().await;
-        for ((ch, _), s) in all.iter_mut() {
-            if ch != &id {
-                continue;
-            }
-            if s.viewers
-                .get(&p.lease)
-                .is_some_and(|v| v.owner == owner.as_str())
-                && let Some(removed) = s.viewers.remove(&p.lease)
-                && !removed.sessions.is_empty()
-                && let Some(media) = s.media.clone()
-            {
-                kick.push((media, removed.sessions.into_iter().collect()));
-            }
-        }
-    }
-    kick_all(kick).await;
+    a.live.stop_for_owner(&id, &p.lease, owner.as_str()).await;
     Ok(Code::NO_CONTENT)
 }
 

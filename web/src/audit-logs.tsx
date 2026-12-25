@@ -1,0 +1,210 @@
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw, Search, ShieldCheck, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+
+export type AuditRow = {
+  id: number;
+  actor: string;
+  action: string;
+  target: string;
+  detail: string;
+  created: string;
+};
+
+export const ACTION_LABELS: Record<string, string> = {
+  "auth.login": "账户登录",
+  "auth.logout": "退出登录",
+  "rbac.role.save": "保存角色",
+  "rbac.role.delete": "删除角色",
+  "rbac.user.create": "创建账户",
+  "rbac.user.update": "更新权限/状态",
+  "rbac.user.kick": "强制踢下线",
+  "device.add": "登记设备",
+  "sip.config.save": "保存 SIP 配置",
+  "ptz.control": "云台控制",
+  "live.revoke": "断开观看者",
+  "share.create": "创建分享链接",
+  "share.revoke": "撤销分享链接",
+};
+
+export function formatAuditTime(raw: string) {
+  const iso = raw.includes("T") ? raw : raw.replace(" ", "T") + "Z";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? raw
+    : d.toLocaleString("zh-CN", { hour12: false });
+}
+
+export function AuditLogs() {
+  const [rows, setRows] = useState<AuditRow[]>();
+  const [actor, setActor] = useState("");
+  const [action, setAction] = useState("");
+  const [limit, setLimit] = useState("100");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [updated, setUpdated] = useState("");
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      const params = new URLSearchParams();
+      if (actor.trim()) params.set("actor", actor.trim());
+      if (action) params.set("action", action);
+      params.set("limit", limit);
+      const res = await fetch(`/api/v1/audit-logs?${params.toString()}`);
+      if (!res.ok) {
+        if (res.status === 401) location.reload();
+        throw Error(
+          res.status === 403 ? "没有查看审计日志的权限" : "无法读取审计日志",
+        );
+      }
+      setRows((await res.json()) as AuditRow[]);
+      setError("");
+      setUpdated(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [actor, action, limit]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const hasFilter = Boolean(actor.trim() || action);
+
+  return (
+    <div className="panel audit-panel">
+      <div className="audit-toolbar">
+        <div className="audit-search">
+          <Search size={15} />
+          <Input
+            aria-label="按操作者筛选"
+            placeholder="操作者账户（精确）"
+            value={actor}
+            onChange={(e) => setActor(e.target.value)}
+          />
+        </div>
+        <select
+          className="policy"
+          aria-label="按动作筛选"
+          value={action}
+          onChange={(e) => setAction(e.target.value)}
+        >
+          <option value="">全部敏感动作</option>
+          {Object.entries(ACTION_LABELS).map(([code, label]) => (
+            <option key={code} value={code}>
+              {label} ({code})
+            </option>
+          ))}
+        </select>
+        <select
+          className="policy"
+          aria-label="查询条数"
+          value={limit}
+          onChange={(e) => setLimit(e.target.value)}
+        >
+          <option value="50">最近 50 条</option>
+          <option value="100">最近 100 条</option>
+          <option value="200">最近 200 条</option>
+        </select>
+        {hasFilter && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setActor("");
+              setAction("");
+            }}
+          >
+            <X size={14} />
+            清空筛选
+          </Button>
+        )}
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void load()}
+        >
+          <RefreshCw size={14} />
+          刷新
+        </Button>
+      </div>
+
+      {error && (
+        <p className="audit-msg" role="alert">
+          {error}
+          {updated ? `（保留 ${updated} 快照）` : ""}{" "}
+          <button type="button" onClick={() => void load()}>
+            重试
+          </button>
+        </p>
+      )}
+
+      <div className="scroll audit-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>操作者</th>
+              <th>动作</th>
+              <th>目标对象</th>
+              <th>详情摘要</th>
+            </tr>
+          </thead>
+          <tbody>
+            {!rows
+              ? [1, 2, 3, 4].map((i) => (
+                  <tr key={i}>
+                    {[1, 2, 3, 4, 5].map((j) => (
+                      <td key={j}>
+                        <div className="skeleton" />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              : rows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="mono">{formatAuditTime(row.created)}</td>
+                    <td>{row.actor}</td>
+                    <td>
+                      {ACTION_LABELS[row.action] ?? row.action}
+                      <span className="session-tag mono">{row.action}</span>
+                    </td>
+                    <td className="mono">{row.target}</td>
+                    <td>{row.detail || "—"}</td>
+                  </tr>
+                ))}
+          </tbody>
+        </table>
+      </div>
+
+      {rows && rows.length === 0 && (
+        <div className="empty audit-empty">
+          <ShieldCheck size={24} />
+          {hasFilter ? "没有符合筛选条件的审计记录" : "暂无审计记录"}
+          {hasFilter && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setActor("");
+                setAction("");
+              }}
+            >
+              清空筛选
+            </Button>
+          )}
+        </div>
+      )}
+
+      <footer>
+        共 {rows?.length ?? "—"} 条审计记录
+        {updated ? ` · ${updated} 更新` : ""}
+      </footer>
+    </div>
+  );
+}

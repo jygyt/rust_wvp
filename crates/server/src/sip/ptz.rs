@@ -103,7 +103,7 @@ pub async fn control(
     Path(id): Path<String>,
     Json(p): Json<Control>,
 ) -> Result<Code, Code> {
-    authorize(&a, &h, "ptz:control", &id).await?;
+    let actor = authorize(&a, &h, "ptz:control", &id).await?;
     authorize(&a, &h, "live:play", &id).await?;
     let command = encode(&p.direction, p.speed).ok_or(Code::BAD_REQUEST)?;
     let (device, channel): (String, String) =
@@ -117,6 +117,14 @@ pub async fn control(
         return Err(Code::FORBIDDEN);
     }
     pulse(&a.presence, &device, &channel, &command).await?;
+    crate::audit::record(
+        &a.db,
+        &actor,
+        "ptz.control",
+        &id,
+        &format!("dir={} speed={}", p.direction, p.speed),
+    )
+    .await;
     Ok(Code::ACCEPTED)
 }
 #[cfg(test)]

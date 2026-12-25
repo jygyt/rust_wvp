@@ -1,6 +1,8 @@
+mod audit;
 mod auth;
 mod hook;
 mod live;
+mod share;
 mod sip;
 mod store;
 mod zlm;
@@ -70,8 +72,12 @@ async fn logout(
     State(a): State<App>,
     h: HeaderMap,
 ) -> Result<[(header::HeaderName, &'static str); 1], Code> {
+    let actor = account(&a, &h).await.ok();
     a.live.logout(token(&h)?.as_str()).await;
     a.auth.manager.logout(&token(&h)?).await.map_err(internal)?;
+    if let Some(u) = actor {
+        audit::record(&a.db, &u, "auth.logout", &u, "").await;
+    }
     Ok([(
         header::SET_COOKIE,
         "wvp=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
@@ -127,24 +133,129 @@ struct Device {
     name: String,
 }
 async fn add(State(a): State<App>, h: HeaderMap, Json(d): Json<Device>) -> Result<Code, Code> {
-    authorize(&a, &h, "device:add", &d.id).await?;
+    let actor = authorize(&a, &h, "device:add", &d.id).await?;
     if d.id.len() != 20
         || !d.id.bytes().all(|b| b.is_ascii_digit())
         || !(1..=80).contains(&d.name.trim().chars().count())
     {
         return Err(Code::BAD_REQUEST);
     }
+    let name = d.name.trim().to_owned();
     let r = sqlx::query("INSERT INTO devices(id,name) VALUES(?,?) ON CONFLICT DO NOTHING")
-        .bind(d.id)
-        .bind(d.name.trim())
+        .bind(&d.id)
+        .bind(&name)
         .execute(&a.db)
         .await
         .map_err(internal)?;
     if r.rows_affected() == 0 {
         Err(Code::CONFLICT)
     } else {
+        audit::record(&a.db, &actor, "device.add", &d.id, &name).await;
         Ok(Code::CREATED)
     }
+}
+async fn sip_logs(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, Code> {
+    authorize(&a, &h, "device:list", &id).await?;
+    let entries = a.presence.read().await.traces(&id);
+    Ok(Json(json!({"device_id": id, "entries": entries})))
+}
+async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let devices: Vec<(String, String)> = sqlx::query_as(
+        "SELECT d.id,d.name FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+    )
+    .bind(&user)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let channels: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.channel_id,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id))",
+    )
+    .bind(&user)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+
+    let (dev_online, dev_offline, dev_pending, dev_unconfigured, sync_issues, sip_info) = {
+        let state = a.presence.read().await;
+        let mut online = 0usize;
+        let mut offline = 0usize;
+        let mut pending = 0usize;
+        let mut unconfigured = 0usize;
+        let mut issues = Vec::new();
+        for (id, name) in &devices {
+            let status = state.status(id);
+            let sync = state.sync_status(id);
+            match status {
+                "online" => online += 1,
+                "offline" => offline += 1,
+                "pending" => pending += 1,
+                _ => unconfigured += 1,
+            }
+            if status == "offline" || matches!(sync, "partial" | "failed") {
+                issues.push(json!({"id": id, "name": name, "status": status, "sync": sync}));
+            }
+        }
+        (
+            online,
+            offline,
+            pending,
+            unconfigured,
+            issues,
+            state.listening_info(),
+        )
+    };
+
+    let mut ch_on = 0usize;
+    let mut ch_off = 0usize;
+    let mut ch_unknown = 0usize;
+    for (_, st) in &channels {
+        match st.as_str() {
+            "ON" => ch_on += 1,
+            "OFF" => ch_off += 1,
+            _ => ch_unknown += 1,
+        }
+    }
+
+    let (vis_all, vis_ch) = auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    let live_summary = a.live.summary(vis_all, &vis_ch).await;
+    let active_shares = share::count_active(&a.db, vis_all, &vis_ch).await;
+    let recent_audit = if authorize(&a, &h, "user:manage", "*").await.is_ok() {
+        audit::recent(&a.db, 8).await
+    } else {
+        Vec::new()
+    };
+
+    Ok(Json(json!({
+        "devices": {
+            "total": devices.len(),
+            "online": dev_online,
+            "offline": dev_offline,
+            "pending": dev_pending,
+            "unconfigured": dev_unconfigured,
+            "issues": sync_issues,
+        },
+        "channels": {
+            "total": channels.len(),
+            "online": ch_on,
+            "offline": ch_off,
+            "unknown": ch_unknown,
+        },
+        "live": live_summary,
+        "shares": {
+            "active": active_shares,
+        },
+        "sip": {
+            "running": sip_info.is_some(),
+            "listen": sip_info.as_ref().map(|(l, _)| l),
+            "tcp": sip_info.as_ref().map(|(_, t)| *t).unwrap_or(false),
+        },
+        "recent_audit": recent_audit,
+    })))
 }
 async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Health>, Code> {
     authorize(&a, &h, "device:list", "*").await?;
@@ -154,6 +265,15 @@ async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Healt
 fn router(a: App) -> Router {
     Router::new()
         .route("/api/v1/me", get(auth::me))
+        .route("/api/v1/overview", get(overview))
+        .route("/api/v1/audit-logs", get(audit::list))
+        .route("/api/v1/shares", get(share::list).post(share::create))
+        .route("/api/v1/shares/{id}/revoke", post(share::revoke))
+        .route("/api/v1/public/share/start", post(share::public_start))
+        .route("/api/v1/public/share/renew", post(share::public_renew))
+        .route("/api/v1/public/share/webrtc", post(share::public_offer))
+        .route("/api/v1/public/share/stop", post(share::public_stop))
+        .route("/api/v1/devices/{id}/sip-logs", get(sip_logs))
         .route(
             "/api/v1/roles",
             get(auth::list_roles).post(auth::save_role),

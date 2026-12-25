@@ -31,10 +31,12 @@ export function Catalog({
   channels,
   sync,
   play,
+  share,
   canSync = true,
   canPlay = true,
 }: {
   play: (c: Channel) => void;
+  share?: (c: Channel) => void;
   devices: Source[];
   channels: Channel[];
   sync: (id: string) => Promise<void>;
@@ -178,18 +180,29 @@ export function Catalog({
                       ).toLocaleString("zh-CN", { hour12: false })}
                     </td>
                     <td>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={
-                          !canPlay ||
-                          source?.status !== "online" ||
-                          c.status === "OFF"
-                        }
-                        onClick={() => play(c)}
-                      >
-                        预览
-                      </Button>
+                      <div className="ov-row-actions">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={
+                            !canPlay ||
+                            source?.status !== "online" ||
+                            c.status === "OFF"
+                          }
+                          onClick={() => play(c)}
+                        >
+                          预览
+                        </Button>
+                        {canPlay && share && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => share(c)}
+                          >
+                            分享
+                          </Button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

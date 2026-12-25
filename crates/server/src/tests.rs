@@ -660,3 +660,285 @@ async fn legacy_admin_db_upgrades_cleanly_to_rbac() {
     assert_eq!(call(&a, "roles", c, None).await.status(), 200);
     assert_eq!(call(&a, "users", c, None).await.status(), 200);
 }
+
+#[tokio::test]
+async fn t01_audit_overview_sip_trace_and_revocable_share_kicks_zlm() {
+    // 1. SIP trace sanitization must never leak credentials, responses, nonces, or XML passwords.
+    let raw = "REGISTER sip:34020000002000000001@3402000000 SIP/2.0\r\nAuthorization: Digest username=\"34020000001320000001\", realm=\"3402000000\", nonce=\"secret-nonce-999\", uri=\"sip:x\", response=\"deadbeef12345678\"\r\nWWW-Authenticate: Digest realm=\"3402000000\", nonce=\"chal-777\", algorithm=MD5\r\n\r\n<Config><Password>top-secret-pw</Password></Config>";
+    let clean = sip::sanitize_sip(raw);
+    assert!(!clean.contains("deadbeef12345678"), "{clean}");
+    assert!(!clean.contains("secret-nonce-999"), "{clean}");
+    assert!(!clean.contains("chal-777"), "{clean}");
+    assert!(!clean.contains("top-secret-pw"), "{clean}");
+    assert!(clean.contains("REGISTER sip:34020000002000000001@3402000000"));
+    assert!(clean.contains("[REDACTED]"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t01.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "s".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-1".into()));
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin_cookie = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin_cookie.strip_prefix("wvp=").unwrap().to_owned();
+
+    assert_eq!(
+        call(
+            &a,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id":"34020000001320000001","name":"南门NVR"}))
+        )
+        .await
+        .status(),
+        201
+    );
+    sqlx::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-1','34020000001320000001','34020000001320000011','南门入口','root','ON',1)",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
+
+    // Seed a sanitized SIP trace entry and query via device SIP logs API.
+    a.presence
+        .write()
+        .await
+        .record_trace("34020000001320000001", "IN", "UDP", "127.0.0.1:5061", raw);
+    let trace_res = call(
+        &a,
+        "devices/34020000001320000001/sip-logs",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(trace_res.status(), 200);
+    let trace_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(trace_res.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let first_raw = trace_json["entries"][0]["raw"].as_str().unwrap();
+    assert!(!first_raw.contains("deadbeef12345678"));
+    assert!(!first_raw.contains("top-secret-pw"));
+
+    // Create a revocable login-free share link.
+    let share_res = call(
+        &a,
+        "shares",
+        &admin_cookie,
+        Some(json!({"channel_id":"ch-1","profile":"main","label":"临时巡检","ttl_secs":3600})),
+    )
+    .await;
+    assert_eq!(share_res.status(), 201);
+    let share_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(share_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let share_id = share_body["id"].as_str().unwrap().to_owned();
+    let share_token = share_body["token"].as_str().unwrap().to_owned();
+
+    // GET /api/v1/shares lists the share WITHOUT exposing the secret token.
+    let list_res = call(&a, "shares", &admin_cookie, None).await;
+    assert_eq!(list_res.status(), 200);
+    let list_text = String::from_utf8(
+        axum::body::to_bytes(list_res.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(list_text.contains(&share_id));
+    assert!(!list_text.contains(&share_token));
+
+    // Seed active stream with admin watching + guest watching via share link.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let (kick_tx, mut kick_rx) = tokio::sync::mpsc::channel(8);
+    let mock_zlm = Router::new().route(
+        "/index/api/kick_session",
+        post(move |body: String| {
+            let kick_tx = kick_tx.clone();
+            async move {
+                kick_tx.send(body).await.unwrap();
+                Json(json!({"code":0,"msg":"success"}))
+            }
+        }),
+    );
+    let zlm_server = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+    let (admin_lease, stream) = a
+        .live
+        .seed_ready_for_test("ch-1", &admin_tok, "admin", media.clone())
+        .await;
+
+    // Guest starts playback WITHOUT any login cookie using public share endpoint.
+    let guest_start = call(
+        &a,
+        "public/share/start",
+        "",
+        Some(json!({"token": share_token})),
+    )
+    .await;
+    assert_eq!(guest_start.status(), 200);
+    let guest_start_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(guest_start.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let guest_lease = guest_start_json["lease"].as_str().unwrap().to_owned();
+
+    // Guest renews without cookie and receives a single-use play_token for ZLM on_play.
+    let guest_renew = call(
+        &a,
+        "public/share/renew",
+        "",
+        Some(json!({"token": share_token, "lease": guest_lease})),
+    )
+    .await;
+    assert_eq!(guest_renew.status(), 200);
+    let guest_renew_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(guest_renew.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let guest_url = guest_renew_json["url"].as_str().unwrap();
+    let play_tok = guest_url.split_once("?token=").unwrap().1;
+    assert!(a.live.authorize_play(&stream, play_tok, "zlm-guest-1").await);
+
+    // Overview endpoint summarizes devices, channels, active streams, and shares.
+    let ov_res = call(&a, "overview", &admin_cookie, None).await;
+    assert_eq!(ov_res.status(), 200);
+    let ov_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ov_res.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ov_json["devices"]["total"], 1);
+    assert_eq!(ov_json["channels"]["total"], 1);
+    assert_eq!(ov_json["live"]["sources"], 1);
+    assert_eq!(ov_json["live"]["viewers"], 2);
+    assert_eq!(ov_json["shares"]["active"], 1);
+
+    // Revoking the share immediately kicks ONLY zlm-guest-1, rejects reuse, and leaves admin playing.
+    let rev = call(
+        &a,
+        &format!("shares/{share_id}/revoke"),
+        &admin_cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(rev.status(), 204);
+    let kicked = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(kicked.contains("id=zlm-guest-1"), "{kicked}");
+    assert!(kick_rx.try_recv().is_err());
+    assert!(a.live.owns("ch-1", &admin_lease, &admin_tok).await);
+
+    // Revoked share link cannot be reused for start or renew.
+    assert_eq!(
+        call(
+            &a,
+            "public/share/start",
+            "",
+            Some(json!({"token": share_token})),
+        )
+        .await
+        .status(),
+        401
+    );
+    assert_eq!(
+        call(
+            &a,
+            "public/share/renew",
+            "",
+            Some(json!({"token": share_token, "lease": guest_lease})),
+        )
+        .await
+        .status(),
+        401
+    );
+
+    // Audit log recorded login, device.add, share.create, and share.revoke.
+    let audit_res = call(&a, "audit-logs", &admin_cookie, None).await;
+    assert_eq!(audit_res.status(), 200);
+    let audit_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(audit_res.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let actions: Vec<&str> = audit_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["action"].as_str().unwrap())
+        .collect();
+    assert!(actions.contains(&"auth.login"), "{actions:?}");
+    assert!(actions.contains(&"device.add"), "{actions:?}");
+    assert!(actions.contains(&"share.create"), "{actions:?}");
+    assert!(actions.contains(&"share.revoke"), "{actions:?}");
+
+    // Non-admin viewer without user:manage or scope to dev-1 must get 403 on audit logs and sip-logs.
+    let role_res = call(
+        &a,
+        "roles",
+        &admin_cookie,
+        Some(json!({"name":"guest_role","description":"受限查看","actions":["device:list"],"scopes":[]})),
+    )
+    .await;
+    assert_eq!(role_res.status(), 200);
+    let user_res = call(
+        &a,
+        "users",
+        &admin_cookie,
+        Some(json!({"username":"viewer1","password":"Viewer-strong-pass-123","roles":["guest_role"]})),
+    )
+    .await;
+    assert_eq!(user_res.status(), 201);
+    let login_res = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"viewer1","password":"Viewer-strong-pass-123"})),
+    )
+    .await;
+    assert_eq!(login_res.status(), 204);
+    let viewer_cookie = login_res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(call(&a, "audit-logs", &viewer_cookie, None).await.status(), 403);
+    assert_eq!(
+        call(&a, "devices/34020000001320000001/sip-logs", &viewer_cookie, None)
+            .await
+            .status(),
+        403
+    );
+
+    zlm_server.abort();
+}

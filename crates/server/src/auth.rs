@@ -270,6 +270,7 @@ pub struct Login {
     #[serde(default)]
     username: Option<String>,
     password: String,
+    #[serde(default)]
     setup: bool,
 }
 
@@ -356,6 +357,14 @@ pub async fn login(
         .await
         .map_err(internal)?;
     let t = a.auth.manager.login(&username).await.map_err(internal)?;
+    crate::audit::record(
+        &a.db,
+        &username,
+        "auth.login",
+        &username,
+        if p.setup { "setup" } else { "password" },
+    )
+    .await;
     Ok((
         [(
             header::SET_COOKIE,
@@ -468,7 +477,7 @@ pub async fn save_role(
     h: HeaderMap,
     Json(p): Json<RoleInput>,
 ) -> Result<Code, Code> {
-    authorize(&a, &h, "user:manage", "*").await?;
+    let actor = authorize(&a, &h, "user:manage", "*").await?;
     if p.name == "administrator" {
         return Err(Code::FORBIDDEN);
     }
@@ -532,6 +541,14 @@ pub async fn save_role(
     for user in affected {
         sync_and_reconcile_user(&a, &user).await?;
     }
+    crate::audit::record(
+        &a.db,
+        &actor,
+        "rbac.role.save",
+        &p.name,
+        &format!("actions={} scopes={}", actions.len(), scopes.len()),
+    )
+    .await;
     Ok(Code::OK)
 }
 
@@ -540,7 +557,7 @@ pub async fn delete_role(
     h: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Code, Code> {
-    authorize(&a, &h, "user:manage", "*").await?;
+    let actor = authorize(&a, &h, "user:manage", "*").await?;
     if name == "administrator" {
         return Err(Code::FORBIDDEN);
     }
@@ -578,6 +595,7 @@ pub async fn delete_role(
     for user in affected {
         sync_and_reconcile_user(&a, &user).await?;
     }
+    crate::audit::record(&a.db, &actor, "rbac.role.delete", &name, "").await;
     Ok(Code::NO_CONTENT)
 }
 
@@ -643,7 +661,7 @@ pub async fn create_user(
     h: HeaderMap,
     Json(p): Json<CreateUser>,
 ) -> Result<Code, Code> {
-    authorize(&a, &h, "user:manage", "*").await?;
+    let actor = authorize(&a, &h, "user:manage", "*").await?;
     if !valid_username(&p.username) {
         return Err(Code::BAD_REQUEST);
     }
@@ -671,6 +689,14 @@ pub async fn create_user(
     }
     tx.commit().await.map_err(internal)?;
     sync_and_reconcile_user(&a, &p.username).await?;
+    crate::audit::record(
+        &a.db,
+        &actor,
+        "rbac.user.create",
+        &p.username,
+        &roles.join(","),
+    )
+    .await;
     Ok(Code::CREATED)
 }
 
@@ -689,7 +715,7 @@ pub async fn update_user_access(
     Path(username): Path<String>,
     Json(p): Json<UpdateAccess>,
 ) -> Result<Code, Code> {
-    authorize(&a, &h, "user:manage", "*").await?;
+    let actor = authorize(&a, &h, "user:manage", "*").await?;
     if username == "admin" && (p.disabled || !p.roles.iter().any(|r| r == "administrator")) {
         return Err(Code::BAD_REQUEST);
     }
@@ -750,6 +776,19 @@ pub async fn update_user_access(
     } else {
         sync_and_reconcile_user(&a, &username).await?;
     }
+    crate::audit::record(
+        &a.db,
+        &actor,
+        "rbac.user.update",
+        &username,
+        &format!(
+            "disabled={} roles={} password_reset={}",
+            p.disabled,
+            roles.join(","),
+            new_hash.is_some()
+        ),
+    )
+    .await;
     Ok(Code::NO_CONTENT)
 }
 
@@ -773,5 +812,13 @@ pub async fn kick_user(
     }
     let _ = a.auth.manager.kick_out("login", &username).await;
     let revoked = a.live.revoke_account(&username).await;
+    crate::audit::record(
+        &a.db,
+        &caller,
+        "rbac.user.kick",
+        &username,
+        &format!("revoked_leases={revoked}"),
+    )
+    .await;
     Ok(Json(json!({"revoked_leases": revoked})))
 }

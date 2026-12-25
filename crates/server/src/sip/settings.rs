@@ -62,7 +62,7 @@ pub async fn save_config(
     h: HeaderMap,
     Json(change): Json<Change>,
 ) -> Result<Json<Value>, Code> {
-    authorize(&a, &h, "sip:configure", "*").await?;
+    let actor = authorize(&a, &h, "sip:configure", "*").await?;
     let _guard = a.settings.lock.lock().await;
     let mut passwords = a
         .settings
@@ -115,6 +115,13 @@ pub async fn save_config(
         None
     };
     a.settings.persist(&cfg)?;
+    let detail = format!(
+        "listen={} tcp={} configured={}",
+        cfg.listen,
+        cfg.tcp,
+        cfg.passwords.len()
+    );
+    crate::audit::record(&a.db, &actor, "sip.config.save", &cfg.platform_id, &detail).await;
     if let Some((socket, tcp)) = bound {
         let db = a.db.clone();
         let presence = a.presence.clone();

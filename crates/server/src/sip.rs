@@ -8,9 +8,110 @@ mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
 use serde::Deserialize;
 use sqlx::SqlitePool;
-use std::{collections::HashMap, net::SocketAddrV4, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddrV4,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use subtle::ConstantTimeEq;
 use tokio::{net::UdpSocket, sync::RwLock, time::Instant};
+
+const TRACE_LIMIT: usize = 64;
+
+#[derive(Clone, serde::Serialize)]
+pub struct TraceEntry {
+    pub time_ms: u64,
+    pub dir: &'static str,
+    pub transport: &'static str,
+    pub peer: String,
+    pub summary: String,
+    pub raw: String,
+}
+
+fn redact_quoted_param(line: &str, key: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let needle = format!("{key}=\"");
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while let Some(pos) = lower[cursor..].find(&needle) {
+        let start = cursor + pos + needle.len();
+        out.push_str(&line[cursor..start]);
+        if let Some(end_rel) = line[start..].find('"') {
+            out.push_str("[REDACTED]\"");
+            cursor = start + end_rel + 1;
+        } else {
+            out.push_str("[REDACTED]");
+            return out;
+        }
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+fn redact_xml_tag(body: &str, tag: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0;
+    while let Some(pos) = lower[cursor..].find(&open) {
+        let content_start = cursor + pos + open.len();
+        out.push_str(&body[cursor..content_start]);
+        if let Some(end_rel) = lower[content_start..].find(&close) {
+            out.push_str("[REDACTED]");
+            out.push_str(&body[content_start + end_rel..content_start + end_rel + close.len()]);
+            cursor = content_start + end_rel + close.len();
+        } else {
+            out.push_str("[REDACTED]");
+            return out;
+        }
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
+pub fn sanitize_sip(raw: &str) -> String {
+    let (head, body) = match raw.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, Some(b)),
+        None => match raw.split_once("\n\n") {
+            Some((h, b)) => (h, Some(b)),
+            None => (raw, None),
+        },
+    };
+    let mut clean_head = Vec::new();
+    for line in head.lines() {
+        if let Some((name, _)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie") {
+                clean_head.push(format!("{}: [REDACTED]", name.trim()));
+                continue;
+            }
+            if matches!(lower.as_str(), "www-authenticate" | "proxy-authenticate") {
+                let mut masked = redact_quoted_param(line, "nonce");
+                masked = redact_quoted_param(&masked, "opaque");
+                masked = redact_quoted_param(&masked, "response");
+                clean_head.push(masked);
+                continue;
+            }
+        }
+        clean_head.push(line.to_owned());
+    }
+    let mut joined = clean_head.join("\r\n");
+    if let Some(b) = body {
+        let mut clean_body = redact_xml_tag(b, "password");
+        clean_body = redact_xml_tag(&clean_body, "secret");
+        clean_body = redact_xml_tag(&clean_body, "token");
+        joined.push_str("\r\n\r\n");
+        joined.push_str(&clean_body);
+    }
+    if joined.chars().count() > 2048 {
+        let truncated: String = joined.chars().take(2048).collect();
+        format!("{truncated}\n...[truncated]")
+    } else {
+        joined
+    }
+}
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,8 +169,73 @@ pub struct Presence {
     routes: HashMap<String, dialog::Route>,
     sync: HashMap<String, &'static str>,
     devices: HashMap<String, Option<Registration>>,
+    traces: HashMap<String, VecDeque<TraceEntry>>,
 }
 impl Presence {
+    pub fn listening_info(&self) -> Option<(String, bool)> {
+        self.listening.map(|(a, tcp)| (a.to_string(), tcp))
+    }
+    pub fn record_trace(
+        &mut self,
+        device_id: &str,
+        dir: &'static str,
+        transport: &'static str,
+        peer: &str,
+        raw: &str,
+    ) {
+        let clean = sanitize_sip(raw);
+        let summary = clean
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(120)
+            .collect();
+        let time_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let q = self.traces.entry(device_id.to_owned()).or_default();
+        if q.len() >= TRACE_LIMIT {
+            q.pop_front();
+        }
+        q.push_back(TraceEntry {
+            time_ms,
+            dir,
+            transport,
+            peer: peer.to_owned(),
+            summary,
+            raw: clean,
+        });
+    }
+    pub fn traces(&self, device_id: &str) -> Vec<TraceEntry> {
+        self.traces
+            .get(device_id)
+            .map(|q| q.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+    fn device_for_peer(&self, peer: Peer, packet: &str) -> Option<String> {
+        if let Some((id, _)) = self
+            .devices
+            .iter()
+            .find(|(_, r)| r.as_ref().is_some_and(|reg| reg.peer == peer))
+        {
+            return Some(id.clone());
+        }
+        for line in packet.lines().take(16) {
+            if let Some((k, v)) = line.split_once(':') {
+                let lower = k.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "from" | "to")
+                    && let Some(u) = sip_user(v.trim())
+                    && digits(u, 20)
+                    && self.devices.contains_key(u)
+                {
+                    return Some(u.to_owned());
+                }
+            }
+        }
+        None
+    }
     pub fn ssrc_domain(&self, device: &str) -> Option<String> {
         if self.status(device) != "online" {
             return None;
