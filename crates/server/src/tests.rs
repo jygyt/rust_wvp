@@ -4105,3 +4105,334 @@ async fn t12_prometheus_metrics_and_tracing_correlation_redaction() {
     assert!(!scrubbed.contains("abc123456"), "{scrubbed}");
     assert!(!scrubbed.contains("my_pw"), "{scrubbed}");
 }
+
+#[tokio::test]
+async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_root = dir.path().join("records");
+    std::fs::create_dir_all(&rec_root).unwrap();
+    let url = format!("sqlite://{}/t14.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "s".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-t14".into()));
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
+
+    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','东门')")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-s3-1','34020000001320000001','34020000001320000101','东门主摄','34020000001320000001','ON',1)",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
+
+    // Local mock S3/MinIO server verifying SigV4 Authorization header, failing 1st PUT to exercise retry,
+    // supporting Range GET 206, and recording DELETE.
+    let s3_store: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+        Default::default();
+    let put_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deleted_keys: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> = Default::default();
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+
+    let st_put = s3_store.clone();
+    let st_get = s3_store.clone();
+    let st_del = s3_store.clone();
+    let del_log = deleted_keys.clone();
+    let pa = put_attempts.clone();
+    let mock_s3 = Router::new().route(
+        "/{bucket}/{*key}",
+        axum::routing::put(
+            move |axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
+                  headers: HeaderMap,
+                  body: axum::body::Bytes| {
+                let st_put = st_put.clone();
+                let pa = pa.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let amz_date = headers
+                        .get("x-amz-date")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let payload_hash = headers
+                        .get("x-amz-content-sha256")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAWVP/")
+                        || amz_date.len() != 16
+                        || payload_hash.len() != 64
+                    {
+                        return Code::FORBIDDEN;
+                    }
+                    let ok_sig = s3_archive::verify_sigv4(
+                        "PUT",
+                        &format!("/{bucket}/{key}"),
+                        "",
+                        &s3_addr.to_string(),
+                        "us-east-1",
+                        "AKIAWVP",
+                        "SECRETWVPKEY",
+                        amz_date,
+                        &body,
+                        auth,
+                    );
+                    if !ok_sig {
+                        return Code::FORBIDDEN;
+                    }
+                    let attempt = pa.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Fail first PUT to verify backoff retry!
+                        return Code::SERVICE_UNAVAILABLE;
+                    }
+                    st_put.lock().await.insert(format!("{bucket}/{key}"), body.to_vec());
+                    Code::OK
+                }
+            },
+        )
+        .get(
+            move |axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
+                  headers: HeaderMap| {
+                let st_get = st_get.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+                        return axum::http::Response::builder()
+                            .status(Code::FORBIDDEN)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    let map = st_get.lock().await;
+                    let Some(data) = map.get(&format!("{bucket}/{key}")) else {
+                        return axum::http::Response::builder()
+                            .status(Code::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    };
+                    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                        && let Some(spec) = range.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                        && start <= end
+                        && end < data.len()
+                    {
+                        let slice = data[start..=end].to_vec();
+                        return axum::http::Response::builder()
+                            .status(Code::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{}", data.len()),
+                            )
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                    axum::http::Response::builder()
+                        .status(Code::OK)
+                        .header(header::CONTENT_TYPE, "video/mp4")
+                        .body(Body::from(data.clone()))
+                        .unwrap()
+                }
+            },
+        )
+        .delete(
+            move |axum::extract::Path((bucket, key)): axum::extract::Path<(String, String)>,
+                  headers: HeaderMap| {
+                let st_del = st_del.clone();
+                let del_log = del_log.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+                        return Code::FORBIDDEN;
+                    }
+                    let full = format!("{bucket}/{key}");
+                    st_del.lock().await.remove(&full);
+                    del_log.lock().await.push(full);
+                    Code::NO_CONTENT
+                }
+            },
+        ),
+    );
+    let s3_srv = tokio::spawn(async move { axum::serve(s3_listener, mock_s3).await.unwrap() });
+
+    let media_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(media_l.local_addr().unwrap());
+    a.cloud_record
+        .configure_for_test(rec_root.clone(), 1024 * 1024, media.clone())
+        .await;
+    let (_, stream) = a
+        .live
+        .seed_ready_for_test("ch-s3-1", &admin_tok, "admin", media)
+        .await;
+
+    // 1. Configure S3/MinIO archiving via REST API (secret masked on GET).
+    assert_eq!(
+        call(
+            &a,
+            "cloud-records/s3/config",
+            &admin,
+            Some(json!({
+                "enabled": true,
+                "endpoint": format!("http://{s3_addr}"),
+                "region": "us-east-1",
+                "bucket": "wvp-records",
+                "access_key": "AKIAWVP",
+                "secret_key": "SECRETWVPKEY",
+                "prefix": "archive/",
+                "path_style": true,
+                "allow_plain_http": true,
+                "delete_local_after_upload": true,
+                "remote_retention_days": 7
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    let cfg_txt = String::from_utf8(
+        axum::body::to_bytes(
+            call(&a, "cloud-records/s3/config", &admin, None)
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(!cfg_txt.contains("SECRETWVPKEY"), "{cfg_txt}");
+
+    // 2. Write two MP4 files (one fresh, one expired 15 days ago) and ingest via on_record_mp4 hook.
+    let fresh_path = rec_root.join("fresh.mp4");
+    let expired_path = rec_root.join("expired.mp4");
+    let fresh_bytes = b"MP4-S3-ARCHIVE-PAYLOAD-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::fs::write(&fresh_path, fresh_bytes).unwrap();
+    std::fs::write(&expired_path, b"OLD-EXPIRED-MP4-CONTENT").unwrap();
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    for (fname, fpath, sz, st) in [
+        ("fresh.mp4", &fresh_path, fresh_bytes.len(), now_sec - 120),
+        ("expired.mp4", &expired_path, 23usize, now_sec - 15 * 86_400),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/hooks/zlm/on_record_mp4")
+            .header("content-type", "application/json")
+            .header("x-wvp-hook", &hook_key)
+            .body(Body::from(
+                json!({
+                    "mediaServerId": "node-t14",
+                    "app": "rtp",
+                    "vhost": "__defaultVhost__",
+                    "stream": stream,
+                    "file_name": fname,
+                    "file_path": fpath.to_string_lossy(),
+                    "file_size": sz,
+                    "start_time": st,
+                    "time_len": 60
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert_eq!(router(a.clone()).oneshot(req).await.unwrap().status(), 200);
+    }
+
+    // 3. First sync: 1st PUT fails with 503 (queued for retry), 2nd PUT succeeds!
+    let sync1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "cloud-records/s3/sync", &admin, Some(json!({"force": true})))
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sync1["failed"], 1, "{sync1}");
+    assert_eq!(sync1["uploaded"], 1, "{sync1}");
+
+    // 4. Second forced sync: retries failed job -> uploads cleanly, deletes local file, AND remote cleanup deletes expired object!
+    let sync2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "cloud-records/s3/sync", &admin, Some(json!({"force": true})))
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sync2["uploaded"], 1, "{sync2}");
+    assert!(sync2["remote_deleted"].as_u64().unwrap() >= 1 || !deleted_keys.lock().await.is_empty(), "{sync2}");
+    assert!(!fresh_path.exists(), "local file must be deleted when delete_local_after_upload=true");
+    assert!(!deleted_keys.lock().await.is_empty(), "expired S3 object must be deleted via SigV4 DELETE");
+
+    // 5. Proxy Range 206 playback of the remaining S3-archived fresh.mp4!
+    let list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "cloud-records?channel_id=ch-s3-1", &admin, None)
+                .await
+                .into_body(),
+            8192,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["storage_kind"], "s3");
+    let rec_id = list[0]["id"].as_str().unwrap().to_owned();
+
+    let range_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/cloud-records/{rec_id}/file"))
+        .header("host", "127.0.0.1:18080")
+        .header("cookie", &admin)
+        .header("range", "bytes=0-13")
+        .body(Body::empty())
+        .unwrap();
+    let range_res = router(a.clone()).oneshot(range_req).await.unwrap();
+    assert_eq!(range_res.status(), 206);
+    assert_eq!(
+        range_res.headers()["content-range"].to_str().unwrap(),
+        format!("bytes 0-13/{}", fresh_bytes.len())
+    );
+    let part = axum::body::to_bytes(range_res.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&part[..], b"MP4-S3-ARCHIVE");
+
+    s3_srv.abort();
+}

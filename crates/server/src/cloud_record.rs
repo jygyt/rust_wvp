@@ -142,6 +142,10 @@ pub struct Mp4File<'a> {
 }
 
 impl CloudRecordPool {
+    pub async fn record_root(&self) -> PathBuf {
+        self.0.lock().await.record_root.clone()
+    }
+
     #[cfg(test)]
     pub async fn configure_for_test(
         &self,
@@ -194,11 +198,11 @@ impl CloudRecordPool {
             return false;
         };
         let id = format!("{:016x}", rand::random::<u64>());
-        sqlx::query(
+        let ok = sqlx::query(
             "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,?,'local') ON CONFLICT(stream_id,file_name) DO UPDATE SET file_path=excluded.file_path,file_size=excluded.file_size,duration=excluded.duration",
         )
-        .bind(id)
-        .bind(channel_id)
+        .bind(&id)
+        .bind(&channel_id)
         .bind(file.stream)
         .bind(file.file_name)
         .bind(file.file_path)
@@ -207,7 +211,21 @@ impl CloudRecordPool {
         .bind(file.duration.max(0))
         .execute(db)
         .await
-        .is_ok()
+        .is_ok();
+        if ok {
+            let actual_id: String = sqlx::query_scalar(
+                "SELECT id FROM cloud_records WHERE stream_id=? AND file_name=? LIMIT 1",
+            )
+            .bind(file.stream)
+            .bind(file.file_name)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(id);
+            crate::s3_archive::enqueue_record(db, &actual_id, &channel_id, file.file_name).await;
+        }
+        ok
     }
 
     pub async fn storage_summary(&self, db: &SqlitePool) -> Value {
@@ -568,7 +586,7 @@ pub async fn list_records(
         return Err(Code::FORBIDDEN);
     }
     let rows = sqlx::query(
-        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300",
+        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300",
     )
     .bind(q.channel_id.as_deref())
     .bind(q.start)
@@ -592,6 +610,8 @@ pub async fn list_records(
             "start_time": r.get::<i64, _>("start_time"),
             "duration": r.get::<i64, _>("duration"),
             "storage_kind": r.get::<String, _>("storage_kind"),
+            "object_key": r.get::<String, _>("object_key"),
+            "archive_status": r.get::<String, _>("archive_status"),
             "created": r.get::<String, _>("created"),
         }));
     }
@@ -615,24 +635,17 @@ pub async fn serve_file(
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response<Body>, Code> {
-    let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT channel_id,file_name,file_path FROM cloud_records WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?;
-    let Some((channel_id, file_name, file_path)) = row else {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT channel_id,file_name,file_path,storage_kind,object_key FROM cloud_records WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some((channel_id, file_name, file_path, storage_kind, object_key)) = row else {
         return Err(Code::NOT_FOUND);
     };
     auth::authorize(&a, &h, "live:play", &channel_id).await?;
-
-    let root = a.cloud_record.0.lock().await.record_root.clone();
-    let safe_path = path_within(&root, FsPath::new(&file_path)).ok_or(Code::NOT_FOUND)?;
-    let mut file = tokio::fs::File::open(&safe_path)
-        .await
-        .map_err(|_| Code::NOT_FOUND)?;
-    let meta = file.metadata().await.map_err(|_| Code::NOT_FOUND)?;
-    let total = meta.len();
 
     let clean_name: String = file_name
         .chars()
@@ -643,6 +656,37 @@ pub async fn serve_file(
     } else {
         clean_name
     };
+
+    let root = a.cloud_record.0.lock().await.record_root.clone();
+    let local_safe = path_within(&root, FsPath::new(&file_path));
+    if local_safe.is_none() && (storage_kind == "s3" || !object_key.is_empty()) {
+        let range_val = h.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let (status_u16, content_range, bytes) =
+            crate::s3_archive::proxy_get_object(&a.db, &object_key, range_val).await?;
+        let status = Code::from_u16(status_u16).unwrap_or(Code::OK);
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, bytes.len().to_string());
+        if let Some(cr) = content_range {
+            builder = builder.header(header::CONTENT_RANGE, cr);
+        }
+        if q.download == Some(1) {
+            builder = builder.header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{disp_name}\""),
+            );
+        }
+        return builder.body(Body::from(bytes)).map_err(internal);
+    }
+
+    let safe_path = local_safe.ok_or(Code::NOT_FOUND)?;
+    let mut file = tokio::fs::File::open(&safe_path)
+        .await
+        .map_err(|_| Code::NOT_FOUND)?;
+    let meta = file.metadata().await.map_err(|_| Code::NOT_FOUND)?;
+    let total = meta.len();
 
     if let Some(range_val) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         let Some((start, end)) = parse_range_header(range_val, total) else {

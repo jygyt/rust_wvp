@@ -7,6 +7,7 @@ mod hook;
 mod live;
 mod media_pool;
 mod record;
+mod s3_archive;
 mod share;
 mod sip;
 mod stream;
@@ -892,6 +893,12 @@ fn router(a: App) -> Router {
             get(cloud_record::serve_file),
         )
         .route(
+            "/api/v1/cloud-records/s3/config",
+            get(s3_archive::get_config).post(s3_archive::save_config),
+        )
+        .route("/api/v1/cloud-records/s3/jobs", get(s3_archive::list_jobs))
+        .route("/api/v1/cloud-records/s3/sync", post(s3_archive::sync_now))
+        .route(
             "/api/v1/streams/proxies",
             get(stream::list_proxies).post(stream::create_proxy),
         )
@@ -1124,6 +1131,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 tick.tick().await;
                 let _ = cloud.reconcile_and_cleanup(&db, &live).await;
+                let root = cloud.record_root().await;
+                let _ = s3_archive::sync_queue_and_cleanup(&db, &root, false).await;
             }
         }
     });

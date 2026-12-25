@@ -15,10 +15,11 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { S3StorageSettings } from "./s3-storage";
 
 type DeviceLite = { id: string; name: string; status: string };
 
-type SourceTab = "device" | "cloud" | "plans";
+type SourceTab = "device" | "cloud" | "plans" | "s3";
 
 type RecordItem = {
   device_id: string;
@@ -42,6 +43,8 @@ type CloudRecordRow = {
   start_time: number;
   duration: number;
   storage_kind: string;
+  object_key?: string;
+  archive_status?: string;
   created: string;
 };
 
@@ -752,6 +755,7 @@ export function Records({
                 ["device", "设备录像"],
                 ["cloud", "云端录像"],
                 ["plans", "录像计划"],
+                ["s3", "存储与归档"],
               ] as const
             ).map(([k, label]) => (
               <button
@@ -769,7 +773,7 @@ export function Records({
             ))}
           </div>
 
-          {sourceTab !== "plans" && (
+          {sourceTab !== "plans" && sourceTab !== "s3" && (
             <>
               <label className="rec-dt">
                 开始
@@ -865,7 +869,15 @@ export function Records({
           </p>
         )}
 
-        {sourceTab === "plans" ? (
+        {sourceTab === "s3" ? (
+          <S3StorageSettings
+            canManage={canManagePlans}
+            onSynced={() => {
+              void loadStorage();
+              void loadCloudRecords();
+            }}
+          />
+        ) : sourceTab === "plans" ? (
           <div className="rec-tables">
             {canManagePlans && (
               <div className="rec-box">
@@ -1217,7 +1229,15 @@ export function Records({
                               <td className="num">{fmtDur(seg.duration)}</td>
                               <td className="num">{fmtSize(seg.file_size)}</td>
                               <td>
-                                {seg.storage_kind === "s3" ? "对象存储" : "本地"}
+                                <span className="session-tag">
+                                  {seg.storage_kind === "s3"
+                                    ? "S3 对象存储"
+                                    : seg.archive_status === "pending"
+                                      ? "本地 · 待归档"
+                                      : seg.archive_status === "failed"
+                                        ? "本地 · 归档失败"
+                                        : "本地存储"}
+                                </span>
                               </td>
                               <td>
                                 <div className="ov-row-actions">

@@ -192,6 +192,8 @@ CREATE TABLE IF NOT EXISTS cloud_records(
   start_time INTEGER NOT NULL,
   duration INTEGER NOT NULL DEFAULT 0,
   storage_kind TEXT NOT NULL DEFAULT 'local',
+  object_key TEXT NOT NULL DEFAULT '',
+  archive_status TEXT NOT NULL DEFAULT 'local',
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(stream_id, file_name)
 );
@@ -354,4 +356,28 @@ CREATE TABLE IF NOT EXISTS cascade_channels(
   civil_code TEXT NOT NULL DEFAULT '',
   UNIQUE(platform_id, mapped_code),
   UNIQUE(platform_id, channel_id)
+);
+CREATE TABLE IF NOT EXISTS s3_config(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  endpoint TEXT NOT NULL DEFAULT '',
+  region TEXT NOT NULL DEFAULT 'us-east-1',
+  bucket TEXT NOT NULL DEFAULT '',
+  access_key TEXT NOT NULL DEFAULT '',
+  secret_key TEXT NOT NULL DEFAULT '',
+  prefix TEXT NOT NULL DEFAULT 'wvp/',
+  path_style INTEGER NOT NULL DEFAULT 1,
+  allow_plain_http INTEGER NOT NULL DEFAULT 0,
+  delete_local_after_upload INTEGER NOT NULL DEFAULT 0,
+  remote_retention_days INTEGER NOT NULL DEFAULT 30,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS s3_upload_jobs(
+  record_id TEXT PRIMARY KEY REFERENCES cloud_records(id) ON DELETE CASCADE,
+  object_key TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

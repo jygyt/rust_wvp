@@ -74,6 +74,8 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
         ("active_dialogs", "session_kind", "TEXT NOT NULL DEFAULT 'live'"),
         ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+        ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
+        ("cloud_records", "archive_status", "TEXT NOT NULL DEFAULT 'local'"),
     ] {
         ensure_column(db, table, col, def).await?;
     }
