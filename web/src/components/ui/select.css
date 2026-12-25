@@ -1,0 +1,198 @@
+/* Self-contained Shadcn-style Select styles (Top-Layer popover, zero native OS popup).
+   Works both with styles/tokens.css and standalone legacy variables. */
+.wvp-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
+  height: auto !important;
+  box-shadow: none !important;
+}
+
+.wvp-select.w-full {
+  display: flex;
+  width: 100%;
+}
+
+.wvp-select-trigger {
+  position: relative;
+  inset: auto;
+  transform: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  width: 100%;
+  min-width: 76px;
+  height: var(--control-h, 36px);
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 6px);
+  background-color: var(--card);
+  color: var(--fg);
+  font-size: var(--text-sm, 13px);
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--ease-ui, 120ms ease),
+    box-shadow var(--ease-ui, 120ms ease),
+    background-color var(--ease-fast, 80ms ease);
+}
+
+.wvp-select.w-full .wvp-select-trigger,
+.drawer-config .wvp-select-trigger,
+.gb2022-row .wvp-select-trigger {
+  min-width: 0;
+}
+
+.wvp-select.text-xs .wvp-select-trigger {
+  font-size: var(--text-xs, 12px);
+}
+
+.wvp-select-trigger:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.wvp-select-trigger:focus-visible,
+.wvp-select-trigger[aria-expanded="true"] {
+  outline: none;
+  border-color: var(--ring, var(--blue));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring, var(--blue)) 22%, transparent);
+}
+
+.wvp-select-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background-color: var(--surface-subtle, var(--bg));
+}
+
+.wvp-select-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wvp-select-chevron {
+  position: static;
+  transform: none;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform var(--ease-ui, 120ms ease);
+}
+
+.wvp-select-chevron.open {
+  transform: rotate(180deg);
+}
+
+.wvp-select-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: var(--space-1, 4px);
+  z-index: 9999;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background-color: var(--card);
+  color: var(--fg);
+  box-shadow: var(
+    --shadow-overlay,
+    0 14px 36px -6px rgba(15, 23, 42, 0.18),
+    0 4px 12px -4px rgba(15, 23, 42, 0.08)
+  );
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.wvp-select-menu:not(.open) {
+  display: none;
+}
+
+.wvp-select-menu.open {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.wvp-select-group {
+  padding: 6px 10px 3px;
+  font-size: var(--text-2xs, 11px);
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.wvp-select-option {
+  position: static;
+  inset: auto;
+  transform: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-xs, 4px);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--text-sm, 13px);
+  font-weight: 400;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ease-fast, 80ms ease);
+}
+
+.wvp-select-option[data-highlighted="true"],
+.wvp-select-option:hover:not(:disabled) {
+  background-color: var(--hover-bg, var(--bg));
+}
+
+.wvp-select-option[aria-selected="true"] {
+  color: var(--primary, var(--blue));
+  font-weight: 500;
+  background-color: var(
+    --selected-bg,
+    color-mix(in srgb, var(--primary, var(--blue)) 8%, transparent)
+  );
+}
+
+.wvp-select-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wvp-select-option-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wvp-select-check {
+  position: static;
+  transform: none;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--primary, var(--blue));
+}
+
+.wvp-select-empty {
+  padding: 12px 10px;
+  text-align: center;
+  font-size: var(--text-xs, 12px);
+  color: var(--muted);
+}

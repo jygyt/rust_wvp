@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Channel } from "./catalog";
 
+import { Select } from "@/components/ui/select";
 type PlatformRow = {
   id: string;
   name: string;
@@ -658,14 +659,14 @@ export function Cascade({
             </label>
             <label>
               传输协议
-              <select
+              <Select
                 className="policy w-full"
                 value={fTransport}
                 onChange={(e) => setFTransport(e.target.value as "UDP" | "TCP")}
               >
                 <option value="UDP">UDP</option>
                 <option value="TCP">TCP</option>
-              </select>
+              </Select>
             </label>
             <label>
               上级 SIP 国标编号（20 位）

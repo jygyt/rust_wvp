@@ -3,6 +3,7 @@ import { RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 export type AuditRow = {
   id: number;
   actor: string;
@@ -113,7 +114,7 @@ export function AuditLogs() {
             onChange={(e) => setActor(e.target.value)}
           />
         </div>
-        <select
+        <Select
           className="policy"
           aria-label="按动作筛选"
           value={action}
@@ -125,8 +126,8 @@ export function AuditLogs() {
               {label} ({code})
             </option>
           ))}
-        </select>
-        <select
+        </Select>
+        <Select
           className="policy"
           aria-label="查询条数"
           value={limit}
@@ -135,11 +136,10 @@ export function AuditLogs() {
           <option value="50">最近 50 条</option>
           <option value="100">最近 100 条</option>
           <option value="200">最近 200 条</option>
-        </select>
+        </Select>
         {hasFilter && (
           <Button
             variant="outline"
-            size="sm"
             onClick={() => {
               setActor("");
               setAction("");
@@ -151,7 +151,6 @@ export function AuditLogs() {
         )}
         <Button
           variant="outline"
-          size="sm"
           disabled={busy}
           onClick={() => void load()}
         >

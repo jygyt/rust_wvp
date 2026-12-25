@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Channel } from "./catalog";
 
+import { Select } from "@/components/ui/select";
 type TerminalRow = {
   id: string;
   phone: string;
@@ -439,14 +440,14 @@ export function Jt808Panel({
           <div className="grid grid-cols-2 gap-2">
             <label>
               部标协议版本
-              <select
+              <Select
                 className="policy w-full"
                 value={fVer}
                 onChange={(e) => setFVer(e.target.value as "2013" | "2019")}
               >
                 <option value="2019">JT/T 808-2019</option>
                 <option value="2013">JT/T 808-2013</option>
-              </select>
+              </Select>
             </label>
             <label>
               逻辑视频通道数（1–16）

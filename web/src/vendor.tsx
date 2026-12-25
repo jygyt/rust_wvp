@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Channel } from "./catalog";
 
+import { Select } from "@/components/ui/select";
 type WorkerHealth = {
   vendor: string;
   lib_path: string;
@@ -472,7 +473,7 @@ export function VendorSdkPanel({
           </label>
           <label>
             协议 / 厂商类型
-            <select
+            <Select
               className="policy w-full mt-2"
               value={vendor}
               onChange={(e) =>
@@ -487,7 +488,7 @@ export function VendorSdkPanel({
               <option value="hikvision_isup">海康 ISUP / EHome (CMS TCP)</option>
               <option value="hikvision_sdk">海康 HCNetSDK (隔离进程)</option>
               <option value="dahua_sdk">大华 dhnetsdk (隔离进程)</option>
-            </select>
+            </Select>
           </label>
           {vendor === "hikvision_isup" && (
             <label>

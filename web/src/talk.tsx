@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic, MicOff, PhoneCall, PhoneOff, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
+import { Select } from "@/components/ui/select";
 type TalkStatus = {
   active: boolean;
   holder?: string;
@@ -259,7 +260,7 @@ export function Talk({
 
       <label className="talk-mode">
         对讲模式
-        <select
+        <Select
           className="policy"
           aria-label="对讲模式"
           value={mode}
@@ -268,7 +269,7 @@ export function Talk({
         >
           <option value="broadcast">GB28181 广播（Broadcast）</option>
           <option value="sendrecv">双向对讲（sendrecv）</option>
-        </select>
+        </Select>
       </label>
 
       {occupiedByOther && (

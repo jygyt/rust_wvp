@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Camera, Crosshair, RefreshCw, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
+import { Select } from "@/components/ui/select";
 type ChannelLite = {
   id: string;
   device: string;
@@ -202,7 +203,7 @@ export function Gb2022Panel({
             <div className="gb2022-toolbar">
               <label>
                 目标通道
-                <select
+                <Select
                   className="policy"
                   aria-label="选择 2022 配置通道"
                   value={chId}
@@ -213,7 +214,7 @@ export function Gb2022Panel({
                       {c.name} ({c.code})
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               {canAdd && (
                 <Button
@@ -249,7 +250,7 @@ export function Gb2022Panel({
                   <h3>编码参数（主/子码流）</h3>
                   <div className="gb2022-row">
                     <span className="muted">主码流</span>
-                    <select
+                    <Select
                       className="policy"
                       aria-label="主码流编码"
                       disabled={!canAdd}
@@ -261,7 +262,7 @@ export function Gb2022Panel({
                       <option value="H.264">H.264</option>
                       <option value="H.265">H.265</option>
                       <option value="SVAC">SVAC</option>
-                    </select>
+                    </Select>
                     <input
                       className="policy mono num"
                       type="number"
@@ -308,7 +309,7 @@ export function Gb2022Panel({
                   </div>
                   <div className="gb2022-row">
                     <span className="muted">子码流</span>
-                    <select
+                    <Select
                       className="policy"
                       aria-label="子码流编码"
                       disabled={!canAdd}
@@ -320,7 +321,7 @@ export function Gb2022Panel({
                       <option value="H.264">H.264</option>
                       <option value="H.265">H.265</option>
                       <option value="SVAC">SVAC</option>
-                    </select>
+                    </Select>
                     <input
                       className="policy mono num"
                       type="number"
@@ -456,7 +457,7 @@ export function Gb2022Panel({
                   <div className="gb2022-row">
                     <label>
                       翻转
-                      <select
+                      <Select
                         className="policy"
                         aria-label="画面翻转模式"
                         disabled={!canAdd}
@@ -467,7 +468,7 @@ export function Gb2022Panel({
                         <option value="horizontal">水平镜像</option>
                         <option value="vertical">垂直翻转</option>
                         <option value="both">旋转 180°</option>
-                      </select>
+                      </Select>
                     </label>
                     {canAdd && (
                       <Button
@@ -616,7 +617,7 @@ export function Gb2022Panel({
                 <div className="gb2022-sec">
                   <h3>精准 PTZ 定位</h3>
                   <div className="gb2022-row">
-                    <select
+                    <Select
                       className="policy"
                       aria-label="精准定位模式"
                       value={ptzMode}
@@ -626,7 +627,7 @@ export function Gb2022Panel({
                     >
                       <option value="absolute">绝对定位</option>
                       <option value="relative">相对微调</option>
-                    </select>
+                    </Select>
                     <input
                       className="policy mono num"
                       type="number"

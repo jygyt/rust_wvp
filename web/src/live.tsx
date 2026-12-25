@@ -22,6 +22,7 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import "./live.css";
 
 type Device = { id: string; name: string; status: string };
@@ -702,7 +703,7 @@ export function Live({
             对讲
           </button>
         )}
-        <select
+        <Select
           className="policy"
           aria-label="播放协议"
           value={proto}
@@ -712,8 +713,8 @@ export function Live({
           <option value="flv">WS-FLV（H.264 / Enhanced H.265）</option>
           <option value="ts">WS-TS（H.264 / H.265 兼容模式）</option>
           <option value="hls">HLS 回退（含 fMP4 H.265）</option>
-        </select>
-        <select
+        </Select>
+        <Select
           className="policy"
           aria-label="码流档位"
           value={profilePolicy}
@@ -722,7 +723,7 @@ export function Live({
           <option value="auto">自动码流（单屏主/多屏子）</option>
           <option value="main">主码流</option>
           <option value="sub">子码流</option>
-        </select>
+        </Select>
         <div className="layouts">
           {[1, 4, 9, 16].map((n) => (
             <button
@@ -752,7 +753,7 @@ export function Live({
             </button>
           ))}
         </div>
-        <select
+        <Select
           className="policy"
           aria-label="自动轮巡周期"
           value={patrolSec}
@@ -765,7 +766,7 @@ export function Live({
           <option value={15}>轮巡：15 秒</option>
           <option value={30}>轮巡：30 秒</option>
           <option value={60}>轮巡：60 秒</option>
-        </select>
+        </Select>
         <Button
           variant="outline"
           size="sm"

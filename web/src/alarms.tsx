@@ -14,6 +14,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 type AlarmRow = {
   id: string;
   device_id: string;
@@ -249,7 +250,7 @@ export function Alarms({
             placeholder="搜索设备、通道或告警描述"
           />
         </div>
-        <select
+        <Select
           aria-label="按设备筛选"
           className="policy text-xs"
           value={deviceFilter}
@@ -262,7 +263,7 @@ export function Alarms({
               {d.alarm_subscribed ? " · 已订阅" : ""}
             </option>
           ))}
-        </select>
+        </Select>
         <div className="filter-chips" role="group" aria-label="处置状态">
           {(
             [

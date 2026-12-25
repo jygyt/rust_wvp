@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Gb2022Panel } from "@/gb2022-panel";
 import { Gb2022OpsPanel } from "@/gb2022-ops-panel";
 
+import { Select } from "@/components/ui/select";
 export type DeviceInfoSummary = {
   id: string;
   name: string;
@@ -330,7 +331,7 @@ export function SipLogsDrawer({
               </label>
               <label>
                 RTP 收流模式
-                <select
+                <Select
                   className="policy"
                   aria-label="RTP 收流模式"
                   value={cfgMode}
@@ -340,11 +341,11 @@ export function SipLogsDrawer({
                   <option value="udp">UDP</option>
                   <option value="tcp_passive">TCP 被动</option>
                   <option value="tcp_active">TCP 主动</option>
-                </select>
+                </Select>
               </label>
               <label>
                 SSRC 过滤
-                <select
+                <Select
                   className="policy"
                   aria-label="SSRC 过滤策略"
                   value={cfgSsrc}
@@ -357,11 +358,11 @@ export function SipLogsDrawer({
                   <option value="default">默认（跟随节点）</option>
                   <option value="strict">严格校验</option>
                   <option value="relaxed">宽松兼容</option>
-                </select>
+                </Select>
               </label>
               <label>
                 网络域
-                <select
+                <Select
                   className="policy"
                   aria-label="设备所属网络域"
                   value={cfgZone}
@@ -371,7 +372,7 @@ export function SipLogsDrawer({
                   <option value="wan">公网 WAN</option>
                   <option value="vpn">专网 VPN</option>
                   <option value="gatekeeper">网闸出口</option>
-                </select>
+                </Select>
               </label>
               <Button
                 type="submit"

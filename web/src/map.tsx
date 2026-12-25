@@ -15,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 type DeviceLite = {
   id: string;
   name: string;
@@ -335,7 +336,7 @@ export function OfflineMap({
   return (
     <section className="panel" aria-label="电子地图">
       <div className="filter-bar">
-        <select
+        <Select
           aria-label="选择设备"
           className="policy text-xs"
           value={selectedDev}
@@ -348,7 +349,7 @@ export function OfflineMap({
               {d.position_subscribed ? " · 已订阅" : ""}
             </option>
           ))}
-        </select>
+        </Select>
         <Input
           type="datetime-local"
           aria-label="轨迹开始时间"
@@ -649,14 +650,14 @@ export function OfflineMap({
           </label>
           <label>
             默认坐标系
-            <select
+            <Select
               className="policy w-full"
               value={dCoord}
               onChange={(e) => setDCoord(e.target.value as "wgs84" | "gcj02")}
             >
               <option value="gcj02">GCJ-02（国测局火星坐标）</option>
               <option value="wgs84">WGS-84（原始 GPS 坐标）</option>
-            </select>
+            </Select>
           </label>
           <div className="grid grid-cols-3 gap-2">
             <label>

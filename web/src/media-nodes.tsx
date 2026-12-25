@@ -18,6 +18,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 type ZoneKey = "lan" | "wan" | "vpn" | "gatekeeper";
 
 type NodeRoute = {
@@ -536,7 +537,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             </button>
           ))}
         </div>
-        <select
+        <Select
           aria-label="按网络域筛选"
           className="policy text-xs"
           value={zoneFilter}
@@ -547,7 +548,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
           <option value="wan">公网 WAN</option>
           <option value="vpn">专网 VPN</option>
           <option value="gatekeeper">网闸出口</option>
-        </select>
+        </Select>
         <div className="flex flex-wrap gap-2 ml-auto">
           {canAdd && (
             <Button variant="outline" disabled={busy} onClick={() => void probeAll()}>
@@ -826,7 +827,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             </label>
             <label>
               默认网络域
-              <select
+              <Select
                 className="policy w-full"
                 value={fZone}
                 onChange={(e) => setFZone(e.target.value as ZoneKey)}
@@ -835,7 +836,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                 <option value="wan">公网 WAN</option>
                 <option value="vpn">专网 VPN</option>
                 <option value="gatekeeper">网闸出口</option>
-              </select>
+              </Select>
             </label>
             <label>
               默认播放基址（可选）
@@ -863,7 +864,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             </label>
             <label>
               默认 RTP 传输模式
-              <select
+              <Select
                 className="policy w-full"
                 value={fRtpMode}
                 onChange={(e) => setFRtpMode(e.target.value)}
@@ -871,7 +872,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                 <option value="udp">UDP</option>
                 <option value="tcp_passive">TCP 被动</option>
                 <option value="tcp_active">TCP 主动</option>
-              </select>
+              </Select>
             </label>
           </div>
 

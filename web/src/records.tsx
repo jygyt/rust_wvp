@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { S3StorageSettings } from "./s3-storage";
 
+import { Select } from "@/components/ui/select";
 type DeviceLite = { id: string; name: string; status: string };
 
 type SourceTab = "device" | "cloud" | "plans" | "s3";
@@ -821,7 +822,7 @@ export function Records({
 
           {sourceTab === "device" && (
             <div className="rec-dl-group">
-              <select
+              <Select
                 className="policy"
                 aria-label="下载倍速"
                 value={dlSpeed}
@@ -830,7 +831,7 @@ export function Records({
                 <option value="1">1x</option>
                 <option value="2">2x</option>
                 <option value="4">4x</option>
-              </select>
+              </Select>
               <Button
                 size="sm"
                 variant="outline"
@@ -911,7 +912,7 @@ export function Records({
                   </label>
                   <label>
                     码流
-                    <select
+                    <Select
                       className="policy"
                       value={planProfile}
                       onChange={(e) =>
@@ -920,7 +921,7 @@ export function Records({
                     >
                       <option value="main">主码流</option>
                       <option value="sub">子码流</option>
-                    </select>
+                    </Select>
                   </label>
                   <label>
                     开始 (HH:MM)
@@ -1074,7 +1075,7 @@ export function Records({
                   {paused ? <Play size={14} /> : <Pause size={14} />}
                   {paused ? "继续" : "暂停"}
                 </Button>
-                <select
+                <Select
                   className="policy"
                   aria-label="回放倍速"
                   disabled={!lease}
@@ -1092,7 +1093,7 @@ export function Records({
                   <option value="1">1.0x</option>
                   <option value="2">2.0x</option>
                   <option value="4">4.0x</option>
-                </select>
+                </Select>
                 <Button
                   size="sm"
                   variant={Number(scale) < 0 ? "default" : "outline"}

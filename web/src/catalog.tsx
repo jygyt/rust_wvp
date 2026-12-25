@@ -12,6 +12,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+import { Select } from "@/components/ui/select";
 export const phases = {
   idle: "未同步",
   queued: "排队中",
@@ -498,7 +499,7 @@ export function Catalog({
           </div>
           <label>
             所属设备
-            <select
+            <Select
               className="policy w-full mt-2"
               value={mDevice}
               onChange={(e) => setMDevice(e.target.value)}
@@ -509,7 +510,7 @@ export function Catalog({
                   {d.name} ({d.id})
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
           <label>
             通道编号
@@ -562,7 +563,7 @@ export function Catalog({
           </label>
           <label>
             初始状态
-            <select
+            <Select
               className="policy w-full mt-2"
               value={mStatus}
               onChange={(e) => setMStatus(e.target.value)}
@@ -570,7 +571,7 @@ export function Catalog({
               <option value="ON">在线 ON</option>
               <option value="OFF">离线 OFF</option>
               <option value="UNKNOWN">未知</option>
-            </select>
+            </Select>
           </label>
           {mErr && <p role="alert">{mErr}</p>}
           <Button className="mt-6 w-full" disabled={mBusy || !devices.length}>

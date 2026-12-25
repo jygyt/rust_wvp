@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { Channel } from "./catalog";
 
+import { Select } from "@/components/ui/select";
 type ProxyRow = {
   id: string;
   channel_id: string;
@@ -924,7 +925,7 @@ export function Streams({
           </label>
           <label>
             传输方式
-            <select
+            <Select
               className="policy w-full"
               value={pRtp}
               onChange={(e) => setPRtp(e.target.value)}
@@ -932,7 +933,7 @@ export function Streams({
               <option value="0">RTSP TCP</option>
               <option value="1">RTSP UDP</option>
               <option value="2">组播（Multicast）</option>
-            </select>
+            </Select>
           </label>
           <label>
             绑定 20 位国标编码（可选，用于转国标级联）

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { HardDrive, RefreshCw, ShieldAlert, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
+import { Select } from "@/components/ui/select";
 type SdCard = {
   slot: number;
   status: string;
@@ -298,7 +299,7 @@ export function Gb2022OpsPanel({
           <div className="gb2022-sec">
             <h3>智能跟踪控制</h3>
             <div className="gb2022-row">
-              <select
+              <Select
                 className="policy"
                 aria-label="智能跟踪模式"
                 value={trackMode}
@@ -307,7 +308,7 @@ export function Gb2022OpsPanel({
                 <option value="off">关闭跟踪</option>
                 <option value="auto">自动跟踪</option>
                 <option value="manual">手动锁定跟踪</option>
-              </select>
+              </Select>
               <input
                 className="policy mono num"
                 type="number"
@@ -347,7 +348,7 @@ export function Gb2022OpsPanel({
                 />
                 设备端录像
               </label>
-              <select
+              <Select
                 className="policy"
                 aria-label="设备端录像码流"
                 disabled={!canAdd}
@@ -356,7 +357,7 @@ export function Gb2022OpsPanel({
               >
                 <option value="main">主码流</option>
                 <option value="sub">子码流</option>
-              </select>
+              </Select>
               <input
                 className="policy mono num"
                 type="number"
