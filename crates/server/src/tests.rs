@@ -3266,3 +3266,234 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
 
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t10.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    // Legacy data/zlm.json migration test.
+    let legacy_path = dir.path().join("legacy_zlm.json");
+    std::fs::write(
+        &legacy_path,
+        r#"{"url":"http://127.0.0.1:19999","secret":"legacy-secret-123","allow_plain_http":true,"rtp_mode":"tcp_passive","strict_ssrc":false}"#,
+    )
+    .unwrap();
+    assert!(a.media.migrate_legacy_file(&a.db, &legacy_path).await);
+    // Running migration a second time must be a no-op.
+    assert!(!a.media.migrate_legacy_file(&a.db, &legacy_path).await);
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
+
+    // Remove migrated placeholder node so our dual mock ZLM nodes are the only active pool members.
+    assert_eq!(
+        call(&a, "media/nodes/default-zlm/delete", &admin, Some(json!({})))
+            .await
+            .status(),
+        204
+    );
+
+    // Spawn two local mock ZLM servers: node-a (higher load: 4 streams) and node-b (lower load: 1 stream).
+    let (cfg_tx, mut cfg_rx) = tokio::sync::mpsc::channel(8);
+    let spawn_mock_zlm = |zlm_id: &'static str, streams: usize, rtp_used: usize, tx: Option<tokio::sync::mpsc::Sender<String>>| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/index/api/{method}",
+            post(
+                move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                    let tx = tx.clone();
+                    async move {
+                        if method == "setServerConfig"
+                            && let Some(t) = tx
+                        {
+                            let _ = t.send(body).await;
+                        }
+                        Json(match method.as_str() {
+                            "getServerConfig" => json!({"code":0,"data":[{"general.mediaServerId":zlm_id}]}),
+                            "setServerConfig" => json!({"code":0,"changed":8}),
+                            "getMediaList" => {
+                                let arr: Vec<Value> = (0..streams)
+                                    .map(|i| json!({"stream": format!("wvp_{i}"), "bytesSpeed": 500000}))
+                                    .collect();
+                                json!({"code":0,"data":arr})
+                            }
+                            "listRtpServer" => {
+                                let arr: Vec<Value> = (0..rtp_used)
+                                    .map(|i| json!({"stream_id": format!("wvp_{i}"), "port": 30000 + i * 2}))
+                                    .collect();
+                                json!({"code":0,"data":arr})
+                            }
+                            _ => json!({"code":0}),
+                        })
+                    }
+                },
+            ),
+        );
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, handle)
+    };
+
+    let (addr_a, srv_a) = spawn_mock_zlm("zlm-alpha", 4, 4, Some(cfg_tx)).await;
+    let (addr_b, srv_b) = spawn_mock_zlm("zlm-beta", 1, 1, None).await;
+
+    // Register Node A and Node B with multi-network routes (lan / wan / gatekeeper).
+    for (id, name, addr, wan_ip, wan_domain, gk_ip) in [
+        ("node-a", "华东节点A", addr_a, "203.0.113.11", "https://media-a.example.com:8443", "192.168.99.11"),
+        ("node-b", "华东节点B", addr_b, "203.0.113.12", "https://media-b.example.com:8443", "192.168.99.12"),
+    ] {
+        let res = call(
+            &a,
+            "media/nodes",
+            &admin,
+            Some(json!({
+                "id": id,
+                "name": name,
+                "url": format!("http://{addr}"),
+                "secret": "zlm-top-secret-key",
+                "allow_plain_http": true,
+                "rtp_ip": "127.0.0.1",
+                "rtp_port_min": 30000,
+                "rtp_port_max": 30200,
+                "max_streams": 100,
+                "weight": 100,
+                "network_zone": "lan",
+                "play_domain": format!("http://{addr}"),
+                "webrtc_ice_ip": "127.0.0.1",
+                "hook_base_url": "http://127.0.0.1:18080",
+                "enabled": true,
+                "routes": [
+                    {"zone": "wan", "sdp_ip": wan_ip, "play_base_url": wan_domain, "webrtc_ice_ip": wan_ip, "cascade_ip": wan_ip},
+                    {"zone": "gatekeeper", "sdp_ip": gk_ip, "play_base_url": format!("http://{gk_ip}:8080"), "webrtc_ice_ip": gk_ip, "cascade_ip": gk_ip}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(res.status(), 201);
+    }
+
+    // GET /api/v1/media/nodes must mask API secrets.
+    let nodes_raw = axum::body::to_bytes(
+        call(&a, "media/nodes", &admin, None).await.into_body(),
+        16384,
+    )
+    .await
+    .unwrap();
+    let nodes_txt = std::str::from_utf8(&nodes_raw).unwrap();
+    assert!(!nodes_txt.contains("zlm-top-secret-key"), "{nodes_txt}");
+
+    // Apply baseline ZLM config + hooks on node-a.
+    let apply_res = call(&a, "media/nodes/node-a/apply-config", &admin, Some(json!({}))).await;
+    assert_eq!(apply_res.status(), 200);
+    let sent_cfg = tokio::time::timeout(std::time::Duration::from_secs(2), cfg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent_cfg.contains("general.wait_track_ready_ms=1000"), "{sent_cfg}");
+    assert!(sent_cfg.contains("hook.enable=1"), "{sent_cfg}");
+    assert!(sent_cfg.contains("on_play"), "{sent_cfg}");
+
+    // Probe all nodes -> both online, node-a has 4 streams, node-b has 1 stream.
+    let probe_res = call(&a, "media/nodes/probe", &admin, Some(json!({}))).await;
+    assert_eq!(probe_res.status(), 200);
+    let probe_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(probe_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_json["online"], 2);
+    assert_eq!(probe_json["offline"], 0);
+
+    // Load-balancing: lower-load node-b (1 stream vs 4 streams) must be selected first!
+    let res_wan: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "media/resolve?zone=wan", &admin, None)
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_wan["node_id"], "node-b");
+    assert_eq!(res_wan["sdp_ip"], "203.0.113.12");
+    assert_eq!(res_wan["play_base_url"], "https://media-b.example.com:8443");
+    assert_eq!(res_wan["webrtc_ice_ip"], "203.0.113.12");
+
+    // Multi-network gatekeeper route resolution.
+    let res_gk: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "media/resolve?zone=gatekeeper&node_id=node-a", &admin, None)
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_gk["node_id"], "node-a");
+    assert_eq!(res_gk["sdp_ip"], "192.168.99.11");
+    assert_eq!(res_gk["cascade_ip"], "192.168.99.11");
+
+    // Seed an active live session bound to node-b, then shut down node-b -> probe must detect offline,
+    // evict node-b sessions, and subsequent scheduling MUST fail over to node-a!
+    let media_b = zlm::Media::local(addr_b).with_network_endpoints(
+        "node-b".into(),
+        "127.0.0.1".parse().unwrap(),
+        None,
+        None,
+    );
+    let _ = a
+        .live
+        .seed_ready_for_test("ch-failover", &admin_tok, "admin", media_b)
+        .await;
+    srv_b.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let fail_probe = call(&a, "media/nodes/probe", &admin, Some(json!({}))).await;
+    assert_eq!(fail_probe.status(), 200);
+    let fp: Value = serde_json::from_slice(
+        &axum::body::to_bytes(fail_probe.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fp["online"], 1);
+    assert_eq!(fp["offline"], 1);
+    assert_eq!(fp["evicted_sessions"], 1);
+
+    // Scheduling after node-b failure MUST avoid node-b and pick healthy node-a with node-a's WAN route!
+    let picked = a
+        .media
+        .select_media(&a.db, &a.live, "wan", None, None)
+        .await
+        .unwrap();
+    assert_eq!(picked.node_id(), "node-a");
+    assert_eq!(picked.ip.to_string(), "203.0.113.11");
+    assert!(
+        picked
+            .playback("wvp_fo", "tk")
+            .starts_with("wss://media-a.example.com:8443/rtp/wvp_fo.live.flv")
+    );
+
+    srv_a.abort();
+}

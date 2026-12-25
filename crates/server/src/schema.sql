@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS devices(
   strict_ssrc INTEGER,
   info_updated TEXT,
   status_updated TEXT,
+  source_type TEXT NOT NULL DEFAULT 'gb28181',
+  network_zone TEXT NOT NULL DEFAULT 'lan',
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS grants(account TEXT,role TEXT,action TEXT,scope TEXT,PRIMARY KEY(account,role,action,scope));
@@ -46,6 +48,7 @@ CREATE TABLE IF NOT EXISTS active_dialogs(
   cseq INTEGER NOT NULL,
   established INTEGER NOT NULL DEFAULT 0,
   session_kind TEXT NOT NULL DEFAULT 'live',
+  zlm_node TEXT NOT NULL DEFAULT '',
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS applied_changes(name TEXT PRIMARY KEY);
@@ -273,4 +276,44 @@ CREATE TABLE IF NOT EXISTS map_config(
   center_lat REAL NOT NULL DEFAULT 39.90923,
   zoom INTEGER NOT NULL DEFAULT 12,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS media_nodes(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  allow_plain_http INTEGER NOT NULL DEFAULT 0,
+  rtp_ip TEXT NOT NULL DEFAULT '',
+  rtp_mode TEXT NOT NULL DEFAULT 'udp',
+  strict_ssrc INTEGER NOT NULL DEFAULT 1,
+  rtp_port_min INTEGER NOT NULL DEFAULT 30000,
+  rtp_port_max INTEGER NOT NULL DEFAULT 30500,
+  max_streams INTEGER NOT NULL DEFAULT 200,
+  weight INTEGER NOT NULL DEFAULT 100,
+  network_zone TEXT NOT NULL DEFAULT 'lan',
+  play_domain TEXT NOT NULL DEFAULT '',
+  webrtc_ice_ip TEXT NOT NULL DEFAULT '',
+  hook_base_url TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  auto_config INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  zlm_node_id TEXT NOT NULL DEFAULT '',
+  active_streams INTEGER NOT NULL DEFAULT 0,
+  bandwidth_kbps INTEGER NOT NULL DEFAULT 0,
+  rtp_ports_used INTEGER NOT NULL DEFAULT 0,
+  disk_usage_pct REAL NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_seen INTEGER,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS network_routes(
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL REFERENCES media_nodes(id) ON DELETE CASCADE,
+  zone TEXT NOT NULL,
+  sdp_ip TEXT NOT NULL DEFAULT '',
+  play_base_url TEXT NOT NULL DEFAULT '',
+  webrtc_ice_ip TEXT NOT NULL DEFAULT '',
+  cascade_ip TEXT NOT NULL DEFAULT '',
+  UNIQUE(node_id, zone)
 );

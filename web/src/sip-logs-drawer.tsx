@@ -14,6 +14,7 @@ export type DeviceInfoSummary = {
   device_reason?: string;
   rtp_mode?: string;
   strict_ssrc?: boolean | null;
+  network_zone?: string;
   info_updated?: string | null;
   status_updated?: string | null;
   subscribed?: boolean;
@@ -70,6 +71,7 @@ export function SipLogsDrawer({
   const [cfgName, setCfgName] = useState("");
   const [cfgMode, setCfgMode] = useState("");
   const [cfgSsrc, setCfgSsrc] = useState<"default" | "strict" | "relaxed">("default");
+  const [cfgZone, setCfgZone] = useState("lan");
   const [error, setError] = useState("");
   const [updated, setUpdated] = useState("");
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -144,7 +146,14 @@ export function SipLogsDrawer({
           ? "relaxed"
           : "default",
     );
-  }, [device?.id, device?.name, device?.rtp_mode, device?.strict_ssrc]);
+    setCfgZone(device.network_zone || "lan");
+  }, [
+    device?.id,
+    device?.name,
+    device?.rtp_mode,
+    device?.strict_ssrc,
+    device?.network_zone,
+  ]);
 
   async function saveConfig(e: React.FormEvent) {
     e.preventDefault();
@@ -162,6 +171,7 @@ export function SipLogsDrawer({
           name: cfgName.trim(),
           rtp_mode: cfgMode,
           strict_ssrc,
+          network_zone: cfgZone,
         }),
       });
       if (!res.ok) {
@@ -344,6 +354,20 @@ export function SipLogsDrawer({
                   <option value="default">默认（跟随节点）</option>
                   <option value="strict">严格校验</option>
                   <option value="relaxed">宽松兼容</option>
+                </select>
+              </label>
+              <label>
+                网络域
+                <select
+                  className="policy"
+                  aria-label="设备所属网络域"
+                  value={cfgZone}
+                  onChange={(e) => setCfgZone(e.target.value)}
+                >
+                  <option value="lan">内网 LAN</option>
+                  <option value="wan">公网 WAN</option>
+                  <option value="vpn">专网 VPN</option>
+                  <option value="gatekeeper">网闸出口</option>
                 </select>
               </label>
               <Button

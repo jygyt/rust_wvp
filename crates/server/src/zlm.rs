@@ -26,17 +26,22 @@ fn yes() -> bool {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    url: String,
-    secret: String,
+pub struct LegacyConfig {
+    pub url: String,
+    pub secret: String,
     #[serde(default)]
-    allow_plain_http: bool,
+    pub allow_plain_http: bool,
     #[serde(default)]
-    rtp_ip: Option<std::net::Ipv4Addr>,
+    pub rtp_ip: Option<std::net::Ipv4Addr>,
     #[serde(default)]
-    rtp_mode: RtpMode,
+    pub rtp_mode: RtpMode,
     #[serde(default = "yes")]
-    strict_ssrc: bool,
+    pub strict_ssrc: bool,
+}
+type Config = LegacyConfig;
+
+pub fn parse_legacy_config(bytes: &[u8]) -> Option<LegacyConfig> {
+    serde_json::from_slice::<LegacyConfig>(bytes).ok()
 }
 
 #[derive(Serialize)]
@@ -141,18 +146,38 @@ async fn probe(cfg: Config) -> Health {
 
 #[derive(Clone)]
 pub struct Media {
+    node_id: String,
     base: Url,
+    play_base: Url,
     client: Client,
     secret: String,
     pub ip: std::net::Ipv4Addr,
     pub rtp_mode: RtpMode,
     strict_ssrc: bool,
+    webrtc_ice_ip: Option<String>,
 }
 impl Media {
     pub async fn load() -> Option<Self> {
         let cfg: Config =
             serde_json::from_slice(&tokio::fs::read("data/zlm.json").await.ok()?).ok()?;
         Self::new(cfg)
+    }
+    pub fn from_config(
+        url: &str,
+        secret: &str,
+        allow_plain_http: bool,
+        rtp_ip: Option<std::net::Ipv4Addr>,
+        rtp_mode: RtpMode,
+        strict_ssrc: bool,
+    ) -> Option<Self> {
+        Self::new(Config {
+            url: url.to_owned(),
+            secret: secret.to_owned(),
+            allow_plain_http,
+            rtp_ip,
+            rtp_mode,
+            strict_ssrc,
+        })
     }
     fn new(cfg: Config) -> Option<Self> {
         let base = Url::parse(&cfg.url).ok()?;
@@ -173,14 +198,46 @@ impl Media {
             .redirect(Policy::none())
             .build()
             .ok()?;
+        let play_base = base.clone();
         Some(Self {
+            node_id: String::new(),
             base,
+            play_base,
             client,
             ip,
             rtp_mode: cfg.rtp_mode,
             strict_ssrc: cfg.strict_ssrc,
             secret: cfg.secret,
+            webrtc_ice_ip: None,
         })
+    }
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+    pub fn with_network_endpoints(
+        mut self,
+        node_id: String,
+        sdp_ip: std::net::Ipv4Addr,
+        play_base_url: Option<&str>,
+        webrtc_ice_ip: Option<String>,
+    ) -> Self {
+        self.node_id = node_id;
+        self.ip = sdp_ip;
+        if let Some(raw) = play_base_url.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(u) = Url::parse(raw)
+            && matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+        {
+            self.play_base = u;
+        }
+        self.webrtc_ice_ip = webrtc_ice_ip
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
     }
     pub fn with_overrides(mut self, rtp_mode: Option<RtpMode>, strict_ssrc: Option<bool>) -> Self {
         if let Some(mode) = rtp_mode {
@@ -455,12 +512,32 @@ impl Media {
         if answer["code"] != 0 || answer["type"] != "answer" {
             return None;
         }
-        let sdp = answer["sdp"].as_str()?.to_owned();
+        let raw_sdp = answer["sdp"].as_str()?;
+        let sdp = match &self.webrtc_ice_ip {
+            Some(ice_ip) => rewrite_sdp_ice(raw_sdp, ice_ip),
+            None => raw_sdp.to_owned(),
+        };
         let session = answer["id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         Some((sdp, session))
+    }
+    pub async fn get_server_config(&self) -> Option<serde_json::Value> {
+        let json = self.call("getServerConfig", &[]).await?;
+        json["data"].as_array()?.first().cloned()
+    }
+    pub async fn set_server_config(&self, params: &[(&str, &str)]) -> Option<i64> {
+        let json = self.call("setServerConfig", params).await?;
+        Some(json["changed"].as_i64().unwrap_or(0))
+    }
+    pub async fn get_media_list(&self) -> Option<Vec<serde_json::Value>> {
+        let json = self.call("getMediaList", &[]).await?;
+        Some(json["data"].as_array().cloned().unwrap_or_default())
+    }
+    pub async fn list_rtp_server(&self) -> Option<usize> {
+        let json = self.call("listRtpServer", &[]).await?;
+        Some(json["data"].as_array().map_or(0, Vec::len))
     }
     pub async fn negotiate(
         &self,
@@ -479,8 +556,8 @@ impl Media {
         self.negotiate_typed(stream, talk_token, sdp, "push").await
     }
     pub fn playback(&self, stream: &str, play_token: &str) -> String {
-        let mut url = self.base.clone();
-        let _ = url.set_scheme(if self.base.scheme() == "https" {
+        let mut url = self.play_base.clone();
+        let _ = url.set_scheme(if self.play_base.scheme() == "https" {
             "wss"
         } else {
             "ws"
@@ -492,13 +569,39 @@ impl Media {
         url.to_string()
     }
     pub fn hls_playback(&self, stream: &str, hls_token: &str) -> String {
-        let mut url = self.base.clone();
+        let mut url = self.play_base.clone();
         url.set_path(&format!("rtp/{stream}/hls.m3u8"));
         if !hls_token.is_empty() {
             url.query_pairs_mut().append_pair("token", hls_token);
         }
         url.to_string()
     }
+}
+
+pub fn rewrite_sdp_ice(sdp: &str, ice_ip: &str) -> String {
+    let sep = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing = sdp.ends_with('\n');
+    let mut lines: Vec<String> = Vec::new();
+    for line in sdp.lines() {
+        if line.starts_with("c=IN IP4 ") {
+            lines.push(format!("c=IN IP4 {ice_ip}"));
+        } else if line.starts_with("a=candidate:") {
+            let mut parts: Vec<&str> = line.split(' ').collect();
+            if parts.len() >= 6 {
+                parts[4] = ice_ip;
+                lines.push(parts.join(" "));
+            } else {
+                lines.push(line.to_owned());
+            }
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    let mut out = lines.join(sep);
+    if trailing {
+        out.push_str(sep);
+    }
+    out
 }
 #[cfg(test)]
 mod tests {
@@ -811,6 +914,83 @@ mod tests {
             bytes.as_deref(),
             Some(&[0xFFu8, 0xD8, 0xFF, 0xE0, 0x01, 0x02][..])
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn t10_zlm_telemetry_set_config_and_sdp_ice_rewrite() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = Router::new()
+            .route(
+                "/index/api/webrtc",
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "type": "answer",
+                        "id": "rtc-wan-1",
+                        "sdp": "v=0\r\no=- 1 1 IN IP4 10.0.0.10\r\nc=IN IP4 10.0.0.10\r\nm=video 8000 UDP/TLS/RTP/SAVPF 96\r\na=candidate:1 1 udp 2122260223 10.0.0.10 8000 typ host\r\n"
+                    }))
+                }),
+            )
+            .route(
+                "/index/api/{method}",
+                post(
+                    move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                        let tx = tx.clone();
+                        async move {
+                            let _ = tx.send((method.clone(), body)).await;
+                            Json(match method.as_str() {
+                                "getServerConfig" => json!({"code":0,"data":[{"general.mediaServerId":"zlm-node-1"}]}),
+                                "setServerConfig" => json!({"code":0,"changed":5}),
+                                "getMediaList" => json!({"code":0,"data":[
+                                    {"stream":"wvp_1","bytesSpeed":250000},
+                                    {"stream":"wvp_2","bytesSpeed":500000}
+                                ]}),
+                                "listRtpServer" => json!({"code":0,"data":[{"stream_id":"wvp_1","port":30002}]}),
+                                _ => json!({"code":0}),
+                            })
+                        }
+                    },
+                ),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr).with_network_endpoints(
+            "node-1".into(),
+            "203.0.113.10".parse().unwrap(),
+            Some("https://wan.example.com:8443"),
+            Some("203.0.113.10".into()),
+        );
+        assert_eq!(node.node_id(), "node-1");
+        assert_eq!(node.ip.to_string(), "203.0.113.10");
+        assert!(
+            node.playback("wvp_x", "tk1")
+                .starts_with("wss://wan.example.com:8443/rtp/wvp_x.live.flv?token=tk1")
+        );
+        assert!(
+            node.hls_playback("wvp_x", "tk2")
+                .starts_with("https://wan.example.com:8443/rtp/wvp_x/hls.m3u8?token=tk2")
+        );
+        let (sdp, _) = node
+            .negotiate("wvp_x", "tk1", "v=0\r\nm=video 9".into())
+            .await
+            .unwrap();
+        assert!(sdp.contains("c=IN IP4 203.0.113.10"), "{sdp}");
+        assert!(sdp.contains(" 203.0.113.10 8000 typ host"), "{sdp}");
+
+        assert_eq!(
+            node.set_server_config(&[("general.wait_track_ready_ms", "1000")])
+                .await,
+            Some(5)
+        );
+        let (m, f) = rx.recv().await.unwrap();
+        assert_eq!(m, "setServerConfig");
+        assert!(f.contains("general.wait_track_ready_ms=1000"), "{f}");
+
+        let list = node.get_media_list().await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(node.list_rtp_server().await, Some(1));
         task.abort();
     }
 }

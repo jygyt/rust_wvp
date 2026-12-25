@@ -4,6 +4,7 @@ mod auth;
 mod cloud_record;
 mod hook;
 mod live;
+mod media_pool;
 mod record;
 mod share;
 mod sip;
@@ -32,6 +33,7 @@ struct App {
     auth: SaTokenState,
     presence: sip::Shared,
     live: live::Pool,
+    media: media_pool::MediaPool,
     record: record::RecordPool,
     cloud_record: cloud_record::CloudRecordPool,
     streams: stream::StreamPool,
@@ -81,10 +83,12 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         ("devices", "info_updated", "TEXT"),
         ("devices", "status_updated", "TEXT"),
         ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+        ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
         ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
         ("active_dialogs", "session_kind", "TEXT NOT NULL DEFAULT 'live'"),
+        ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
     ] {
         ensure_column(&db, table, col, def).await?;
     }
@@ -125,6 +129,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         presence,
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live,
+        media: Default::default(),
         record: Default::default(),
         cloud_record: Default::default(),
         streams: Default::default(),
@@ -164,7 +169,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -193,6 +198,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
                     "device_reason": r.get::<String, _>("device_reason"),
                     "rtp_mode": r.get::<String, _>("rtp_mode"),
                     "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
+                    "network_zone": r.get::<String, _>("network_zone"),
                     "info_updated": r.get::<Option<String>, _>("info_updated"),
                     "status_updated": r.get::<Option<String>, _>("status_updated"),
                 })
@@ -542,6 +548,8 @@ struct DeviceConfigUpdate {
     rtp_mode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
     strict_ssrc: Option<Option<bool>>,
+    #[serde(default)]
+    network_zone: Option<String>,
 }
 async fn update_device_config(
     State(a): State<App>,
@@ -550,13 +558,13 @@ async fn update_device_config(
     Json(p): Json<DeviceConfigUpdate>,
 ) -> Result<Code, Code> {
     let actor = authorize(&a, &h, "device:add", &id).await?;
-    let current: Option<(String, String, Option<i64>)> =
-        sqlx::query_as("SELECT name,rtp_mode,strict_ssrc FROM devices WHERE id=?")
+    let current: Option<(String, String, Option<i64>, String)> =
+        sqlx::query_as("SELECT name,rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
             .map_err(internal)?;
-    let Some((cur_name, cur_mode, cur_ssrc)) = current else {
+    let Some((cur_name, cur_mode, cur_ssrc, cur_zone)) = current else {
         return Err(Code::NOT_FOUND);
     };
     let next_name = match p.name {
@@ -583,10 +591,21 @@ async fn update_device_config(
         Some(opt) => opt.map(i64::from),
         None => cur_ssrc,
     };
-    sqlx::query("UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=? WHERE id=?")
+    let next_zone = match p.network_zone {
+        Some(z) => {
+            let trimmed = z.trim();
+            if !matches!(trimmed, "lan" | "wan" | "vpn" | "gatekeeper") {
+                return Err(Code::BAD_REQUEST);
+            }
+            trimmed.to_owned()
+        }
+        None => cur_zone,
+    };
+    sqlx::query("UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=?,network_zone=? WHERE id=?")
         .bind(&next_name)
         .bind(&next_mode)
         .bind(next_ssrc)
+        .bind(&next_zone)
         .bind(&id)
         .execute(&a.db)
         .await
@@ -725,6 +744,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
 
     let storage = a.cloud_record.storage_summary(&a.db).await;
     let alarms_pending = alarm::count_pending(&a.db, vis_all, &vis_ch).await;
+    let media_nodes = a.media.summary(&a.db).await;
     Ok(Json(json!({
         "devices": {
             "total": devices.len(),
@@ -747,6 +767,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         "alarms": {
             "pending": alarms_pending,
         },
+        "media_nodes": media_nodes,
         "storage": storage,
         "sip": {
             "running": sip_info.is_some(),
@@ -924,6 +945,28 @@ fn router(a: App) -> Router {
         .route("/api/v1/live-sessions/{id}/revoke", post(live::revoke))
         .route("/api/v1/media/check", post(check_zlm))
         .route("/api/v1/media/transcode-policy", get(transcode::policy))
+        .route(
+            "/api/v1/media/nodes",
+            get(media_pool::list_nodes).post(media_pool::create_node),
+        )
+        .route("/api/v1/media/nodes/probe", post(media_pool::probe_all_route))
+        .route(
+            "/api/v1/media/nodes/{id}/update",
+            post(media_pool::update_node),
+        )
+        .route(
+            "/api/v1/media/nodes/{id}/delete",
+            post(media_pool::delete_node),
+        )
+        .route(
+            "/api/v1/media/nodes/{id}/probe",
+            post(media_pool::probe_single),
+        )
+        .route(
+            "/api/v1/media/nodes/{id}/apply-config",
+            post(media_pool::apply_config),
+        )
+        .route("/api/v1/media/resolve", get(media_pool::resolve_route))
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/channels", get(channels).post(add_channel))
@@ -970,6 +1013,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::create_dir_all("data")?;
     let app = init("sqlite://data/wvp.db?mode=rwc").await?;
+    let _ = app
+        .media
+        .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))
+        .await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
     if let Err(e) = sip::start(app.db.clone(), app.presence.clone()).await {
         eprintln!("SIP disabled: {e}")
@@ -1008,6 +1055,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 tick.tick().await;
                 let _ = streams.reconcile(&db).await;
+            }
+        }
+    });
+    tokio::spawn({
+        let media = app.media.clone();
+        let db = app.db.clone();
+        let presence = app.presence.clone();
+        let live = app.live.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = media.probe_all(&db, &presence, &live).await;
             }
         }
     });

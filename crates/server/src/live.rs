@@ -138,10 +138,11 @@ async fn save_dialog(
     stream: &str,
     ssrc: &str,
     port: u16,
+    zlm_node: &str,
     snap: &sip::DialogSnapshot,
 ) {
     let _ = sqlx::query(
-        "INSERT OR REPLACE INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0)",
+        "INSERT OR REPLACE INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
     )
     .bind(&snap.call_id)
     .bind(channel)
@@ -156,6 +157,7 @@ async fn save_dialog(
     .bind(&snap.peer_addr)
     .bind(&snap.transport)
     .bind(i64::from(snap.cseq))
+    .bind(zlm_node)
     .execute(db)
     .await;
 }
@@ -208,6 +210,35 @@ impl Pool {
     }
     pub async fn has_stream(&self, stream: &str) -> bool {
         self.0.lock().await.values().any(|s| s.stream == stream)
+    }
+    pub async fn active_count_by_node(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        let all = self.0.lock().await;
+        for src in all.values() {
+            if matches!(src.phase, "starting" | "ready")
+                && let Some(ref m) = src.media
+                && !m.node_id().is_empty()
+            {
+                *counts.entry(m.node_id().to_owned()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+    pub async fn evict_node(&self, node_id: &str) -> usize {
+        if node_id.is_empty() {
+            return 0;
+        }
+        let mut all = self.0.lock().await;
+        let keys: Vec<_> = all
+            .iter()
+            .filter(|(_, src)| src.media.as_ref().is_some_and(|m| m.node_id() == node_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = keys.len();
+        for k in keys {
+            all.remove(&k);
+        }
+        count
     }
     pub async fn stream_for_channel(&self, channel: &str) -> Option<(String, Media)> {
         let all = self.0.lock().await;
@@ -683,13 +714,14 @@ impl Pool {
         media: Option<Media>,
     ) -> usize {
         let Ok(rows) = sqlx::query(
-            "SELECT call_id,device_id,channel_code,stream_id,from_header,to_header,remote_target,peer_addr,transport,cseq,established FROM active_dialogs ORDER BY updated ASC",
+            "SELECT call_id,device_id,channel_code,stream_id,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node FROM active_dialogs ORDER BY updated ASC",
         )
         .fetch_all(&db)
         .await
         else {
             return 0;
         };
+        let pool_lookup = crate::media_pool::MediaPool::default();
         let mut reclaimed = 0;
         for row in rows {
             let stream_id: String = row.get("stream_id");
@@ -701,6 +733,7 @@ impl Pool {
             }
             let call_id: String = row.get("call_id");
             let established: i64 = row.get("established");
+            let zlm_node: String = row.get("zlm_node");
             let snap = sip::DialogSnapshot {
                 call_id: call_id.clone(),
                 device_id: row.get("device_id"),
@@ -722,7 +755,13 @@ impl Pool {
             } else {
                 true
             };
-            let zlm_ok = if let Some(media) = &media {
+            let node_media = if !zlm_node.is_empty() {
+                pool_lookup.media_by_id(&db, &zlm_node).await
+            } else {
+                None
+            };
+            let target_media = node_media.as_ref().or(media.as_ref());
+            let zlm_ok = if let Some(media) = target_media {
                 let mut closed = false;
                 for attempt in 0..3 {
                     if media.close(&stream_id).await {
@@ -763,7 +802,16 @@ impl Pool {
         let mut failure = "rtp_error";
         if let Some(port) = port {
             if let Some(db) = &db {
-                save_dialog(db, channel, &stream, &ssrc, port, &dialog.snapshot(false)).await;
+                save_dialog(
+                    db,
+                    channel,
+                    &stream,
+                    &ssrc,
+                    port,
+                    media.node_id(),
+                    &dialog.snapshot(false),
+                )
+                .await;
             }
             let outcome = dialog
                 .invite(media.ip, port, &ssrc, media.rtp_mode, profile == Profile::Sub)
@@ -905,10 +953,12 @@ impl Pool {
             "sub_sources": sub_sources,
         })
     }
-    pub async fn start_for_owner(
+    #[allow(clippy::too_many_arguments)]
+    async fn start_for_owner_pooled(
         &self,
         db: &SqlitePool,
         presence: &sip::Shared,
+        media_pool: Option<&crate::media_pool::MediaPool>,
         channel_id: &str,
         profile: Profile,
         owner: &str,
@@ -955,20 +1005,25 @@ impl Pool {
             .await
             .ssrc_domain(&device)
             .ok_or(Code::CONFLICT)?;
-        let (dev_rtp_mode, dev_strict_ssrc): (String, Option<i64>) =
-            sqlx::query_as("SELECT rtp_mode,strict_ssrc FROM devices WHERE id=?")
+        let (dev_rtp_mode, dev_strict_ssrc, dev_zone): (String, Option<i64>, String) =
+            sqlx::query_as("SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
                 .bind(&device)
                 .fetch_optional(db)
                 .await
                 .map_err(internal)?
-                .unwrap_or_default();
-        let media = Media::load()
-            .await
-            .ok_or(Code::SERVICE_UNAVAILABLE)?
-            .with_overrides(
-                RtpMode::parse(&dev_rtp_mode),
-                dev_strict_ssrc.map(|v| v != 0),
-            );
+                .unwrap_or_else(|| (String::new(), None, "lan".into()));
+        let mode_ov = RtpMode::parse(&dev_rtp_mode);
+        let ssrc_ov = dev_strict_ssrc.map(|v| v != 0);
+        let media = match media_pool {
+            Some(mp) => mp
+                .select_media(db, self, &dev_zone, mode_ov, ssrc_ov)
+                .await
+                .ok_or(Code::SERVICE_UNAVAILABLE)?,
+            None => Media::load()
+                .await
+                .ok_or(Code::SERVICE_UNAVAILABLE)?
+                .with_overrides(mode_ov, ssrc_ov),
+        };
         let (lease, launch) = self
             .acquire(channel_id, profile, owner, account, &domain)
             .await?;
@@ -1016,8 +1071,16 @@ impl Pool {
                 .await
             }
             Some(_) => {
-                self.start_for_owner(&a.db, &a.presence, channel_id, profile, owner, account)
-                    .await
+                self.start_for_owner_pooled(
+                    &a.db,
+                    &a.presence,
+                    Some(&a.media),
+                    channel_id,
+                    profile,
+                    owner,
+                    account,
+                )
+                .await
             }
             None => Err(Code::NOT_FOUND),
         }

@@ -71,6 +71,14 @@ cargo run --locked
 - **审计日志、运行概览与 SIP 脱敏诊断**：所有敏感操作（登录/退出、角色与用户变更、踢下线、设备登记、SIP 配置、云台控制、会话断开与分享创建/撤销）均落库至 `audit_logs`，拥有 `user:manage` 权限的管理员可在「审计日志」页按账户与动作检索；「运行概览」（GET /api/v1/overview）优先列出待处置的离线设备与目录同步异常并支持一键下钻；设备列表每行提供「信令日志」右侧抽屉（GET /api/v1/devices/{id}/sip-logs），支持方向筛选、自动刷新与复制最近 64 条经脱敏（隐藏 Authorization/Cookie/nonce 及 XML 密码/密钥/令牌）的 SIP 收发报文。
 - **可撤销免登录通道分享**：拥有通道 `live:play` 权限的用户可在顶部「分享管理」弹窗（或通道目录行「分享」）创建带有效期的独立分享链接（`POST /api/v1/shares`，完整链接仅生成时展示一次）。访客打开 `/?share=<token>` 无需登录即可通过 `/api/v1/public/share/*` 观看 WebRTC / WS-FLV（计入源流引用、走单次 `play_token` 与 ZLM `on_play` 校验，完全隔离后台接口与云台权限）；撤销分享（`POST /api/v1/shares/{id}/revoke`）立即调用 ZLM `kick_session` 踢断该链接的全部活跃连接且原链接不可复用。
 
+## 多 ZLMediaKit 节点池与多网段路由
+
+平台通过 SQLite `media_nodes` 与 `network_routes` 表统一管理多台 ZLM 节点；若数据库尚无节点且本机存在历史 `data/zlm.json`，服务启动时会自动迁移导入为 `default-zlm`（保留 `cargo run --locked -- --check-zlm` 与 `POST /api/v1/media/check` 兼容）。
+
+- **节点管理与健康探测**：管理端「媒体节点」页（`GET/POST /api/v1/media/nodes`、`/{id}/update`、`/{id}/delete`、`/{id}/probe`、`/probe`）展示各节点在线状态、活跃流数/容量上限、RTP 端口余量、汇总带宽与告警，并每 15 秒自动健康探测（调用 ZLM `getServerConfig`/`getMediaList`/`listRtpServer`）。列表接口对 `secret` 掩码脱敏，编辑留空保留原密钥。
+- **一键下发基线与 Hook 配置**：`POST /api/v1/media/nodes/{id}/apply-config` 通过 `setServerConfig` 安全下发首帧等待（`wait_track_ready_ms`/`wait_add_track_ms`/`modify_stamp`）、RTP 端口段、WebRTC `externIP` 与 6 类 `/hooks/zlm/*` 回调基线并落审计日志；Hook 鉴权兼容通过共享 `WVP_HOOK_KEY` 识别任意已登记的启用节点。
+- **按网域动态路由与故障自动切换**：设备可配置所属网络域（`lan`/`wan`/`vpn`/`gatekeeper`），点播调度时按网络域亲和与加权负载率选择最低负载健康节点，并按 `network_routes` 覆写 SDP 收流 IP、浏览器播放基址（WS-FLV/HLS）及 WebRTC SDP Answer ICE 地址（支持 `GET /api/v1/media/resolve?zone=...` 试算）。探测到节点失联时自动清理该节点上的活跃会话与孤立 `active_dialogs`（下发 `BYE`），新点播自动避让故障节点切换至健康节点。
+
 ## ZLMediaKit 只读检测
 
 配置保存在本机 data/zlm.json，已由 Git 忽略。请限制文件访问权限。示例中的空密钥需替换为节点实际密钥。

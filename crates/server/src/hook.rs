@@ -82,15 +82,22 @@ fn accepts(h: &HeaderMap, key: &str, node: &str, actual: &str) -> bool {
         && h.get("x-wvp-hook")
             .is_some_and(|value| bool::from(key.as_bytes().ct_eq(value.as_bytes())))
 }
-fn verify(a: &App, h: &HeaderMap, actual: &str) -> Result<(), Code> {
+async fn verify(a: &App, h: &HeaderMap, actual: &str) -> Result<(), Code> {
     let Some((key, node)) = a.hook.as_ref() else {
         return Err(Code::FORBIDDEN);
     };
     if accepts(h, key, node, actual) {
-        Ok(())
-    } else {
-        Err(Code::FORBIDDEN)
+        return Ok(());
     }
+    if key.len() >= 32
+        && !actual.is_empty()
+        && h.get("x-wvp-hook")
+            .is_some_and(|value| bool::from(key.as_bytes().ct_eq(value.as_bytes())))
+        && a.media.is_registered_hook_node(&a.db, actual).await
+    {
+        return Ok(());
+    }
+    Err(Code::FORBIDDEN)
 }
 fn param<'a>(params: &'a str, key: &str) -> Option<&'a str> {
     params
@@ -108,7 +115,7 @@ pub async fn changed(
     h: HeaderMap,
     Json(event): Json<Event>,
 ) -> Result<Json<Value>, Code> {
-    verify(&a, &h, &event.node)?;
+    verify(&a, &h, &event.node).await?;
     if managed(&event.app, &event.vhost, &event.stream) && event.schema == "rtmp" {
         a.live.notify(&event.stream, event.regist).await;
         a.streams
@@ -122,7 +129,7 @@ pub async fn play(
     h: HeaderMap,
     Json(event): Json<PlayEvent>,
 ) -> Result<Json<Value>, Code> {
-    verify(&a, &h, &event.node)?;
+    verify(&a, &h, &event.node).await?;
     if !managed(&event.app, &event.vhost, &event.stream) {
         return Ok(Json(json!({"code":0,"msg":"success"})));
     }
@@ -151,7 +158,7 @@ pub async fn flow_report(
     h: HeaderMap,
     Json(event): Json<FlowEvent>,
 ) -> Result<Json<Value>, Code> {
-    verify(&a, &h, &event.node)?;
+    verify(&a, &h, &event.node).await?;
     if event.is_player
         && !event.id.is_empty()
         && managed(&event.app, &event.vhost, &event.stream)
@@ -165,7 +172,7 @@ pub async fn none_reader(
     h: HeaderMap,
     Json(event): Json<NoneReaderEvent>,
 ) -> Result<Json<Value>, Code> {
-    verify(&a, &h, &event.node)?;
+    verify(&a, &h, &event.node).await?;
     Ok(Json(json!({"code":0,"close":false})))
 }
 pub async fn publish(
@@ -173,7 +180,7 @@ pub async fn publish(
     h: HeaderMap,
     Json(event): Json<PublishEvent>,
 ) -> Result<Json<Value>, Code> {
-    verify(&a, &h, &event.node)?;
+    verify(&a, &h, &event.node).await?;
     if event.app == "rtp" && event.vhost == "__defaultVhost__" {
         if event.stream.starts_with("wvp_talk_") {
             let allowed = match param(&event.params, "token") {
@@ -226,7 +233,7 @@ pub async fn record_mp4(
     h: HeaderMap,
     Json(event): Json<RecordMp4Event>,
 ) -> Result<Json<Value>, Code> {
-    verify(&a, &h, &event.node)?;
+    verify(&a, &h, &event.node).await?;
     if managed(&event.app, &event.vhost, &event.stream) {
         a.cloud_record
             .ingest_mp4(
