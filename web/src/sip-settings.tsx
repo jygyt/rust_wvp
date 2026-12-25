@@ -174,7 +174,7 @@ export function SipSettings({
                   fail("");
                 }}
                 disabled={!devices.length}
-                className="block w-full mt-2 h-10 bg-background border rounded-md px-2"
+                className="policy block w-full"
               >
                 {devices.map((d) => (
                   <option key={d.id} value={d.id}>

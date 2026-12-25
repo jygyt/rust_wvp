@@ -337,7 +337,7 @@ export function OfflineMap({
       <div className="filter-bar">
         <select
           aria-label="选择设备"
-          className="h-9 rounded-md border px-2 text-xs bg-[var(--background)]"
+          className="policy text-xs"
           value={selectedDev}
           onChange={(e) => setSelectedDev(e.target.value)}
         >
@@ -650,7 +650,7 @@ export function OfflineMap({
           <label>
             默认坐标系
             <select
-              className="w-full h-9 rounded-md border px-3 text-sm bg-[var(--background)]"
+              className="policy w-full"
               value={dCoord}
               onChange={(e) => setDCoord(e.target.value as "wgs84" | "gcj02")}
             >

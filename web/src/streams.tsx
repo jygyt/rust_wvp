@@ -925,7 +925,7 @@ export function Streams({
           <label>
             传输方式
             <select
-              className="w-full h-9 rounded-md border px-3 text-sm bg-[var(--background)]"
+              className="policy w-full"
               value={pRtp}
               onChange={(e) => setPRtp(e.target.value)}
             >

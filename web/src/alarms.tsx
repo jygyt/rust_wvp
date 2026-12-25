@@ -251,7 +251,7 @@ export function Alarms({
         </div>
         <select
           aria-label="按设备筛选"
-          className="h-9 rounded-md border px-2 text-xs bg-[var(--background)]"
+          className="policy text-xs"
           value={deviceFilter}
           onChange={(e) => setDeviceFilter(e.target.value)}
         >

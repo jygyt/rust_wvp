@@ -538,7 +538,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         </div>
         <select
           aria-label="按网络域筛选"
-          className="h-9 rounded-md border px-2 text-xs bg-[var(--background)]"
+          className="policy text-xs"
           value={zoneFilter}
           onChange={(e) => setZoneFilter(e.target.value)}
         >
@@ -827,7 +827,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             <label>
               默认网络域
               <select
-                className="w-full h-9 rounded-md border px-2 text-sm bg-[var(--background)]"
+                className="policy w-full"
                 value={fZone}
                 onChange={(e) => setFZone(e.target.value as ZoneKey)}
               >
@@ -864,7 +864,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             <label>
               默认 RTP 传输模式
               <select
-                className="w-full h-9 rounded-md border px-2 text-sm bg-[var(--background)]"
+                className="policy w-full"
                 value={fRtpMode}
                 onChange={(e) => setFRtpMode(e.target.value)}
               >

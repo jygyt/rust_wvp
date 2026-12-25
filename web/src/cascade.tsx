@@ -659,7 +659,7 @@ export function Cascade({
             <label>
               传输协议
               <select
-                className="w-full h-9 rounded-md border px-2 text-sm bg-[var(--background)]"
+                className="policy w-full"
                 value={fTransport}
                 onChange={(e) => setFTransport(e.target.value as "UDP" | "TCP")}
               >

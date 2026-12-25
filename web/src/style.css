@@ -7,6 +7,10 @@
   --color-input: var(--line);
   --color-muted-foreground: var(--muted);
   --color-background: var(--card);
+  --color-foreground: var(--fg);
+  --color-destructive: var(--danger);
+  --color-secondary: var(--bg);
+  --color-secondary-foreground: var(--fg);
   --color-accent: var(--bg);
   --color-accent-foreground: var(--fg);
 }
@@ -25,6 +29,12 @@
   --warning: #92400e;
   --danger: #b91c1c;
   --info: #075985;
+  --background: var(--card);
+  --foreground: var(--fg);
+  --muted-foreground: var(--muted);
+  --primary: var(--blue);
+  --primary-foreground: var(--on);
+  --destructive: var(--danger);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -41,9 +51,96 @@
   --warning: #f1c078;
   --danger: #fca5a5;
   --info: #9bd4f5;
+  --background: var(--card);
+  --foreground: var(--fg);
+  --muted-foreground: var(--muted);
+  --primary: var(--blue);
+  --primary-foreground: var(--on);
+  --destructive: var(--danger);
 }
-* {
-  border-color: var(--border);
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    height: 36px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 0 32px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background-color: var(--card);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23526175' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 14px 14px;
+    color: var(--fg);
+    font-size: 13px;
+    line-height: 1.4;
+    cursor: pointer;
+    transition:
+      border-color 120ms ease,
+      box-shadow 120ms ease;
+  }
+  :root[data-theme="dark"] select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a7b4c5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+  select:hover:not(:disabled) {
+    border-color: var(--muted);
+  }
+  select:focus-visible {
+    outline: none;
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 25%, transparent);
+  }
+  select:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    background-color: var(--bg);
+  }
+  select option,
+  select optgroup {
+    background-color: var(--card);
+    color: var(--fg);
+  }
+}
+@layer components {
+  .policy {
+    height: 36px;
+    background-color: var(--card);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding-inline: 10px;
+    font-size: 13px;
+    line-height: 1.4;
+    outline: none;
+    transition:
+      border-color 120ms ease,
+      box-shadow 120ms ease;
+  }
+  select.policy {
+    padding-left: 10px;
+    padding-right: 32px;
+  }
+  textarea.policy {
+    height: auto;
+    padding: 8px 10px;
+  }
+  .policy:hover:not(:disabled) {
+    border-color: var(--muted);
+  }
+  .policy:focus-visible {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 25%, transparent);
+  }
+  .policy:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    background-color: var(--bg);
+  }
 }
 body {
   margin: 0;
@@ -196,6 +293,11 @@ label div {
 label input {
   margin-top: 8px;
   height: 44px !important;
+}
+:where(dialog:not(.drawer)) label select {
+  display: block;
+  margin-top: 8px;
+  height: 44px;
 }
 .entry input {
   padding-inline: 40px;
@@ -388,9 +490,16 @@ dialog::backdrop {
   margin-top: 16px;
 }
 .tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   padding: 8px 4px;
   border-bottom: 2px solid transparent;
   color: var(--muted);
+}
+.tabs button svg {
+  flex-shrink: 0;
 }
 .tabs button[aria-pressed="true"] {
   border-color: var(--blue);
@@ -932,17 +1041,36 @@ button.ov-metric:disabled {
   flex-wrap: wrap;
 }
 .filter-chips button {
-  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
   padding: 0 10px;
   border-radius: 6px;
   font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--border);
   color: var(--muted);
   background: var(--card);
+  transition:
+    border-color 100ms ease,
+    color 100ms ease,
+    background-color 100ms ease;
+}
+.filter-chips button svg {
+  flex-shrink: 0;
+}
+.filter-chips button:hover {
+  border-color: var(--line);
+  color: var(--fg);
 }
 .filter-chips button[aria-pressed="true"] {
   border-color: var(--blue);
   color: var(--blue);
+  font-weight: 500;
   background: color-mix(in srgb, var(--blue) 8%, transparent);
 }
 .copy-id {
@@ -1005,13 +1133,23 @@ dialog.drawer:not([open]) {
   margin-right: auto;
 }
 .drawer-filter button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 30px;
   padding: 0 10px;
   border-radius: 5px;
   font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--border);
   background: var(--card);
   color: var(--muted);
+}
+.drawer-filter button svg {
+  flex-shrink: 0;
 }
 .drawer-filter button[aria-pressed="true"] {
   border-color: var(--blue);
@@ -1600,11 +1738,21 @@ dialog.share-dialog {
   border: 1px solid var(--border);
 }
 .rec-source-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 28px;
   padding: 0 10px;
   border-radius: 4px;
   font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--muted);
+}
+.rec-source-tabs button svg {
+  flex-shrink: 0;
 }
 .rec-source-tabs button[aria-pressed="true"] {
   background: var(--card);
@@ -2002,6 +2150,9 @@ dialog.share-dialog {
   letter-spacing: 0.02em;
 }
 .side-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   text-align: left;
   padding: 7px 12px;
@@ -2150,4 +2301,61 @@ dialog.share-dialog {
     z-index: 45;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
   }
+}
+/* Global modal styles shared across pages (kept out of lazy live.css) */
+dialog.sip-settings {
+  width: min(94vw, 540px);
+  max-height: 90dvh;
+  overflow: auto;
+}
+dialog.sessions-dialog {
+  width: min(94vw, 760px);
+  max-height: 88dvh;
+  overflow: auto;
+}
+.sessions-table {
+  margin-top: 12px;
+  max-height: 54vh;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.sessions-table th {
+  position: sticky;
+  top: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+.sessions-table td {
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.sessions-table .num {
+  text-align: right;
+  font-family: "IBM Plex Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+.session-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  color: var(--blue);
+}
+.sessions-empty {
+  padding: 40px 16px;
+}
+.sip-settings input[type="checkbox"] {
+  margin: 0;
+  height: 18px !important;
+  width: 18px;
+  accent-color: var(--blue);
+}
+.sip-settings select {
+  width: 100%;
+  max-width: 100%;
+  background-color: var(--card);
+}
+.sip-settings p {
+  font-size: 13px;
 }

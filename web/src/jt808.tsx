@@ -440,7 +440,7 @@ export function Jt808Panel({
             <label>
               部标协议版本
               <select
-                className="w-full h-9 rounded-md border px-2 text-sm bg-[var(--background)]"
+                className="policy w-full"
                 value={fVer}
                 onChange={(e) => setFVer(e.target.value as "2013" | "2019")}
               >
