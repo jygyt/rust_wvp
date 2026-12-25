@@ -62,6 +62,11 @@ services:
       - "5060:5060/tcp"
     volumes:
       - wvp_data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/healthz || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
   nginx:
     image: nginx:1.27-alpine

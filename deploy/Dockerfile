@@ -20,7 +20,7 @@ RUN cargo build --release --locked \
     --bin wvp-parity
 
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=rust-builder /app/target/release/wvp-server /usr/local/bin/wvp-server
 COPY --from=rust-builder /app/target/release/wvp-vendor-worker /usr/local/bin/wvp-vendor-worker
@@ -32,4 +32,6 @@ RUN mkdir -p /app/data
 ENV WVP_HTTP_LISTEN=0.0.0.0:18080 \
     WVP_VENDOR_WORKER_BIN=/usr/local/bin/wvp-vendor-worker
 EXPOSE 18080 5060/udp 5060/tcp
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:18080/healthz || exit 1
 CMD ["wvp-server"]

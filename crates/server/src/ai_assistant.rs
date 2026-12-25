@@ -263,6 +263,7 @@ fn tool_schemas() -> Value {
         {"type": "function", "function": {"name": "query_channels", "description": "查询当前用户可见通道列表", "parameters": {"type": "object", "properties": {"keyword": {"type": "string"}}}}},
         {"type": "function", "function": {"name": "query_alarms", "description": "查询当前用户可见告警", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "query_records", "description": "查询指定通道云端录像", "parameters": {"type": "object", "properties": {"channel_id": {"type": "string"}}}}},
+        {"type": "function", "function": {"name": "diagnose_device", "description": "汇总设备在线/目录状态、最近脱敏 SIP 信令与告警做故障根因诊断", "parameters": {"type": "object", "properties": {"device_id": {"type": "string"}}}}},
         {"type": "function", "function": {"name": "start_live", "description": "发起实时预览（需确认）", "parameters": {"type": "object", "properties": {"channel_id": {"type": "string"}}, "required": ["channel_id"]}}},
         {"type": "function", "function": {"name": "ptz_move", "description": "移动云台（需确认）", "parameters": {"type": "object", "properties": {"channel_id": {"type": "string"}, "direction": {"type": "string"}}, "required": ["channel_id", "direction"]}}},
         {"type": "function", "function": {"name": "ptz_preset_goto", "description": "调用云台预置位（需确认）", "parameters": {"type": "object", "properties": {"channel_id": {"type": "string"}, "preset": {"type": "integer"}}, "required": ["channel_id", "preset"]}}},
@@ -270,11 +271,37 @@ fn tool_schemas() -> Value {
     ])
 }
 
+#[derive(Deserialize, Default, Clone)]
+pub struct HistoryTurn {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct ChatContext {
+    #[serde(default)]
+    pub active_tab: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub channel_id: String,
+}
+
 async fn plan_with_llm(
     cfg: &AiSettings,
     user_msg: &str,
+    history: &[HistoryTurn],
+    ctx: &ChatContext,
 ) -> Result<(String, Vec<PlannedTool>), String> {
     let scrubbed = scrub_secrets(user_msg);
+    let ctx_note = if !ctx.device_id.is_empty() || !ctx.channel_id.is_empty() || !ctx.active_tab.is_empty() {
+        format!(
+            "当前界面上下文：tab={}, device_id={}, channel_id={}",
+            ctx.active_tab, ctx.device_id, ctx.channel_id
+        )
+    } else {
+        String::new()
+    };
     if cfg.provider == "openai_compat" && !cfg.base_url.is_empty() {
         let model = if cfg.model.is_empty() {
             "gpt-4o-mini"
@@ -283,12 +310,26 @@ async fn plan_with_llm(
         };
         let url = format!("{}/chat/completions", cfg.base_url);
         let client = reqwest::Client::new();
+        let mut messages = vec![json!({
+            "role": "system",
+            "content": format!("你是 WVP 视频监控值守助手。敏感信息已脱敏，只通过工具读取或提交受控操作提案。{ctx_note}")
+        })];
+        let start_idx = history.len().saturating_sub(10);
+        for h_turn in &history[start_idx..] {
+            let role = if h_turn.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            messages.push(json!({
+                "role": role,
+                "content": scrub_secrets(&h_turn.content),
+            }));
+        }
+        messages.push(json!({"role": "user", "content": scrubbed}));
         let mut req = client.post(url).json(&json!({
             "model": model,
-            "messages": [
-                {"role": "system", "content": "你是 WVP 视频监控值守助手。敏感信息已脱敏，只通过工具读取或提交受控操作提案。"},
-                {"role": "user", "content": scrubbed}
-            ],
+            "messages": messages,
             "tools": tool_schemas(),
         }));
         if !cfg.api_key.is_empty() {
@@ -370,7 +411,13 @@ async fn plan_with_llm(
     let m = scrubbed.to_ascii_lowercase();
     let mut tools = Vec::new();
     let mut text = String::from("已按本地值守规则为您检索：");
-    if m.contains("告警") || m.contains("alarm") {
+    if m.contains("诊断") || m.contains("排查") || m.contains("故障") || m.contains("diagnose") {
+        tools.push(PlannedTool {
+            name: "diagnose_device".into(),
+            args: json!({"device_id": ctx.device_id}),
+        });
+        text = String::from("已对目标设备执行综合排障诊断：");
+    } else if m.contains("告警") || m.contains("alarm") {
         tools.push(PlannedTool {
             name: "query_alarms".into(),
             args: json!({}),
@@ -378,7 +425,7 @@ async fn plan_with_llm(
     } else if m.contains("录像") || m.contains("record") {
         tools.push(PlannedTool {
             name: "query_records".into(),
-            args: json!({}),
+            args: json!({"channel_id": ctx.channel_id}),
         });
     } else if m.contains("通道") || m.contains("channel") {
         tools.push(PlannedTool {
@@ -408,6 +455,10 @@ fn control_policy(tool: &str) -> Option<(&'static str, &'static str, &'static st
 #[derive(Deserialize)]
 pub struct ChatInput {
     pub message: String,
+    #[serde(default)]
+    pub history: Vec<HistoryTurn>,
+    #[serde(default)]
+    pub context: ChatContext,
 }
 
 pub async fn chat(
@@ -425,7 +476,7 @@ pub async fn chat(
         return Err(Code::BAD_REQUEST);
     }
 
-    let (assistant_text, tools) = plan_with_llm(&cfg, &clean_msg)
+    let (assistant_text, tools) = plan_with_llm(&cfg, &clean_msg, &p.history, &p.context)
         .await
         .map_err(|_| Code::BAD_GATEWAY)?;
 
@@ -631,6 +682,142 @@ pub async fn chat(
                     }));
                 }
                 tool_results.push(json!({"tool": "query_records", "items": recs, "jump": "records"}));
+            }
+            "diagnose_device" => {
+                let mut target_id = t.args["device_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| p.context.device_id.trim().to_owned());
+                if target_id.is_empty() {
+                    let (all_ch, allowed) =
+                        auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+                    let ids: Vec<String> = sqlx::query_scalar(
+                        "SELECT id FROM devices WHERE source_type='gb28181' ORDER BY rowid DESC LIMIT 50",
+                    )
+                    .fetch_all(&a.db)
+                    .await
+                    .unwrap_or_default();
+                    let st = a.presence.read().await;
+                    target_id = ids
+                        .iter()
+                        .find(|did| {
+                            (all_ch || allowed.contains(*did)) && st.status(did) != "online"
+                        })
+                        .or_else(|| ids.iter().find(|did| all_ch || allowed.contains(*did)))
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                if target_id.is_empty() {
+                    tool_results.push(json!({
+                        "tool": "diagnose_device",
+                        "items": [],
+                        "findings": ["当前权限范围内暂无可诊断的国标设备。"],
+                        "jump": "devices",
+                    }));
+                    continue;
+                }
+                if auth::authorize(&a, &h, "device:list", &target_id).await.is_err() {
+                    audit::record(
+                        &a.db,
+                        &user,
+                        "ai.tool.denied",
+                        &target_id,
+                        "tool=diagnose_device",
+                    )
+                    .await;
+                    return Err(Code::FORBIDDEN);
+                }
+                let dev_row = sqlx::query(
+                    "SELECT name,rtp_mode,network_zone,gb_version,gb35114_enabled FROM devices WHERE id=?",
+                )
+                .bind(&target_id)
+                .fetch_optional(&a.db)
+                .await
+                .map_err(internal)?;
+                let Some(dr) = dev_row else {
+                    return Err(Code::NOT_FOUND);
+                };
+                let dev_name: String = dr.get("name");
+                let rtp_mode: String = dr.get("rtp_mode");
+                let zone: String = dr.get("network_zone");
+                let gb_ver: String = dr.get("gb_version");
+                let gb35114: bool = dr.get::<i64, _>("gb35114_enabled") != 0;
+                let (status, transport, sync, trace_count) = {
+                    let st = a.presence.read().await;
+                    (
+                        st.status(&target_id).to_owned(),
+                        st.transport(&target_id).map(str::to_owned),
+                        st.sync_status(&target_id).to_owned(),
+                        st.traces(&target_id).len(),
+                    )
+                };
+                let ch_total: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+                        .bind(&target_id)
+                        .fetch_one(&a.db)
+                        .await
+                        .unwrap_or(0);
+                let ch_on: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM channels WHERE device_id=? AND status='ON'",
+                )
+                .bind(&target_id)
+                .fetch_one(&a.db)
+                .await
+                .unwrap_or(0);
+                let pending_alarms: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alarms WHERE device_id=? AND status='pending'",
+                )
+                .bind(&target_id)
+                .fetch_one(&a.db)
+                .await
+                .unwrap_or(0);
+                let mut findings = Vec::new();
+                if status != "online" {
+                    findings.push(format!(
+                        "设备 {dev_name} ({target_id}) 当前状态为 {status}，建议检查 SIP 监听地址、设备密码或网络可达性。"
+                    ));
+                }
+                if gb35114 {
+                    findings.push("已开启 GB 35114 国密双向鉴权，请确认设备已烧录有效 SM2 证书且时钟未偏移。".into());
+                }
+                if matches!(sync.as_str(), "partial" | "failed") {
+                    findings.push(format!(
+                        "目录同步状态异常（{sync}），建议在设备列表手动重试 Catalog 同步并核查 UDP 分包丢包。"
+                    ));
+                }
+                if ch_total > 0 && ch_on < ch_total {
+                    findings.push(format!("通道在线率 {ch_on}/{ch_total}，存在离线子通道。"));
+                }
+                if pending_alarms > 0 {
+                    findings.push(format!("存在 {pending_alarms} 条未确认告警，建议前往告警中心核查。"));
+                }
+                if findings.is_empty() {
+                    findings.push(format!(
+                        "设备 {dev_name} 运行正常（{status} / GB {gb_ver} / 网域 {zone} / 通道 {ch_on}/{ch_total}）。"
+                    ));
+                }
+                tool_results.push(json!({
+                    "tool": "diagnose_device",
+                    "items": [{
+                        "device_id": target_id,
+                        "name": dev_name,
+                        "status": status,
+                        "transport": transport,
+                        "sync": sync,
+                        "rtp_mode": rtp_mode,
+                        "network_zone": zone,
+                        "gb_version": gb_ver,
+                        "gb35114_enabled": gb35114,
+                        "channels_online": ch_on,
+                        "channels_total": ch_total,
+                        "pending_alarms": pending_alarms,
+                        "recent_sip_traces": trace_count,
+                    }],
+                    "findings": findings,
+                    "jump": "devices",
+                }));
             }
             _ => {}
         }

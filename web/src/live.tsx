@@ -110,8 +110,10 @@ function Player({
   const [hlsFallbackNotice, setHlsFallbackNotice] = useState(false);
   const [hevcFallbackNotice, setHevcFallbackNotice] = useState(false);
   const [transcodeReq, setTranscodeReq] = useState(0);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const video = useRef<HTMLVideoElement>(null);
   const leaseRef = useRef("");
+  const hadPlayingRef = useRef(false);
   const [hint, set] = useState("正在申请视频流…"),
     [error, warn] = useState("");
 
@@ -175,12 +177,21 @@ function Player({
     }
     function fail(message: string) {
       if (active) {
+        if (hadPlayingRef.current && reconnectAttempt < 3) {
+          const nextTry = reconnectAttempt + 1;
+          const waitSec = 2 ** reconnectAttempt * 2;
+          set(`${message}，${waitSec} 秒后自动重连（${nextTry}/3）…`);
+          stop();
+          window.setTimeout(() => setReconnectAttempt(nextTry), waitSec * 1000);
+          return;
+        }
         warn(message);
         stop();
       }
     }
     const playing = () => {
       if (active) {
+        hadPlayingRef.current = true;
         window.clearTimeout(firstFrame);
         report(lease);
         set("");
@@ -428,7 +439,7 @@ function Player({
       el.removeEventListener("error", mediaError);
       stop();
     };
-  }, [channel.id, profile, proto, transcodeReq, caps]);
+  }, [channel.id, profile, proto, transcodeReq, reconnectAttempt, caps]);
 
   const badgeParts = [
     protocol,
@@ -511,6 +522,27 @@ export function Live({
   const serial = useRef(0);
   const patrolOffset = useRef(0);
   const wallRef = useRef<HTMLDivElement>(null);
+  const zoomedFromRef = useRef<{
+    size: number;
+    views: Record<number, View>;
+    focus: number;
+  } | null>(null);
+  function toggleTileZoom(tileIdx: number) {
+    if (zoomedFromRef.current) {
+      const prev = zoomedFromRef.current;
+      zoomedFromRef.current = null;
+      layout(prev.size);
+      update(prev.views);
+      select(prev.focus);
+      return;
+    }
+    if (size > 1 && views[tileIdx]) {
+      zoomedFromRef.current = { size, views, focus: tileIdx };
+      layout(1);
+      update({ 0: views[tileIdx] });
+      select(0);
+    }
+  }
   const sources = new Map(devices.map((d) => [d.id, d]));
   const filtered = channels.filter((c) =>
     (c.name + c.code + (sources.get(c.device)?.name ?? ""))
@@ -822,6 +854,7 @@ export function Live({
                 aria-label={"画面 " + (i + 1)}
                 data-active={focus === i}
                 onClick={() => select(i)}
+                onDoubleClick={() => toggleTileZoom(i)}
                 onKeyDown={(e) => {
                   if (e.currentTarget === e.target && e.key === "Enter")
                     select(i);

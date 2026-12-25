@@ -63,6 +63,7 @@ struct App {
     hook: Option<(String, String)>,
     ffmpeg: transcode::FfmpegTranscodeWorker,
     transcoder: Arc<dyn transcode::TranscodeWorker>,
+    started_at: std::time::Instant,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
@@ -146,6 +147,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         hook,
         ffmpeg,
         transcoder,
+        started_at: std::time::Instant::now(),
     };
     auth::sync_all_permissions(&app).await?;
     Ok(app)
@@ -1019,6 +1021,18 @@ async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Healt
     authorize(&a, &h, "device:add", "*").await?;
     Ok(Json(zlm::check().await))
 }
+async fn healthz(State(a): State<App>) -> Result<Json<Value>, Code> {
+    let ok: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&a.db)
+        .await
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "status": if ok == 1 { "ok" } else { "degraded" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": a.started_at.elapsed().as_secs(),
+    })))
+}
+
 async fn prometheus_metrics(
     State(a): State<App>,
 ) -> Result<axum::http::Response<axum::body::Body>, Code> {
@@ -1546,6 +1560,7 @@ fn router(a: App) -> Router {
                 }
             },
         ))
+        .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
         .route("/hooks/zlm/on_stream_changed", post(hook::changed))
         .route("/hooks/zlm/on_play", post(hook::play))

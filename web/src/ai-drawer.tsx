@@ -23,6 +23,7 @@ type ToolResult = {
   tool: string;
   jump: string;
   items: Record<string, unknown>[];
+  findings?: string[];
 };
 
 type ChatEntry = {
@@ -35,11 +36,15 @@ type ChatEntry = {
 export function AiDrawer({
   open,
   canConfig,
+  activeTab = "",
+  activeDeviceId = "",
   onClose,
   onNavigate,
 }: {
   open: boolean;
   canConfig: boolean;
+  activeTab?: string;
+  activeDeviceId?: string;
   onClose: () => void;
   onNavigate: (tab: string) => void;
 }) {
@@ -92,19 +97,29 @@ export function AiDrawer({
 
   if (!open) return null;
 
-  async function send(e: React.FormEvent) {
-    e.preventDefault();
-    const q = input.trim();
-    if (!q) return;
+  async function askText(q: string) {
+    const clean = q.trim();
+    if (!clean) return;
     setBusy(true);
     setErr("");
-    setMessages((m) => [...m, { role: "user", text: q }]);
+    const history = messages.slice(-10).map((m) => ({
+      role: m.role,
+      content: m.text,
+    }));
+    setMessages((m) => [...m, { role: "user", text: clean }]);
     setInput("");
     try {
       const res = await fetch("/api/v1/ai/chat", {
         method: "POST",
         headers: { "X-WVP": "1", "Content-Type": "application/json" },
-        body: JSON.stringify({ message: q }),
+        body: JSON.stringify({
+          message: clean,
+          history,
+          context: {
+            active_tab: activeTab,
+            device_id: activeDeviceId,
+          },
+        }),
       });
       if (!res.ok) {
         throw Error(res.status === 403 ? "无权限执行该查询或操作（403）" : "AI 助手请求失败");
@@ -131,6 +146,11 @@ export function AiDrawer({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function send(e: React.FormEvent) {
+    e.preventDefault();
+    await askText(input);
   }
 
   async function decide(id: string, action: "confirm" | "reject") {
@@ -276,6 +296,24 @@ export function AiDrawer({
       ) : (
         <>
           <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2">
+            <div className="flex flex-wrap gap-1.5 pb-1">
+              {[
+                activeDeviceId ? "诊断当前设备" : "排查离线设备",
+                "查看在线设备",
+                "查看最新告警",
+                "查看通道列表",
+              ].map((prompt) => (
+                <Button
+                  key={prompt}
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void askText(prompt)}
+                >
+                  {prompt}
+                </Button>
+              ))}
+            </div>
             {pending.map((p) => (
               <div
                 key={p.id}
@@ -336,6 +374,13 @@ export function AiDrawer({
                         前往页面
                       </Button>
                     </div>
+                    {r.findings && r.findings.length > 0 && (
+                      <ul className="list-disc pl-4 text-xs flex flex-col gap-0.5">
+                        {r.findings.map((f, fi) => (
+                          <li key={fi}>{f}</li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 ))}
               </div>

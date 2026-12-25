@@ -6971,3 +6971,106 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
     assert!(csv.contains("34020000001320000101"));
     assert!(!csv.contains("34020000001320000103"));
 }
+
+#[tokio::test]
+async fn wave3_ai_multi_turn_device_diagnosis_rbac_and_healthz() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/w3.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    // 1. /healthz works without auth
+    let hz_req = Request::builder()
+        .method("GET")
+        .uri("/healthz")
+        .body(Body::empty())
+        .unwrap();
+    let hz = router(a.clone()).oneshot(hz_req).await.unwrap();
+    assert_eq!(hz.status(), 200);
+    let hzv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(hz.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hzv["status"], "ok");
+
+    let lr = call(&a, "login", "", Some(json!({"password":"Wave3-Admin-12345","setup":true}))).await;
+    assert_eq!(lr.status(), 204);
+    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+
+    for (id, name) in [
+        ("34020000001320000201", "一号主变"),
+        ("34020000001320000202", "二号主变"),
+    ] {
+        assert_eq!(
+            call(&a, "devices", &admin, Some(json!({"id": id, "name": name})))
+                .await
+                .status(),
+            201
+        );
+    }
+
+    // 2. Multi-turn context-aware diagnosis returns structured findings
+    let diag = call(
+        &a,
+        "ai/chat",
+        &admin,
+        Some(json!({
+            "message": "请诊断当前设备为什么离线",
+            "history": [{"role": "user", "content": "刚才有设备离线"}],
+            "context": {"active_tab": "devices", "device_id": "34020000001320000201"}
+        })),
+    )
+    .await;
+    assert_eq!(diag.status(), 200);
+    let dv: Value = serde_json::from_slice(
+        &axum::body::to_bytes(diag.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dv["tool_results"][0]["tool"], "diagnose_device");
+    assert_eq!(dv["tool_results"][0]["items"][0]["device_id"], "34020000001320000201");
+    assert!(!dv["tool_results"][0]["findings"].as_array().unwrap().is_empty());
+
+    // 3. Restricted user cannot diagnose out-of-scope device (403 + ai.tool.denied audit)
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({
+                "name": "only_201",
+                "description": "仅看201",
+                "actions": ["device:list"],
+                "scopes": ["device:34020000001320000201"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"op_w3","password":"OpW3-Password-123","roles":["only_201"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let ol = call(&a, "login", "", Some(json!({"username":"op_w3","password":"OpW3-Password-123"}))).await;
+    let op = ol.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    assert_eq!(
+        call(
+            &a,
+            "ai/chat",
+            &op,
+            Some(json!({
+                "message": "请诊断二号主变",
+                "context": {"device_id": "34020000001320000202"}
+            })),
+        )
+        .await
+        .status(),
+        403
+    );
+}

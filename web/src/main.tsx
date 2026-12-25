@@ -85,6 +85,7 @@ import {
   Bot,
   PanelLeft,
   Bell,
+  HelpCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -446,6 +447,7 @@ function Devices({
         !matchMedia("(max-width:1024px)").matches,
     ),
     [cmdkOpen, setCmdkOpen] = useState(false),
+    [helpOpen, setHelpOpen] = useState(false),
     [liveAlarm, setLiveAlarm] = useState<{
       id: string;
       device_id: string;
@@ -564,6 +566,20 @@ function Devices({
       ) {
         e.preventDefault();
         setCmdkOpen((v) => !v);
+      } else if (e.key === "?" && !modal.current?.open) {
+        const t = e.target as HTMLElement | null;
+        if (
+          !t ||
+          (t.tagName !== "INPUT" &&
+            t.tagName !== "TEXTAREA" &&
+            t.tagName !== "SELECT" &&
+            !t.isContentEditable)
+        ) {
+          e.preventDefault();
+          setHelpOpen((v) => !v);
+        }
+      } else if (e.key === "Escape") {
+        setHelpOpen(false);
       }
     }
     window.addEventListener("keydown", key);
@@ -699,6 +715,15 @@ function Devices({
             <Search size={14} />
             搜索
             <kbd className="mono text-xs opacity-70 ml-1">⌘K</kbd>
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="快捷键帮助"
+            title="快捷键帮助 (?)"
+            onClick={() => setHelpOpen((v) => !v)}
+          >
+            <HelpCircle size={15} />
           </Button>
           <Button
             size="sm"
@@ -1317,6 +1342,8 @@ function Devices({
         <AiDrawer
           open={aiOpen}
           canConfig={canUsers || canSip}
+          activeTab={tab}
+          activeDeviceId={diagDevice?.id ?? results?.[selectedDeviceIdx]?.id ?? ""}
           onClose={() => setAiOpen(false)}
           onNavigate={(t) => view(t)}
         />
@@ -1401,6 +1428,46 @@ function Devices({
           view("live");
         }}
       />
+      {helpOpen && (
+        <div
+          className="cmdk-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="键盘快捷键帮助"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setHelpOpen(false);
+          }}
+        >
+          <div className="cmdk-box">
+            <div className="cmdk-head">
+              <HelpCircle size={16} />
+              <strong className="flex-1 text-sm">键盘快捷键</strong>
+              <button
+                type="button"
+                aria-label="关闭快捷键帮助"
+                onClick={() => setHelpOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-4 flex flex-col gap-2 text-xs">
+              {[
+                ["Ctrl / ⌘ K", "打开全局搜索命令面板（跳转页面/设备/起播通道）"],
+                ["J / K", "在设备列表中下移 / 上移选中行"],
+                ["Enter", "打开当前选中设备的详情与 SIP 诊断抽屉"],
+                ["双击视频画面", "实时监控墙放大单画面，再次双击恢复原分屏布局"],
+                ["Esc", "关闭当前弹窗或抽屉"],
+                ["?", "打开 / 关闭此快捷键帮助"],
+              ].map(([k, desc]) => (
+                <div key={k} className="flex items-center justify-between gap-4 py-1 border-b">
+                  <kbd className="mono px-1.5 py-0.5 border rounded">{k}</kbd>
+                  <span className="text-muted-foreground">{desc}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }
