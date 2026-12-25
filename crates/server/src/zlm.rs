@@ -114,6 +114,7 @@ async fn probe(cfg: Config) -> Health {
     result
 }
 
+#[derive(Clone)]
 pub struct Media {
     base: Url,
     client: Client,
@@ -208,6 +209,29 @@ impl Media {
             .await
             .is_some()
     }
+    pub async fn negotiate(&self, stream: &str, sdp: String) -> Option<String> {
+        let mut url = self.base.join("index/api/webrtc").ok()?;
+        url.query_pairs_mut()
+            .append_pair("app", "rtp")
+            .append_pair("stream", stream)
+            .append_pair("type", "play");
+        let res = self
+            .client
+            .post(url)
+            .header("Content-Type", "application/sdp")
+            .body(sdp)
+            .send()
+            .await
+            .ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let answer: serde_json::Value = res.json().await.ok()?;
+        if answer["code"] != 0 || answer["type"] != "answer" {
+            return None;
+        }
+        Some(answer["sdp"].as_str()?.to_owned())
+    }
     pub fn playback(&self, stream: &str) -> String {
         let mut url = self.base.clone();
         let _ = url.set_scheme(if self.base.scheme() == "https" {
@@ -255,5 +279,27 @@ mod tests {
         let text = serde_json::to_string(&result).unwrap();
         assert!(!text.contains("secret") && !text.contains("hidden"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rtc_offer_is_scoped_to_play() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = Media::local(listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/index/api/webrtc",
+            post(|uri: axum::http::Uri, body: String| async move {
+                assert_eq!(uri.query(), Some("app=rtp&stream=wvp_sample&type=play"));
+                assert_eq!(body, "v=0\r\nm=video 9");
+                Json(json!({"code":0,"type":"answer","sdp":"v=0"}))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(
+            node.negotiate("wvp_sample", "v=0\r\nm=video 9".into())
+                .await
+                .as_deref(),
+            Some("v=0")
+        );
+        task.abort();
     }
 }

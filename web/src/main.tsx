@@ -1,3 +1,4 @@
+import { SipSettings } from "./sip-settings";
 import { Live } from "./live";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
@@ -488,6 +489,7 @@ function Devices() {
         <div className="row">
           <h1>{tab === "live" ? "实时监控" : "国标设备"}</h1>
           <div className="flex flex-wrap gap-2 justify-end">
+            <SipSettings devices={rows ?? []} reload={load} />
             <MediaCheck />
             <Button onClick={open}>
               <Plus />
@@ -630,9 +632,7 @@ function Devices() {
                 <Server />
                 {rows?.length ? "未找到匹配设备" : "暂无设备档案"}
                 {!rows?.length && (
-                  <span>
-                    先登记设备，再在 data/sip.json 中配置接入密码并重启服务。
-                  </span>
+                  <span>先登记设备，再在 SIP 设置中配置接入密码。</span>
                 )}
                 <Button
                   variant="outline"

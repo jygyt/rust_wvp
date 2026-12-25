@@ -17,7 +17,10 @@ async fn call(a: &App, route: &str, cookie: &str, p: Option<Value>) -> Response 
 async fn lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}/test.db?mode=rwc", dir.path().display());
-    let a = init(&url).await.unwrap();
+    let mut a = init(&url).await.unwrap();
+    let sip_path = dir.path().join("sip.json");
+    a.settings = Arc::new(sip::settings::Settings::new(sip_path.clone()));
+    assert_eq!(call(&a, "sip/config", "", None).await.status(), 401);
     assert_eq!(call(&a, "devices", "", None).await.status(), 401);
     assert_eq!(call(&a, "channels", "", None).await.status(), 401);
     assert_eq!(
@@ -46,6 +49,37 @@ async fn lifecycle() {
             .await
             .status(),
         404
+    );
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = json!({"listen":listener.local_addr().unwrap(),"tcp":false,"platform_id":"34020000002000000001","realm":"3402000000","passwords":{"34020000001320000001":"temporary-test-secret"}});
+    assert_eq!(
+        call(&a, "sip/config", c, Some(settings.clone()))
+            .await
+            .status(),
+        409
+    );
+    assert!(!sip_path.exists());
+    drop(listener);
+    assert_eq!(
+        call(&a, "sip/config", c, Some(settings.clone()))
+            .await
+            .status(),
+        200
+    );
+    let r = call(&a, "sip/config", c, None).await;
+    let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(!text.contains("temporary-test-secret"));
+    assert!(text.contains("34020000001320000001"));
+    settings["passwords"] = json!({});
+    assert_eq!(
+        call(&a, "sip/config", c, Some(settings)).await.status(),
+        200
+    );
+    assert!(
+        std::fs::read_to_string(&sip_path)
+            .unwrap()
+            .contains("temporary-test-secret")
     );
     let sync = "devices/34020000001320000001/catalog";
     assert_eq!(call(&a, sync, c, Some(json!({}))).await.status(), 409);

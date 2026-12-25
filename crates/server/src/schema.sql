@@ -20,3 +20,9 @@ SELECT 'admin','administrator','live:play','*' WHERE EXISTS(SELECT 1 FROM admins
 AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='live-v1');
 INSERT OR IGNORE INTO applied_changes VALUES('live-v1');
 COMMIT;
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO grants(account,role,action,scope)
+SELECT 'admin','administrator',action,'*' FROM (SELECT 'ptz:control' AS action UNION ALL SELECT 'sip:configure')
+WHERE EXISTS(SELECT 1 FROM admins) AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='controls-v1');
+INSERT OR IGNORE INTO applied_changes VALUES('controls-v1');
+COMMIT;

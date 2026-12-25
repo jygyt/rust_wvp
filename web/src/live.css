@@ -203,3 +203,107 @@
 .wall section:focus-visible {
   outline-offset: -3px;
 }
+.live-tools .ptz-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding-inline: 12px;
+}
+.policy {
+  height: 36px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding-inline: 8px;
+}
+.protocol {
+  position: absolute;
+  bottom: 6px;
+  right: 8px;
+  font:
+    11px "IBM Plex Mono",
+    monospace;
+  background: #09121dc9;
+  color: white;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.live aside.ptz {
+  padding: 16px;
+}
+.ptz h2 {
+  font-size: 15px;
+  font-weight: 500;
+}
+.ptz p {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.pad {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
+  margin: 16px auto;
+  max-width: 220px;
+}
+.live .pad button {
+  grid-column: span 2;
+  height: 44px;
+  justify-content: center;
+  padding: 0;
+}
+.live .pad button:nth-last-child(-n + 2) {
+  grid-column: span 3;
+}
+.live .ptz input {
+  padding: 0;
+  width: 100%;
+  accent-color: var(--blue);
+  height: 24px !important;
+}
+.live .ptz svg {
+  position: static;
+}
+dialog.sip-settings {
+  width: min(94vw, 540px);
+  max-height: 90dvh;
+  overflow: auto;
+}
+.sip-settings input[type="checkbox"] {
+  margin: 0;
+  height: 18px !important;
+  width: 18px;
+  accent-color: var(--blue);
+}
+.sip-settings select {
+  width: 100%;
+  max-width: 100%;
+  background: var(--card);
+}
+.sip-settings p {
+  font-size: 13px;
+}
+@media (max-width: 850px) {
+  .live aside.ptz {
+    max-height: none;
+  }
+  .live-tools .policy {
+    height: 44px;
+  }
+  .live-tools .ptz-toggle {
+    height: 44px;
+  }
+  .live-body:has(.ptz) aside:first-child:not(.ptz) {
+    max-height: 124px;
+  }
+  .live .ptz {
+    border-top: 1px solid var(--border);
+  }
+  .devices > .row {
+    flex-wrap: wrap;
+  }
+  .devices > .row > div {
+    justify-content: start;
+  }
+}

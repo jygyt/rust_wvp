@@ -1,6 +1,8 @@
 //! Direct GB/T 28181 endpoints. One event loop owns SIP transactions.
 mod catalog;
 mod dialog;
+pub mod ptz;
+pub mod settings;
 pub use dialog::Dialog;
 mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
@@ -10,7 +12,7 @@ use std::{collections::HashMap, net::SocketAddrV4, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{net::UdpSocket, sync::RwLock, time::Instant};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddrV4,
@@ -60,7 +62,9 @@ type Signaling = (
 );
 #[derive(Default)]
 pub struct Presence {
+    moving: std::collections::HashSet<(String, String)>,
     sender: Option<Signaling>,
+    listening: Option<(SocketAddrV4, bool)>,
     routes: HashMap<String, dialog::Route>,
     sync: HashMap<String, &'static str>,
     devices: HashMap<String, Option<Registration>>,
@@ -106,19 +110,19 @@ pub async fn start(db: SqlitePool, presence: Shared) -> std::io::Result<()> {
     let cfg: Config = serde_json::from_slice(&bytes)
         .map_err(|_| std::io::Error::other("Invalid data/sip.json"))?;
     cfg.validate()?;
+    let (socket, tcp) = bind(&cfg).await?;
+    let server = Registrar::new(cfg, db, presence).await;
+    tokio::spawn(server.run(socket, tcp));
+    Ok(())
+}
+async fn bind(cfg: &Config) -> std::io::Result<(UdpSocket, Option<tokio::net::TcpListener>)> {
     let socket = UdpSocket::bind(cfg.listen).await?;
     let tcp = if cfg.tcp {
         Some(tokio::net::TcpListener::bind(cfg.listen).await?)
     } else {
         None
     };
-    println!("SIP UDP {}", socket.local_addr()?);
-    if let Some(listener) = &tcp {
-        println!("SIP TCP {}", listener.local_addr()?);
-    }
-    let server = Registrar::new(cfg, db, presence).await;
-    tokio::spawn(server.run(socket, tcp));
-    Ok(())
+    Ok((socket, tcp))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Peer {
@@ -155,7 +159,11 @@ struct Registrar {
 }
 impl Registrar {
     async fn new(cfg: Config, db: SqlitePool, presence: Shared) -> Self {
-        presence.write().await.devices = cfg.passwords.keys().map(|k| (k.clone(), None)).collect();
+        {
+            let mut state = presence.write().await;
+            state.listening = Some((cfg.listen, cfg.tcp));
+            state.devices = cfg.passwords.keys().map(|k| (k.clone(), None)).collect();
+        }
         Self {
             cfg,
             db,

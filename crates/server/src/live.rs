@@ -14,6 +14,8 @@ struct Viewer {
     until: Instant,
 }
 struct Source {
+    media: Option<Media>,
+    changed: Option<bool>,
     stream: String,
     ssrc: String,
     phase: &'static str,
@@ -33,6 +35,26 @@ fn random() -> String {
 const TTL: Duration = Duration::from_secs(40);
 
 impl Pool {
+    pub async fn notify(&self, stream: &str, online: bool) {
+        if let Some(s) = self
+            .0
+            .lock()
+            .await
+            .values_mut()
+            .find(|s| s.stream == stream)
+        {
+            s.changed = Some(online);
+        }
+    }
+    pub async fn owns(&self, id: &str, lease: &str, owner: &str) -> bool {
+        self.0
+            .lock()
+            .await
+            .get(id)
+            .filter(|s| s.phase == "ready")
+            .and_then(|s| s.viewers.get(lease))
+            .is_some_and(|v| v.owner == owner && v.until > Instant::now())
+    }
     pub async fn logout(&self, owner: &str) {
         for src in self.0.lock().await.values_mut() {
             src.viewers.retain(|_, v| v.owner != owner);
@@ -57,6 +79,8 @@ impl Pool {
             all.insert(
                 channel.into(),
                 Source {
+                    media: None,
+                    changed: None,
                     stream,
                     ssrc,
                     phase: "starting",
@@ -112,6 +136,9 @@ impl Pool {
         media: Media,
         mut dialog: sip::Dialog,
     ) {
+        if let Some(s) = self.0.lock().await.get_mut(&channel) {
+            s.media = Some(media.clone());
+        }
         let port = media.open(&stream, &ssrc).await;
         let mut established = false;
         let mut failure = "rtp_error";
@@ -133,8 +160,14 @@ impl Pool {
                     failure = "disconnected";
                     break;
                 }
-                if Instant::now() >= next {
-                    if media.online(&stream).await == Some(true) {
+                let changed = self
+                    .0
+                    .lock()
+                    .await
+                    .get_mut(&channel)
+                    .and_then(|s| s.changed.take());
+                if changed.is_some() || Instant::now() >= next {
+                    if changed == Some(true) || media.online(&stream).await == Some(true) {
                         misses = 0;
                         if !ready {
                             self.phase(&channel, "ready", Some(media.playback(&stream)))
@@ -222,6 +255,49 @@ pub async fn start(
 #[derive(Deserialize)]
 pub struct Control {
     lease: String,
+}
+#[derive(Deserialize)]
+pub struct Offer {
+    lease: String,
+    sdp: String,
+}
+pub async fn offer(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(p): Json<Offer>,
+) -> Result<Json<Value>, Code> {
+    authorize(&a, &h, "live:play", &id).await?;
+    let owner = token(&h)?;
+    if p.sdp.len() > 65536 || !p.sdp.starts_with("v=0") || !p.sdp.contains("m=video ") {
+        return Err(Code::BAD_REQUEST);
+    }
+    let (stream, media) = {
+        let all = a.live.0.lock().await;
+        let src = all
+            .get(&id)
+            .filter(|s| s.phase == "ready")
+            .ok_or(Code::CONFLICT)?;
+        if !src
+            .viewers
+            .get(&p.lease)
+            .is_some_and(|v| v.owner == owner.as_str() && v.until > Instant::now())
+        {
+            return Err(Code::FORBIDDEN);
+        }
+        (
+            src.stream.clone(),
+            src.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?,
+        )
+    };
+    let answer = media
+        .negotiate(&stream, p.sdp)
+        .await
+        .ok_or(Code::BAD_GATEWAY)?;
+    if !a.live.owns(&id, &p.lease, owner.as_str()).await {
+        return Err(Code::FORBIDDEN);
+    }
+    Ok(Json(json!({"type":"answer","sdp":answer})))
 }
 pub async fn renew(
     State(a): State<App>,
@@ -379,6 +455,22 @@ mod tests {
         assert!(pool.0.lock().await.is_empty());
         task.abort();
         server.abort();
+    }
+    #[tokio::test]
+    async fn hooks_cannot_grant_a_lease_or_match_a_previous_stream() {
+        let pool = Pool::default();
+        let (lease, launch) = pool.acquire("a", "viewer", "20000").await.unwrap();
+        let (stream, _) = launch.unwrap();
+        pool.notify("wvp_old", true).await;
+        assert!(pool.0.lock().await["a"].changed.is_none());
+        pool.notify(&stream, true).await;
+        assert_eq!(pool.0.lock().await["a"].changed, Some(true));
+        assert!(!pool.owns("a", &lease, "viewer").await);
+        pool.phase("a", "ready", None).await;
+        assert!(pool.owns("a", &lease, "viewer").await);
+        assert!(!pool.owns("a", &lease, "other").await);
+        pool.logout("viewer").await;
+        assert!(!pool.owns("a", &lease, "viewer").await);
     }
     #[tokio::test(start_paused = true)]
     async fn expired_leases_and_grace() {

@@ -1,0 +1,43 @@
+// Non-trickle SDP exchange. The API derives the stream from the authenticated lease.
+export async function connectRtc(
+  el: HTMLVideoElement,
+  pc: RTCPeerConnection,
+  negotiate: (sdp: string) => Promise<RTCSessionDescriptionInit>,
+  signal: AbortSignal,
+) {
+  const firstFrame = new Promise<void>((resolve, reject) => {
+    el.addEventListener("playing", () => resolve(), { once: true, signal });
+    signal.addEventListener("abort", () => reject(Error("协商终止")), {
+      once: true,
+    });
+    pc.ontrack = (e) => {
+      if (!signal.aborted) {
+        el.srcObject = new MediaStream([e.track]);
+        void el.play().catch(reject);
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed") reject(Error("WebRTC 连接失败"));
+    };
+  });
+  const offer = async () => {
+    pc.addTransceiver("video", { direction: "recvonly" });
+    await pc.setLocalDescription(await pc.createOffer());
+    if (pc.iceGatheringState !== "complete") {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === "complete") {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+      });
+    }
+    signal.throwIfAborted();
+    const answer = await negotiate(pc.localDescription!.sdp);
+    signal.throwIfAborted();
+    await pc.setRemoteDescription(answer);
+  };
+  await Promise.all([offer(), firstFrame]);
+}

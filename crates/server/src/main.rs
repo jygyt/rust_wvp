@@ -1,3 +1,4 @@
+mod hook;
 mod live;
 mod sip;
 mod store;
@@ -25,6 +26,7 @@ struct App {
     auth: SaTokenState,
     presence: sip::Shared,
     live: live::Pool,
+    settings: Arc<sip::settings::Settings>,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
@@ -57,6 +59,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         db,
         auth,
         presence: Default::default(),
+        settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live: Default::default(),
     })
 }
@@ -133,7 +136,7 @@ async fn login(
             .execute(&mut *tx)
             .await
             .map_err(|_| Code::CONFLICT)?;
-        sqlx::query("INSERT INTO grants VALUES('admin','administrator','device:list','*'),('admin','administrator','device:add','*'),('admin','administrator','live:play','*')").execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("INSERT INTO grants VALUES('admin','administrator','device:list','*'),('admin','administrator','device:add','*'),('admin','administrator','live:play','*'),('admin','administrator','ptz:control','*'),('admin','administrator','sip:configure','*')").execute(&mut *tx).await.map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     }
     let actions: Vec<String> =
@@ -262,6 +265,12 @@ async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Healt
 fn router(a: App) -> Router {
     Router::new()
         .route("/api/v1/me", get(me))
+        .route("/api/v1/live-sessions/{id}/webrtc", post(live::offer))
+        .route(
+            "/api/v1/sip/config",
+            get(sip::settings::get_config).post(sip::settings::save_config),
+        )
+        .route("/api/v1/live-sessions/{id}/ptz", post(sip::ptz::control))
         .route("/api/v1/live-sessions", post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
@@ -287,6 +296,7 @@ fn router(a: App) -> Router {
                 Ok(res)
             },
         ))
+        .route("/hooks/zlm/on_stream_changed", post(hook::changed))
         .with_state(a)
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))
 }
@@ -303,7 +313,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all("data")?;
     let app = init("sqlite://data/wvp.db?mode=rwc").await?;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:18080").await?;
-    sip::start(app.db.clone(), app.presence.clone()).await?;
+    if let Err(e) = sip::start(app.db.clone(), app.presence.clone()).await {
+        eprintln!("SIP disabled: {e}")
+    }
     println!("http://127.0.0.1:18080");
     axum::serve(socket, router(app)).await?;
     Ok(())
