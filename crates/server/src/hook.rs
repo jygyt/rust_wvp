@@ -111,6 +111,9 @@ pub async fn changed(
     verify(&a, &h, &event.node)?;
     if managed(&event.app, &event.vhost, &event.stream) && event.schema == "rtmp" {
         a.live.notify(&event.stream, event.regist).await;
+        a.streams
+            .on_stream_changed(&a.db, &event.stream, event.regist)
+            .await;
     }
     Ok(Json(json!({"code":0})))
 }
@@ -171,18 +174,52 @@ pub async fn publish(
     Json(event): Json<PublishEvent>,
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node)?;
-    if event.app == "rtp" && event.vhost == "__defaultVhost__" && event.stream.starts_with("wvp_talk_") {
-        let allowed = match param(&event.params, "token") {
-            Some(tok) => a.talk.authorize_publish(&event.stream, tok).await,
-            None => false,
-        };
-        return Ok(if allowed {
-            Json(json!({"code":0,"msg":"success"}))
-        } else {
-            Json(json!({"code":401,"msg":"unauthorized"}))
-        });
+    if event.app == "rtp" && event.vhost == "__defaultVhost__" {
+        if event.stream.starts_with("wvp_talk_") {
+            let allowed = match param(&event.params, "token") {
+                Some(tok) => a.talk.authorize_publish(&event.stream, tok).await,
+                None => false,
+            };
+            return Ok(if allowed {
+                Json(json!({"code":0,"msg":"success"}))
+            } else {
+                Json(json!({"code":401,"msg":"unauthorized"}))
+            });
+        }
+        if event.stream.starts_with("wvp_push_") {
+            let supplied = param(&event.params, "token").or_else(|| param(&event.params, "key"));
+            let allowed = match supplied {
+                Some(tok) => {
+                    a.streams
+                        .authorize_publish(&a.db, &a.live, &event.stream, tok)
+                        .await
+                }
+                None => false,
+            };
+            return Ok(if allowed {
+                Json(json!({"code":0,"msg":"success"}))
+            } else {
+                Json(json!({"code":401,"msg":"unauthorized"}))
+            });
+        }
+        if event.stream.starts_with("wvp_proxy_") {
+            let allowed = a.streams.has_enabled_proxy(&a.db, &event.stream).await;
+            return Ok(if allowed {
+                Json(json!({"code":0,"msg":"success"}))
+            } else {
+                Json(json!({"code":401,"msg":"unauthorized"}))
+            });
+        }
+        if event.stream.starts_with("wvp_") {
+            let allowed = a.live.has_stream(&event.stream).await;
+            return Ok(if allowed {
+                Json(json!({"code":0,"msg":"success"}))
+            } else {
+                Json(json!({"code":401,"msg":"unauthorized"}))
+            });
+        }
     }
-    Ok(Json(json!({"code":0,"msg":"success"})))
+    Ok(Json(json!({"code":401,"msg":"unauthorized"})))
 }
 pub async fn record_mp4(
     State(a): State<App>,

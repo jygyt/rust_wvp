@@ -7,6 +7,7 @@ mod record;
 mod share;
 mod sip;
 mod store;
+mod stream;
 mod talk;
 mod transcode;
 mod zlm;
@@ -32,6 +33,7 @@ struct App {
     live: live::Pool,
     record: record::RecordPool,
     cloud_record: cloud_record::CloudRecordPool,
+    streams: stream::StreamPool,
     talk: talk::TalkPool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
@@ -76,6 +78,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         ("devices", "strict_ssrc", "INTEGER"),
         ("devices", "info_updated", "TEXT"),
         ("devices", "status_updated", "TEXT"),
+        ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
         ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
@@ -83,6 +86,18 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
     ] {
         ensure_column(&db, table, col, def).await?;
     }
+    sqlx::query(
+        "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,'拉流代理','proxy')",
+    )
+    .bind(stream::VIRTUAL_PROXY_DEVICE)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,'推流通道','push')",
+    )
+    .bind(stream::VIRTUAL_PUSH_DEVICE)
+    .execute(&db)
+    .await?;
     let auth = SaTokenState::builder()
         .storage(Arc::new(store::Store(db.clone())))
         .timeout(86400)
@@ -103,6 +118,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         live: Default::default(),
         record: Default::default(),
         cloud_record: Default::default(),
+        streams: Default::default(),
         talk: Default::default(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
@@ -138,7 +154,7 @@ async fn devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.info_updated,d.status_updated FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -631,7 +647,7 @@ async fn sip_logs(
 async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let devices: Vec<(String, String)> = sqlx::query_as(
-        "SELECT d.id,d.name FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        "SELECT d.id,d.name FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -827,6 +843,47 @@ fn router(a: App) -> Router {
             "/api/v1/cloud-records/{id}/file",
             get(cloud_record::serve_file),
         )
+        .route(
+            "/api/v1/streams/proxies",
+            get(stream::list_proxies).post(stream::create_proxy),
+        )
+        .route(
+            "/api/v1/streams/proxies/{id}/update",
+            post(stream::update_proxy),
+        )
+        .route(
+            "/api/v1/streams/proxies/{id}/delete",
+            post(stream::delete_proxy),
+        )
+        .route(
+            "/api/v1/streams/proxies/{id}/start",
+            post(stream::start_proxy),
+        )
+        .route(
+            "/api/v1/streams/proxies/{id}/stop",
+            post(stream::stop_proxy),
+        )
+        .route(
+            "/api/v1/streams/push",
+            get(stream::list_push).post(stream::create_push),
+        )
+        .route(
+            "/api/v1/streams/push/{id}/update",
+            post(stream::update_push),
+        )
+        .route(
+            "/api/v1/streams/push/{id}/reveal",
+            post(stream::reveal_push_key),
+        )
+        .route(
+            "/api/v1/streams/push/{id}/rotate",
+            post(stream::rotate_push_key),
+        )
+        .route(
+            "/api/v1/streams/push/{id}/delete",
+            post(stream::delete_push),
+        )
+        .route("/api/v1/streams/reconcile", post(stream::reconcile))
         .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
@@ -905,6 +962,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 tick.tick().await;
                 let _ = cloud.reconcile_and_cleanup(&db, &live).await;
+            }
+        }
+    });
+    tokio::spawn({
+        let streams = app.streams.clone();
+        let db = app.db.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = streams.reconcile(&db).await;
             }
         }
     });

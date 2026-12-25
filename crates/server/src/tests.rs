@@ -2421,3 +2421,543 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
 
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t08_proxy_crud_on_demand_reconnect_and_gb_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t08_proxy.db?mode=rwc", dir.path().display());
+    let a = init(&url).await.unwrap();
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let online_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_srv = online_flag.clone();
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel(16);
+    let mock_zlm = Router::new().route(
+        "/index/api/{method}",
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                let zlm_tx = zlm_tx.clone();
+                let flag_srv = flag_srv.clone();
+                async move {
+                    let _ = zlm_tx.send((method.clone(), body)).await;
+                    Json(match method.as_str() {
+                        "addStreamProxy" => {
+                            json!({"code":0,"data":{"key":"__defaultVhost__/rtp/mock_proxy"}})
+                        }
+                        "delStreamProxy" => json!({"code":0,"data":{"flag":true}}),
+                        "isMediaOnline" => {
+                            json!({"code":0,"online":flag_srv.load(std::sync::atomic::Ordering::SeqCst)})
+                        }
+                        _ => json!({"code":0}),
+                    })
+                }
+            },
+        ),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+    a.streams.configure_for_test(media.clone()).await;
+
+    // Reject invalid URL scheme.
+    assert_eq!(
+        call(
+            &a,
+            "streams/proxies",
+            &admin,
+            Some(json!({"name":"非法源","url":"http://127.0.0.1/bad","rtp_type":0})),
+        )
+        .await
+        .status(),
+        400
+    );
+
+    // Create always-on proxy with embedded credentials + 20-digit GB code.
+    let create_res = call(
+        &a,
+        "streams/proxies",
+        &admin,
+        Some(json!({
+            "name": "北门RTSP代理",
+            "url": "rtsp://admin:supersecret@127.0.0.1:8554/stream1",
+            "rtp_type": 0,
+            "enabled": true,
+            "on_demand": false,
+            "enable_hls": true,
+            "enable_mp4": false,
+            "gb_code": "34020000001320009001"
+        })),
+    )
+    .await;
+    assert_eq!(create_res.status(), 201);
+    let proxy: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let proxy_id = proxy["id"].as_str().unwrap().to_owned();
+    let ch_id = proxy["channel_id"].as_str().unwrap().to_owned();
+    assert_eq!(proxy["gb_code"], "34020000001320009001");
+    assert_eq!(proxy["status"], "pulling");
+
+    let (m1, f1) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m1, "addStreamProxy");
+    assert!(f1.contains("wvp_proxy_"), "{f1}");
+
+    // Audit logs must redact embedded RTSP password.
+    let audit_res = call(&a, "audit-logs?action=stream.proxy.add", &admin, None).await;
+    assert_eq!(audit_res.status(), 200);
+    let audit_text = String::from_utf8(
+        axum::body::to_bytes(audit_res.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!audit_text.contains("supersecret"), "{audit_text}");
+
+    // Virtual device must NOT pollute /api/v1/devices, while channel IS visible in /api/v1/channels.
+    let devs: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "devices", &admin, None).await.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(devs.as_array().unwrap().len(), 0);
+    let chs: Value = serde_json::from_slice(
+        &axum::body::to_bytes(call(&a, "channels", &admin, None).await.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chs.as_array().unwrap().len(), 1);
+    assert_eq!(chs[0]["id"], ch_id);
+    assert_eq!(chs[0]["code"], "34020000001320009001");
+    assert_eq!(chs[0]["source_type"], "proxy");
+
+    // Duplicate GB code must be rejected with 409.
+    assert_eq!(
+        call(
+            &a,
+            "streams/proxies",
+            &admin,
+            Some(json!({
+                "name": "重复编码代理",
+                "url": "rtsp://127.0.0.1:8554/stream2",
+                "gb_code": "34020000001320009001"
+            })),
+        )
+        .await
+        .status(),
+        409
+    );
+
+    // Reconcile while offline triggers reconnect (calls addStreamProxy again & increments retries).
+    let rec_res = call(&a, "streams/reconcile", &admin, Some(json!({}))).await;
+    assert_eq!(rec_res.status(), 200);
+    let rec_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rec_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(rec_json["reconnected"].as_u64().unwrap() >= 1, "{rec_json}");
+    let list_after: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "streams/proxies", &admin, None).await.into_body(),
+            8192,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(list_after[0]["retries"].as_u64().unwrap() >= 1);
+
+    // Drain any buffered ZLM calls.
+    while zlm_rx.try_recv().is_ok() {}
+
+    // On-demand proxy must NOT call addStreamProxy on create, only on live preview start!
+    let od_res = call(
+        &a,
+        "streams/proxies",
+        &admin,
+        Some(json!({
+            "name": "按需代理",
+            "url": "rtmp://127.0.0.1:1935/live/od",
+            "on_demand": true,
+            "enabled": true,
+            "gb_code": "34020000001320009002"
+        })),
+    )
+    .await;
+    assert_eq!(od_res.status(), 201);
+    let od: Value = serde_json::from_slice(
+        &axum::body::to_bytes(od_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let od_ch = od["channel_id"].as_str().unwrap().to_owned();
+    assert_eq!(od["status"], "idle");
+    assert!(zlm_rx.try_recv().is_err(), "on-demand must not start eagerly");
+
+    online_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let play_res = call(
+        &a,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": od_ch})),
+    )
+    .await;
+    assert_eq!(play_res.status(), 200);
+    let play_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(play_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let lease = play_json["lease"].as_str().unwrap().to_owned();
+    let mut saw_add = false;
+    for _ in 0..4 {
+        if let Ok(Some((m, _))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv()).await
+            && m == "addStreamProxy"
+        {
+            saw_add = true;
+            break;
+        }
+    }
+    assert!(saw_add, "on-demand live preview must call addStreamProxy");
+
+    // Wait briefly until proxy source reaches ready phase.
+    let mut ready = false;
+    for _ in 0..20 {
+        let renew = call(
+            &a,
+            &format!("live-sessions/{od_ch}/renew"),
+            &admin,
+            Some(json!({"lease": lease})),
+        )
+        .await;
+        assert_eq!(renew.status(), 200);
+        let rj: Value = serde_json::from_slice(
+            &axum::body::to_bytes(renew.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if rj["state"] == "ready" {
+            assert!(rj["url"].as_str().unwrap().contains("?token="));
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "proxy live source should transition to ready");
+
+    // Restricted user without scope on proxy gets 403 and empty list.
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({"name":"viewer_other","description":"无代理权限","actions":["device:list","live:play"],"scopes":[od_ch]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"op_proxy","password":"OpProxy-strong-pass-123","roles":["viewer_other"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let op_login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"op_proxy","password":"OpProxy-strong-pass-123"})),
+    )
+    .await;
+    let op_cookie = op_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let op_list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "streams/proxies", &op_cookie, None)
+                .await
+                .into_body(),
+            4096,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(op_list.as_array().unwrap().len(), 1);
+    assert_eq!(op_list[0]["channel_id"], od_ch);
+    assert_eq!(
+        call(
+            &a,
+            &format!("streams/proxies/{proxy_id}/stop"),
+            &op_cookie,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Admin stops first proxy -> calls delStreamProxy.
+    while zlm_rx.try_recv().is_ok() {}
+    assert_eq!(
+        call(
+            &a,
+            &format!("streams/proxies/{proxy_id}/stop"),
+            &admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        200
+    );
+    let (m_del, _) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m_del, "delStreamProxy");
+
+    zlm_srv.abort();
+}
+
+#[tokio::test]
+async fn t08_push_auth_on_publish_key_rotation_and_gb_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t08_push.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "p".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-t08".into()));
+
+    let login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Test-only-credential","setup":true})),
+    )
+    .await;
+    assert_eq!(login.status(), 204);
+    let admin = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let online_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag_srv = online_flag.clone();
+    let mock_zlm = Router::new().route(
+        "/index/api/isMediaOnline",
+        post(move || {
+            let f = flag_srv.clone();
+            async move { Json(json!({"code":0,"online":f.load(std::sync::atomic::Ordering::SeqCst)})) }
+        }),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+    a.streams.configure_for_test(media.clone()).await;
+
+    // Create push stream with 20-digit GB code.
+    let create_res = call(
+        &a,
+        "streams/push",
+        &admin,
+        Some(json!({
+            "name": "无人机推流",
+            "stream_name": "uav01",
+            "enabled": true,
+            "gb_code": "34020000001320009100"
+        })),
+    )
+    .await;
+    assert_eq!(create_res.status(), 201);
+    let created: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let push_id = created["id"].as_str().unwrap().to_owned();
+    let ch_id = created["channel_id"].as_str().unwrap().to_owned();
+    let stream_id = created["stream_id"].as_str().unwrap().to_owned();
+    let key1 = created["publish_key"].as_str().unwrap().to_owned();
+    assert_eq!(stream_id, "wvp_push_uav01");
+    assert!(key1.len() >= 16);
+    assert!(created["rtmp_url"].as_str().unwrap().contains(&key1));
+
+    // Listing push streams MUST NOT expose raw publish_key.
+    let list_bytes = axum::body::to_bytes(
+        call(&a, "streams/push", &admin, None).await.into_body(),
+        8192,
+    )
+    .await
+    .unwrap();
+    let list_str = std::str::from_utf8(&list_bytes).unwrap();
+    assert!(!list_str.contains(&key1), "GET must mask publish_key: {list_str}");
+
+    let publish_hook = |app_name: &str, stream: &str, params: &str| {
+        let app = a.clone();
+        let hk = hook_key.clone();
+        let app_name = app_name.to_owned();
+        let stream = stream.to_owned();
+        let params = params.to_owned();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/hooks/zlm/on_publish")
+                .header("content-type", "application/json")
+                .header("x-wvp-hook", hk)
+                .body(Body::from(
+                    json!({
+                        "mediaServerId": "node-t08",
+                        "app": app_name,
+                        "vhost": "__defaultVhost__",
+                        "stream": stream,
+                        "params": params
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = router(app).oneshot(req).await.unwrap();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 1024).await.unwrap(),
+            )
+            .unwrap();
+            body["code"].as_i64().unwrap()
+        }
+    };
+
+    // Illegal publishes must ALL be rejected with 401.
+    assert_eq!(publish_hook("rtp", &stream_id, "").await, 401);
+    assert_eq!(publish_hook("rtp", &stream_id, "token=wrongkey").await, 401);
+    assert_eq!(publish_hook("rtp", "wvp_push_ghost", &format!("token={key1}")).await, 401);
+    assert_eq!(publish_hook("live", "intruder", "").await, 401);
+    assert_eq!(publish_hook("rtp", "wvp_proxy_fake", "").await, 401);
+
+    // Valid publish succeeds and sets online=true.
+    assert_eq!(
+        publish_hook("rtp", &stream_id, &format!("token={key1}")).await,
+        0
+    );
+    let list_online: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(&a, "streams/push", &admin, None).await.into_body(),
+            8192,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_online[0]["online"], true);
+
+    // Live preview works using unified channel_id.
+    let start_live = call(
+        &a,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": ch_id})),
+    )
+    .await;
+    assert_eq!(start_live.status(), 200);
+
+    // Reveal returns current key and logs audit event.
+    let rev_res = call(
+        &a,
+        &format!("streams/push/{push_id}/reveal"),
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(rev_res.status(), 200);
+    let rev_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rev_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rev_json["publish_key"], key1);
+
+    // Rotate key: old key rejected, new key accepted.
+    let rot_res = call(
+        &a,
+        &format!("streams/push/{push_id}/rotate"),
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(rot_res.status(), 200);
+    let rot_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rot_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let key2 = rot_json["publish_key"].as_str().unwrap().to_owned();
+    assert_ne!(key1, key2);
+    assert_eq!(
+        publish_hook("rtp", &stream_id, &format!("token={key1}")).await,
+        401
+    );
+    assert_eq!(
+        publish_hook("rtp", &stream_id, &format!("token={key2}")).await,
+        0
+    );
+
+    // Disable push stream: even valid key must be rejected.
+    assert_eq!(
+        call(
+            &a,
+            &format!("streams/push/{push_id}/update"),
+            &admin,
+            Some(json!({"enabled": false})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        publish_hook("rtp", &stream_id, &format!("token={key2}")).await,
+        401
+    );
+
+    zlm_srv.abort();
+}

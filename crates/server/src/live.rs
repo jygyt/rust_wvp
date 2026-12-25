@@ -206,6 +206,35 @@ impl Pool {
             src.pinned.remove(reason);
         }
     }
+    pub async fn has_stream(&self, stream: &str) -> bool {
+        self.0.lock().await.values().any(|s| s.stream == stream)
+    }
+    pub async fn revoke_channel(&self, channel: &str) {
+        let mut targets = Vec::new();
+        {
+            let mut all = self.0.lock().await;
+            let keys: Vec<_> = all
+                .keys()
+                .filter(|(ch, _)| ch == channel)
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(src) = all.remove(&k) {
+                    let sessions: Vec<String> = src
+                        .viewers
+                        .values()
+                        .flat_map(|v| v.sessions.iter().cloned())
+                        .collect();
+                    if !sessions.is_empty()
+                        && let Some(media) = src.media
+                    {
+                        targets.push((media, sessions));
+                    }
+                }
+            }
+        }
+        kick_all(targets).await;
+    }
     pub async fn channel_for_stream(&self, stream: &str) -> Option<String> {
         self.0
             .lock()
@@ -953,6 +982,210 @@ impl Pool {
         }
         Ok(lease)
     }
+    pub async fn start_any_for_owner(
+        &self,
+        a: &App,
+        channel_id: &str,
+        profile: Profile,
+        owner: &str,
+        account: &str,
+    ) -> Result<String, Code> {
+        let source_type: Option<String> =
+            sqlx::query_scalar("SELECT source_type FROM channels WHERE channel_id=?")
+                .bind(channel_id)
+                .fetch_optional(&a.db)
+                .await
+                .map_err(internal)?;
+        match source_type.as_deref() {
+            Some("proxy" | "push") => {
+                self.start_external_for_owner(
+                    &a.db,
+                    &a.streams,
+                    channel_id,
+                    source_type.as_deref().unwrap(),
+                    profile,
+                    owner,
+                    account,
+                )
+                .await
+            }
+            Some(_) => {
+                self.start_for_owner(&a.db, &a.presence, channel_id, profile, owner, account)
+                    .await
+            }
+            None => Err(Code::NOT_FOUND),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn start_external_for_owner(
+        &self,
+        db: &SqlitePool,
+        streams: &crate::stream::StreamPool,
+        channel_id: &str,
+        source_type: &str,
+        profile: Profile,
+        owner: &str,
+        account: &str,
+    ) -> Result<String, Code> {
+        if let Some(lease) = {
+            let mut all = self.0.lock().await;
+            let key = (channel_id.to_owned(), profile);
+            if let Some(src) = all.get_mut(&key) {
+                if !matches!(src.phase, "starting" | "ready") {
+                    return Err(Code::CONFLICT);
+                }
+                let lease = random();
+                src.viewers.insert(
+                    lease.clone(),
+                    Viewer {
+                        id: format!("{:016x}", rand::random::<u64>()),
+                        owner: owner.into(),
+                        account: account.into(),
+                        until: Instant::now() + TTL,
+                        tokens: Vec::new(),
+                        hls_grant: None,
+                        sessions: HashSet::new(),
+                    },
+                );
+                src.empty_since = None;
+                Some(lease)
+            } else {
+                None
+            }
+        } {
+            return Ok(lease);
+        }
+
+        let (stream, media, is_proxy) = if source_type == "proxy" {
+            let (st, m, _) = streams.ensure_proxy_for_live(db, channel_id).await?;
+            (st, m, true)
+        } else {
+            let (st, m) = streams.push_info_for_live(db, channel_id).await?;
+            (st, m, false)
+        };
+
+        let key = (channel_id.to_owned(), profile);
+        let lease = random();
+        {
+            let mut all = self.0.lock().await;
+            if let Some(src) = all.get_mut(&key) {
+                if !matches!(src.phase, "starting" | "ready") {
+                    return Err(Code::CONFLICT);
+                }
+                src.viewers.insert(
+                    lease.clone(),
+                    Viewer {
+                        id: format!("{:016x}", rand::random::<u64>()),
+                        owner: owner.into(),
+                        account: account.into(),
+                        until: Instant::now() + TTL,
+                        tokens: Vec::new(),
+                        hls_grant: None,
+                        sessions: HashSet::new(),
+                    },
+                );
+                src.empty_since = None;
+                return Ok(lease);
+            }
+            let mut viewers = HashMap::new();
+            viewers.insert(
+                lease.clone(),
+                Viewer {
+                    id: format!("{:016x}", rand::random::<u64>()),
+                    owner: owner.into(),
+                    account: account.into(),
+                    until: Instant::now() + TTL,
+                    tokens: Vec::new(),
+                    hls_grant: None,
+                    sessions: HashSet::new(),
+                },
+            );
+            all.insert(
+                key.clone(),
+                Source {
+                    media: Some(media.clone()),
+                    changed: None,
+                    stream: stream.clone(),
+                    ssrc: String::new(),
+                    phase: "starting",
+                    url: None,
+                    viewers,
+                    pinned: HashSet::new(),
+                    empty_since: None,
+                },
+            );
+        }
+        let pool = self.clone();
+        let streams = streams.clone();
+        let db = db.clone();
+        tokio::spawn(async move {
+            pool.run_external(key, stream, media, is_proxy, streams, db)
+                .await;
+        });
+        Ok(lease)
+    }
+    async fn run_external(
+        &self,
+        key: SourceKey,
+        stream: String,
+        media: Media,
+        is_proxy: bool,
+        streams: crate::stream::StreamPool,
+        db: SqlitePool,
+    ) {
+        let start = Instant::now();
+        let mut next = start;
+        let mut ready = false;
+        let mut misses = 0;
+        let mut failure = "closing";
+        loop {
+            if self.idle(&key).await {
+                break;
+            }
+            let changed = self
+                .0
+                .lock()
+                .await
+                .get_mut(&key)
+                .and_then(|s| s.changed.take());
+            if changed.is_some() || Instant::now() >= next {
+                if changed == Some(true) || media.online(&stream).await == Some(true) {
+                    misses = 0;
+                    if !ready {
+                        self.phase(&key, "ready", Some(media.playback(&stream, "")))
+                            .await;
+                        ready = true;
+                    }
+                } else {
+                    misses += 1;
+                    if (!ready && start.elapsed() >= Duration::from_secs(12))
+                        || (ready && misses >= 3)
+                    {
+                        failure = "media_timeout";
+                        break;
+                    }
+                }
+                next = Instant::now()
+                    + if ready {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(250)
+                    };
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.phase(&key, failure, None).await;
+        if is_proxy {
+            streams.on_proxy_live_stopped(&db, &key.0).await;
+        }
+        if failure != "closing" {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let mut all = self.0.lock().await;
+        if all.get(&key).is_some_and(|s| s.stream == stream) {
+            all.remove(&key);
+        }
+    }
     pub async fn renew_for_owner(
         &self,
         channel_id: &str,
@@ -1072,7 +1305,7 @@ pub async fn start(
     let owner = token(&h)?;
     let lease = a
         .live
-        .start_for_owner(&a.db, &a.presence, &id, profile, owner.as_str(), &user)
+        .start_any_for_owner(&a, &id, profile, owner.as_str(), &user)
         .await?;
     Ok(Json(json!({"lease":lease,"profile":profile.as_str()})))
 }

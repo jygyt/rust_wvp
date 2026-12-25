@@ -335,6 +335,55 @@ impl Media {
         .await
         .is_some()
     }
+    pub async fn add_stream_proxy(
+        &self,
+        stream_id: &str,
+        url: &str,
+        rtp_type: i64,
+        enable_hls: bool,
+        enable_mp4: bool,
+    ) -> Option<String> {
+        let rtp = match rtp_type {
+            1 => "1",
+            2 => "2",
+            _ => "0",
+        };
+        let hls = if enable_hls { "1" } else { "0" };
+        let mp4 = if enable_mp4 { "1" } else { "0" };
+        let json = self
+            .call(
+                "addStreamProxy",
+                &[
+                    ("vhost", "__defaultVhost__"),
+                    ("app", "rtp"),
+                    ("stream", stream_id),
+                    ("url", url),
+                    ("rtp_type", rtp),
+                    ("enable_hls", hls),
+                    ("enable_mp4", mp4),
+                    ("enable_audio", "1"),
+                    ("retry_count", "3"),
+                ],
+            )
+            .await?;
+        let key = json["data"]["key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("__defaultVhost__/rtp/{stream_id}"));
+        Some(key)
+    }
+    pub async fn del_stream_proxy(&self, key: &str) -> bool {
+        self.call("delStreamProxy", &[("key", key)])
+            .await
+            .is_some()
+    }
+    pub fn rtmp_push_url(&self, stream_id: &str, token: &str) -> String {
+        format!("rtmp://{}:1935/rtp/{stream_id}?token={token}", self.ip)
+    }
+    pub fn rtsp_push_url(&self, stream_id: &str, token: &str) -> String {
+        format!("rtsp://{}:554/rtp/{stream_id}?token={token}", self.ip)
+    }
     async fn negotiate_typed(
         &self,
         stream: &str,
@@ -651,6 +700,49 @@ mod tests {
         let (m2, f2) = rx.recv().await.unwrap();
         assert_eq!(m2, "stopRecord");
         assert!(f2.contains("type=1") && f2.contains("stream=wvp_rec_1"), "{f2}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn t08_zlm_add_and_del_stream_proxy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = Router::new().route(
+            "/index/api/{method}",
+            post(
+                move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send((method.clone(), body)).await.unwrap();
+                        Json(match method.as_str() {
+                            "addStreamProxy" => {
+                                json!({"code":0,"data":{"key":"__defaultVhost__/rtp/wvp_proxy_1"}})
+                            }
+                            "delStreamProxy" => json!({"code":0,"data":{"flag":true}}),
+                            _ => json!({"code":-1}),
+                        })
+                    }
+                },
+            ),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr);
+        let key = node
+            .add_stream_proxy("wvp_proxy_1", "rtsp://127.0.0.1:8554/cam1", 0, true, false)
+            .await;
+        assert_eq!(key.as_deref(), Some("__defaultVhost__/rtp/wvp_proxy_1"));
+        let (m1, f1) = rx.recv().await.unwrap();
+        assert_eq!(m1, "addStreamProxy");
+        assert!(f1.contains("stream=wvp_proxy_1"), "{f1}");
+        assert!(f1.contains("app=rtp"), "{f1}");
+        assert!(f1.contains("rtp_type=0"), "{f1}");
+        assert!(f1.contains("enable_hls=1"), "{f1}");
+        assert!(f1.contains("enable_mp4=0"), "{f1}");
+        assert!(node.del_stream_proxy("__defaultVhost__/rtp/wvp_proxy_1").await);
+        let (m2, f2) = rx.recv().await.unwrap();
+        assert_eq!(m2, "delStreamProxy");
+        assert!(f2.contains("key=__defaultVhost__%2Frtp%2Fwvp_proxy_1"), "{f2}");
         task.abort();
     }
 }

@@ -8,6 +8,7 @@ import { ShareDialog } from "./shares";
 import { SipLogsDrawer } from "./sip-logs-drawer";
 import { Live } from "./live";
 import { Records } from "./records";
+import { Streams } from "./streams";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -458,6 +459,7 @@ function Devices({
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
       tab === "catalog" ||
+      tab === "streams" ||
       tab === "live" ||
       tab === "records" ||
       tab === "access",
@@ -512,9 +514,11 @@ function Devices({
         !modal.current?.open
       ) {
         e.preventDefault();
-        if (tab === "catalog" || tab === "live")
+        if (tab === "catalog" || tab === "live" || tab === "streams")
           document
-            .querySelector<HTMLInputElement>(".catalog input,.live input")
+            .querySelector<HTMLInputElement>(
+              ".catalog input,.live input,[aria-label='推拉流管理'] input",
+            )
             ?.focus();
         else input.current?.focus();
       }
@@ -617,7 +621,9 @@ function Devices({
                       ? "审计日志"
                       : tab === "catalog"
                         ? "通道目录"
-                        : "国标设备"}
+                        : tab === "streams"
+                          ? "推拉流管理"
+                          : "国标设备"}
           </h1>
           <div className="flex flex-wrap gap-2 justify-end">
             {canPlay && (
@@ -668,6 +674,12 @@ function Devices({
             onClick={() => view("catalog")}
           >
             通道目录
+          </button>
+          <button
+            aria-pressed={tab === "streams"}
+            onClick={() => view("streams")}
+          >
+            推拉流管理
           </button>
           {canPlay && (
             <button
@@ -752,6 +764,17 @@ function Devices({
               canPtz={canPtz}
             />
           </>
+        ) : tab === "streams" ? (
+          <Streams
+            canAdd={canAdd}
+            canPlay={canPlay}
+            channels={channels}
+            onPlay={(channel) => {
+              choose(channel);
+              view("live");
+            }}
+            onChanged={() => void load()}
+          />
         ) : tab === "catalog" ? (
           <>
             {error && (

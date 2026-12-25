@@ -193,3 +193,37 @@ CREATE TABLE IF NOT EXISTS cloud_records(
   UNIQUE(stream_id, file_name)
 );
 CREATE INDEX IF NOT EXISTS idx_cloud_records_ch_start ON cloud_records(channel_id, start_time DESC);
+CREATE TABLE IF NOT EXISTS stream_proxies(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL UNIQUE REFERENCES channels(channel_id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  stream_id TEXT NOT NULL UNIQUE,
+  url TEXT NOT NULL,
+  rtp_type INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  on_demand INTEGER NOT NULL DEFAULT 0,
+  enable_hls INTEGER NOT NULL DEFAULT 1,
+  enable_mp4 INTEGER NOT NULL DEFAULT 0,
+  gb_code TEXT NOT NULL DEFAULT '',
+  proxy_key TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',
+  retries INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_online INTEGER,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS push_streams(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL UNIQUE REFERENCES channels(channel_id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  stream_name TEXT NOT NULL UNIQUE,
+  stream_id TEXT NOT NULL UNIQUE,
+  publish_key TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  gb_code TEXT NOT NULL DEFAULT '',
+  online INTEGER NOT NULL DEFAULT 0,
+  last_publish INTEGER,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

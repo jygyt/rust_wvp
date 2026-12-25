@@ -354,16 +354,34 @@ export function Catalog({
                       {c.source_type === "manual" && (
                         <span className="session-tag">手工</span>
                       )}
+                      {c.source_type === "proxy" && (
+                        <span className="session-tag">代理</span>
+                      )}
+                      {c.source_type === "push" && (
+                        <span className="session-tag">推流</span>
+                      )}
                     </td>
                     <td className="mono">{c.code}</td>
-                    <td>{source?.name ?? c.device}</td>
+                    <td>
+                      {c.source_type === "proxy"
+                        ? "拉流代理"
+                        : c.source_type === "push"
+                          ? "推流通道"
+                          : (source?.name ?? c.device)}
+                    </td>
                     <td className="mono">{groupMeta || "—"}</td>
                     <td>
-                      {source?.status !== "online"
-                        ? "设备未连接"
-                        : { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[
-                            c.status
-                          ]}
+                      {c.source_type === "proxy"
+                        ? { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[c.status]
+                        : c.source_type === "push"
+                          ? { ON: "推流中", OFF: "等待推流", UNKNOWN: "未知" }[
+                              c.status
+                            ]
+                          : source?.status !== "online"
+                            ? "设备未连接"
+                            : { ON: "在线", OFF: "离线", UNKNOWN: "未知" }[
+                                c.status
+                              ]}
                     </td>
                     <td className="mono">
                       {new Date(

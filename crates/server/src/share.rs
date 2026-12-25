@@ -216,9 +216,8 @@ pub async fn public_start(
     let owner = owner_for(&share.id);
     let lease = a
         .live
-        .start_for_owner(
-            &a.db,
-            &a.presence,
+        .start_any_for_owner(
+            &a,
             &share.channel_id,
             share.profile,
             &owner,
