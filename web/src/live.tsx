@@ -10,6 +10,8 @@ import {
   Square,
   PanelLeft,
   RotateCcw,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
@@ -17,9 +19,11 @@ import { Input } from "@/components/ui/input";
 import "./live.css";
 
 type Device = { id: string; name: string; status: string };
+type StreamProfile = "main" | "sub";
+type ProfilePolicy = "auto" | StreamProfile;
 type View = { channel: Channel; key: number };
 type Session = { lease: string };
-type Stream = { state: string; url: string | null };
+type Stream = { state: string; profile?: StreamProfile; url: string | null };
 const errors: Record<string, string> = {
   sip_error: "设备未接听或拒绝点播",
   rtp_error: "媒体节点无法分配 RTP 端口",
@@ -51,11 +55,15 @@ async function post<T>(path: string, data: unknown): Promise<T> {
 }
 function Player({
   channel,
+  profile,
+  muted,
   retry,
   rtc,
   report,
 }: {
   channel: Channel;
+  profile: StreamProfile;
+  muted: boolean;
   retry: () => void;
   rtc: boolean;
   report: (lease: string) => void;
@@ -64,6 +72,9 @@ function Player({
   const video = useRef<HTMLVideoElement>(null);
   const [hint, set] = useState("正在申请视频流…"),
     [error, warn] = useState("");
+  useEffect(() => {
+    if (video.current) video.current.muted = muted;
+  }, [muted]);
   useEffect(() => {
     const el = video.current!;
     let active = true,
@@ -154,7 +165,7 @@ function Player({
             if (!active) return;
             if (!mpeg.isSupported()) return fail("浏览器不支持 MSE 播放");
             player = mpeg.createPlayer(
-              { type: "flv", isLive: true, url: result.url, hasAudio: false },
+              { type: "flv", isLive: true, url: result.url },
               { enableStashBuffer: false, liveBufferLatencyChasing: true },
             );
             player.on(mpeg.Events.ERROR, () =>
@@ -166,7 +177,10 @@ function Player({
               15000,
             );
             player.load();
-            await el.play();
+            await el.play().catch(() => {
+              el.muted = true;
+              return el.play();
+            });
           }
         } else if (result.state !== "starting")
           return fail(errors[result.state] ?? "点播失败");
@@ -176,7 +190,7 @@ function Player({
         fail((e as Error).message);
       }
     }
-    void post<Session>("", { channel_id: channel.id })
+    void post<Session>("", { channel_id: channel.id, profile })
       .then((s) => {
         lease = s.lease;
         if (!active) {
@@ -193,11 +207,15 @@ function Player({
       el.removeEventListener("playing", playing);
       stop();
     };
-  }, [channel.id, rtc]);
+  }, [channel.id, profile, rtc]);
   return (
     <>
-      <video muted playsInline ref={video} />
-      {!error && !hint && <span className="protocol">{protocol}</span>}
+      <video muted={muted} playsInline ref={video} />
+      {!error && !hint && (
+        <span className="protocol">
+          {protocol} · {profile === "sub" ? "子流" : "主流"}
+        </span>
+      )}
       {(error || hint) && (
         <div className="live-hint" role="status">
           {error || hint}
@@ -216,10 +234,12 @@ export function Live({
   devices,
   channels,
   initial,
+  canPtz = true,
 }: {
   devices: Device[];
   channels: Channel[];
   initial: Channel | null;
+  canPtz?: boolean;
 }) {
   const [size, layout] = useState(
     initial || matchMedia("(max-width:850px)").matches ? 1 : 4,
@@ -232,6 +252,10 @@ export function Live({
     [sidebar, show] = useState(true);
   const [ptz, toggle] = useState(false);
   const [preferRtc, prefer] = useState(size === 1);
+  const [profilePolicy, setProfilePolicy] = useState<ProfilePolicy>("auto");
+  const [soundTile, setSoundTile] = useState<number | null>(null);
+  const activeProfile: StreamProfile =
+    profilePolicy === "auto" ? (size === 1 ? "main" : "sub") : profilePolicy;
   const [leases, bind] = useState<Record<number, string>>({});
   const current = views[focus];
   const serial = useRef(0);
@@ -255,6 +279,7 @@ export function Live({
       delete next[i];
       return next;
     });
+    setSoundTile((cur) => (cur === i ? null : cur));
     select(i);
   }
   return (
@@ -269,15 +294,17 @@ export function Live({
           <PanelLeft size={16} />
         </button>
         <span>画面 {String(focus + 1).padStart(2, "0")}</span>
-        <button
-          className="ptz-toggle"
-          aria-pressed={ptz}
-          title="云台控制"
-          onClick={() => toggle(!ptz)}
-        >
-          <Crosshair size={16} />
-          云台
-        </button>
+        {canPtz && (
+          <button
+            className="ptz-toggle"
+            aria-pressed={ptz}
+            title="云台控制"
+            onClick={() => toggle(!ptz)}
+          >
+            <Crosshair size={16} />
+            云台
+          </button>
+        )}
         <select
           className="policy"
           aria-label="播放协议"
@@ -286,6 +313,16 @@ export function Live({
         >
           <option value="rtc">WebRTC 优先</option>
           <option value="flv">WS-FLV</option>
+        </select>
+        <select
+          className="policy"
+          aria-label="码流档位"
+          value={profilePolicy}
+          onChange={(e) => setProfilePolicy(e.target.value as ProfilePolicy)}
+        >
+          <option value="auto">自动码流（单屏主/多屏子）</option>
+          <option value="main">主码流</option>
+          <option value="sub">子码流</option>
         </select>
         <div className="layouts">
           {[1, 4, 9, 16].map((n) => (
@@ -298,6 +335,11 @@ export function Live({
                 for (const [i, v] of Object.entries(views))
                   if (Number(i) < n) retained[Number(i)] = v;
                 if (n === 1 && views[focus]) retained[0] = views[focus];
+                setSoundTile((cur) => {
+                  if (cur === null) return null;
+                  if (n === 1) return cur === focus && views[focus] ? 0 : null;
+                  return cur < n && retained[cur] ? cur : null;
+                });
                 update(retained);
                 select(0);
                 layout(n);
@@ -314,6 +356,7 @@ export function Live({
           disabled={!Object.keys(views).length}
           onClick={() => {
             update({});
+            setSoundTile(null);
             select(0);
           }}
         >
@@ -391,7 +434,9 @@ export function Live({
               >
                 {v ? (
                   <Player
-                    key={v.key + "-" + preferRtc}
+                    key={v.key + "-" + preferRtc + "-" + activeProfile}
+                    profile={activeProfile}
+                    muted={soundTile !== i}
                     rtc={preferRtc}
                     report={(value) =>
                       bind((old) => {
@@ -418,9 +463,29 @@ export function Live({
                   {v && (
                     <>
                       <button
+                        title={
+                          soundTile === i
+                            ? "静音此画面"
+                            : "开启声音（自动静音其他画面）"
+                        }
+                        aria-label={soundTile === i ? "静音" : "开启声音"}
+                        aria-pressed={soundTile === i}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSoundTile((cur) => (cur === i ? null : i));
+                        }}
+                      >
+                        {soundTile === i ? (
+                          <Volume2 size={15} />
+                        ) : (
+                          <VolumeX size={15} />
+                        )}
+                      </button>
+                      <button
                         title="全屏"
                         aria-label="全屏"
                         onClick={(e) => {
+                          e.stopPropagation();
                           const tile = e.currentTarget.closest("section");
                           if (document.fullscreenElement)
                             void document.exitFullscreen();
@@ -432,7 +497,10 @@ export function Live({
                       <button
                         title="停止"
                         aria-label="停止"
-                        onClick={() => remove(i)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          remove(i);
+                        }}
                       >
                         <Square size={14} />
                       </button>
@@ -443,7 +511,7 @@ export function Live({
             );
           })}
         </div>
-        {ptz && (
+        {canPtz && ptz && (
           <Ptz
             key={current?.key ?? -1}
             name={current?.channel.name ?? "未选择通道"}

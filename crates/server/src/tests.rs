@@ -91,7 +91,7 @@ async fn lifecycle() {
         call(&a, "devices", c, Some(device.clone())).await.status(),
         409
     );
-    sqlx::query("UPDATE grants SET scope='other' WHERE action='device:add'")
+    sqlx::query("UPDATE role_channel_scopes SET scope='other' WHERE role='administrator'")
         .execute(&a.db)
         .await
         .unwrap();
@@ -325,4 +325,338 @@ async fn hook_play_auth_and_session_revoke_routes() {
     assert!(kick_rx.try_recv().is_err());
 
     zlm_server.abort();
+}
+
+#[tokio::test]
+async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/rbac.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "h".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-1".into()));
+
+    // Setup built-in admin.
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin_cookie = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Register two devices and three channels (ch-a, ch-b, ch-c).
+    for (dev, name) in [
+        ("34020000001320000001", "东区NVR"),
+        ("34020000001320000002", "北区NVR"),
+    ] {
+        assert_eq!(
+            call(
+                &a,
+                "devices",
+                &admin_cookie,
+                Some(json!({"id": dev, "name": name}))
+            )
+            .await
+            .status(),
+            201
+        );
+    }
+    for (cid, dev, code, name) in [
+        ("ch-a", "34020000001320000001", "34020000001320000011", "东门通道A"),
+        ("ch-b", "34020000001320000001", "34020000001320000012", "西门通道B"),
+        ("ch-c", "34020000001320000002", "34020000001320000013", "北门通道C"),
+    ] {
+        sqlx::query(
+            "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES(?,?,?,?,'root','ON',1)",
+        )
+        .bind(cid)
+        .bind(dev)
+        .bind(code)
+        .bind(name)
+        .execute(&a.db)
+        .await
+        .unwrap();
+    }
+
+    // Role alpha: can play + PTZ control ch-a.
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "role_alpha",
+                "description": "甲组可控A",
+                "actions": ["device:list", "live:play", "ptz:control"],
+                "scopes": ["ch-a"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    // Role beta: can only view/play ch-b (no PTZ).
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "role_beta",
+                "description": "乙组仅看B",
+                "actions": ["device:list", "live:play"],
+                "scopes": ["ch-b"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    // Create operator1 holding BOTH role_alpha and role_beta.
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin_cookie,
+            Some(json!({
+                "username": "operator1",
+                "password": "Operator-pass-12345",
+                "roles": ["role_alpha", "role_beta"]
+            })),
+        )
+        .await
+        .status(),
+        201
+    );
+
+    let op_login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({
+            "username": "operator1",
+            "password": "Operator-pass-12345",
+            "setup": false
+        })),
+    )
+    .await;
+    assert_eq!(op_login.status(), 204);
+    let op_cookie = op_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let op_tok = op_cookie.strip_prefix("wvp=").unwrap().to_owned();
+
+    // Scope pushdown: operator1 sees only ch-a and ch-b, never ch-c, and only device 01.
+    let ch_res = call(&a, "channels", &op_cookie, None).await;
+    assert_eq!(ch_res.status(), 200);
+    let ch_list: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ch_res.into_body(), 8192).await.unwrap())
+            .unwrap();
+    let visible_ids: Vec<&str> = ch_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(visible_ids, ["ch-a", "ch-b"]);
+
+    let dev_res = call(&a, "devices", &op_cookie, None).await;
+    assert_eq!(dev_res.status(), 200);
+    let dev_list: Value =
+        serde_json::from_slice(&axum::body::to_bytes(dev_res.into_body(), 8192).await.unwrap())
+            .unwrap();
+    assert_eq!(dev_list.as_array().unwrap().len(), 1);
+
+    // operator1 cannot access user management or unauthorized ch-c.
+    assert_eq!(call(&a, "users", &op_cookie, None).await.status(), 403);
+    assert_eq!(
+        call(
+            &a,
+            "live-sessions",
+            &op_cookie,
+            Some(json!({"channel_id": "ch-c"}))
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Seed active live playback for operator1 on both ch-a and ch-b, plus admin on ch-b.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media = zlm::Media::local(listener.local_addr().unwrap());
+    let (kick_tx, mut kick_rx) = tokio::sync::mpsc::channel(8);
+    let mock_zlm = Router::new().route(
+        "/index/api/kick_session",
+        post(move |body: String| {
+            let kick_tx = kick_tx.clone();
+            async move {
+                kick_tx.send(body).await.unwrap();
+                Json(json!({"code":0,"msg":"success"}))
+            }
+        }),
+    );
+    let zlm_server = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+
+    let admin_tok = admin_cookie.strip_prefix("wvp=").unwrap().to_owned();
+    let (lease_a, stream_a) = a
+        .live
+        .seed_ready_for_test("ch-a", &op_tok, "operator1", media.clone())
+        .await;
+    let (lease_b, stream_b) = a
+        .live
+        .seed_ready_for_test("ch-b", &op_tok, "operator1", media.clone())
+        .await;
+    let lease_admin_b = a
+        .live
+        .seed_viewer_for_test("ch-b", &admin_tok, "admin")
+        .await;
+
+    for (ch, lease, stream, sid) in [
+        ("ch-a", &lease_a, &stream_a, "zlm-op-a"),
+        ("ch-b", &lease_b, &stream_b, "zlm-op-b"),
+    ] {
+        let tok = a.live.issue_token(ch, lease, &op_tok).await.unwrap();
+        assert!(a.live.authorize_play(stream, &tok, sid).await);
+    }
+    let tok_adm = a
+        .live
+        .issue_token("ch-b", &lease_admin_b, &admin_tok)
+        .await
+        .unwrap();
+    assert!(a.live.authorize_play(&stream_b, &tok_adm, "zlm-admin-b").await);
+
+    // Same-role anti-escalation:
+    // PTZ on ch-a passes RBAC (device offline -> 409), while PTZ on ch-b MUST be 403!
+    assert_eq!(
+        call(
+            &a,
+            "live-sessions/ch-a/ptz",
+            &op_cookie,
+            Some(json!({"lease": lease_a, "direction": "left", "speed": 64})),
+        )
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(
+        call(
+            &a,
+            "live-sessions/ch-b/ptz",
+            &op_cookie,
+            Some(json!({"lease": lease_b, "direction": "left", "speed": 64})),
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Shrinking role_beta to remove live:play immediately kicks ONLY operator1's zlm-op-b;
+    // operator1's ch-a stream AND admin's ch-b stream continue uninterrupted!
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "role_beta",
+                "description": "乙组仅看目录",
+                "actions": ["device:list"],
+                "scopes": ["ch-b"]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    let kicked_b = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(kicked_b.contains("id=zlm-op-b"), "{kicked_b}");
+    assert!(kick_rx.try_recv().is_err());
+    assert!(!a.live.owns("ch-b", &lease_b, &op_tok).await);
+    assert!(a.live.owns("ch-a", &lease_a, &op_tok).await);
+    assert!(a.live.owns("ch-b", &lease_admin_b, &admin_tok).await);
+
+    // Kicking operator1 off the platform immediately kicks zlm-op-a and invalidates op_cookie!
+    assert_eq!(
+        call(&a, "users/operator1/kick", &admin_cookie, Some(json!({})))
+            .await
+            .status(),
+        200
+    );
+    let kicked_a = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(kicked_a.contains("id=zlm-op-a"), "{kicked_a}");
+    assert!(kick_rx.try_recv().is_err());
+    assert_eq!(call(&a, "channels", &op_cookie, None).await.status(), 401);
+    assert!(a.live.owns("ch-b", &lease_admin_b, &admin_tok).await);
+
+    zlm_server.abort();
+}
+
+#[tokio::test]
+async fn legacy_admin_db_upgrades_cleanly_to_rbac() {
+    use argon2::PasswordHasher;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/legacy.db?mode=rwc", dir.path().display());
+    {
+        let old = SqlitePool::connect(&url).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE sessions(k TEXT PRIMARY KEY,v TEXT NOT NULL,deadline REAL);
+             CREATE TABLE admins(id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL);
+             CREATE TABLE grants(account TEXT,role TEXT,action TEXT,scope TEXT,PRIMARY KEY(account,role,action,scope));
+             CREATE TABLE applied_changes(name TEXT PRIMARY KEY);
+             INSERT INTO applied_changes VALUES('live-v1'),('controls-v1');",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        let hash = argon2::Argon2::default()
+            .hash_password(
+                b"Legacy-admin-secret-1",
+                &argon2::password_hash::SaltString::generate(
+                    &mut argon2::password_hash::rand_core::OsRng,
+                ),
+            )
+            .unwrap()
+            .to_string();
+        sqlx::query("INSERT INTO admins VALUES(1,?)")
+            .bind(hash)
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+    }
+    let a = init(&url).await.unwrap();
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Legacy-admin-secret-1","setup":false})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let c = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(call(&a, "roles", c, None).await.status(), 200);
+    assert_eq!(call(&a, "users", c, None).await.status(), 200);
 }

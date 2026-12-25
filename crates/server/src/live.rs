@@ -59,6 +59,24 @@ impl Viewer {
         self.mint_token(now)
     }
 }
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    #[default]
+    Main,
+    Sub,
+}
+impl Profile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Sub => "sub",
+        }
+    }
+}
+type SourceKey = (String, Profile);
 struct Source {
     media: Option<Media>,
     changed: Option<bool>,
@@ -70,10 +88,12 @@ struct Source {
     empty_since: Option<Instant>,
 }
 #[derive(Default, Clone)]
-pub struct Pool(Arc<Mutex<HashMap<String, Source>>>);
+pub struct Pool(Arc<Mutex<HashMap<SourceKey, Source>>>);
 #[derive(Deserialize)]
 pub struct Start {
     channel_id: String,
+    #[serde(default)]
+    profile: Profile,
 }
 fn random() -> String {
     format!("{:032x}", rand::random::<u128>())
@@ -155,19 +175,24 @@ impl Pool {
         }
     }
     pub async fn owns(&self, id: &str, lease: &str, owner: &str) -> bool {
+        let now = Instant::now();
         self.0
             .lock()
             .await
-            .get(id)
-            .filter(|s| s.phase == "ready")
-            .and_then(|s| s.viewers.get(lease))
-            .is_some_and(|v| v.owner == owner && v.until > Instant::now())
+            .iter()
+            .filter(|((ch, _), s)| ch == id && s.phase == "ready")
+            .find_map(|(_, s)| s.viewers.get(lease))
+            .is_some_and(|v| v.owner == owner && v.until > now)
     }
     #[cfg(test)]
     pub async fn issue_token(&self, channel: &str, lease: &str, owner: &str) -> Option<String> {
         let mut all = self.0.lock().await;
-        let src = all.get_mut(channel).filter(|s| s.phase == "ready")?;
         let now = Instant::now();
+        let src = all
+            .iter_mut()
+            .filter(|((ch, _), s)| ch == channel && s.phase == "ready")
+            .map(|(_, s)| s)
+            .find(|s| s.viewers.contains_key(lease))?;
         let viewer = src
             .viewers
             .get_mut(lease)
@@ -185,10 +210,12 @@ impl Pool {
             return;
         }
         let mut all = self.0.lock().await;
+        let now = Instant::now();
         if let Some(viewer) = all
-            .get_mut(channel)
-            .and_then(|s| s.viewers.get_mut(lease))
-            .filter(|v| v.owner == owner && v.until > Instant::now())
+            .iter_mut()
+            .filter(|((ch, _), _)| ch == channel)
+            .find_map(|(_, s)| s.viewers.get_mut(lease))
+            .filter(|v| v.owner == owner && v.until > now)
         {
             viewer.sessions.insert(session_id.to_owned());
         }
@@ -252,12 +279,87 @@ impl Pool {
         }
         kick_all(targets).await;
     }
+    pub async fn revoke_account(&self, account: &str) -> usize {
+        let mut targets = Vec::new();
+        let mut removed = 0;
+        {
+            let mut all = self.0.lock().await;
+            for src in all.values_mut() {
+                let mut sessions = Vec::new();
+                src.viewers.retain(|_, v| {
+                    if v.account == account {
+                        removed += 1;
+                        sessions.extend(v.sessions.iter().cloned());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !sessions.is_empty()
+                    && let Some(media) = src.media.clone()
+                {
+                    targets.push((media, sessions));
+                }
+            }
+        }
+        kick_all(targets).await;
+        removed
+    }
+    pub async fn reconcile_account(
+        &self,
+        account: &str,
+        allow_all: bool,
+        allowed_channels: &HashSet<String>,
+    ) -> usize {
+        if allow_all {
+            return 0;
+        }
+        let mut targets = Vec::new();
+        let mut removed = 0;
+        {
+            let mut all = self.0.lock().await;
+            for ((ch, _), src) in all.iter_mut() {
+                if allowed_channels.contains(ch) {
+                    continue;
+                }
+                let mut sessions = Vec::new();
+                src.viewers.retain(|_, v| {
+                    if v.account == account {
+                        removed += 1;
+                        sessions.extend(v.sessions.iter().cloned());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !sessions.is_empty()
+                    && let Some(media) = src.media.clone()
+                {
+                    targets.push((media, sessions));
+                }
+            }
+        }
+        kick_all(targets).await;
+        removed
+    }
+    pub async fn viewer_account(&self, channel: &str, viewer_id: &str) -> Option<String> {
+        let now = Instant::now();
+        let all = self.0.lock().await;
+        all.iter()
+            .filter(|((ch, _), _)| ch == channel)
+            .flat_map(|(_, s)| s.viewers.values())
+            .find(|v| v.id == viewer_id && v.until > now)
+            .map(|v| v.account.clone())
+    }
     pub async fn revoke_viewer(&self, channel: &str, viewer_id: &str) -> bool {
         let mut targets = Vec::new();
         let mut removed = false;
         {
             let mut all = self.0.lock().await;
-            if let Some(src) = all.get_mut(channel) {
+            for ((ch, _), src) in all.iter_mut() {
+                if ch != channel {
+                    continue;
+                }
                 let mut sessions = Vec::new();
                 src.viewers.retain(|_, v| {
                     if v.id == viewer_id {
@@ -278,16 +380,42 @@ impl Pool {
         kick_all(targets).await;
         removed
     }
+    #[cfg(test)]
     pub async fn list(&self, current_owner: &str) -> Vec<Value> {
+        self.list_filtered(
+            current_owner,
+            "",
+            true,
+            &HashSet::new(),
+            true,
+            &HashSet::new(),
+        )
+        .await
+    }
+    pub async fn list_filtered(
+        &self,
+        current_owner: &str,
+        caller_account: &str,
+        visible_all: bool,
+        visible_channels: &HashSet<String>,
+        manage_all: bool,
+        managed_channels: &HashSet<String>,
+    ) -> Vec<Value> {
         let now = Instant::now();
         let all = self.0.lock().await;
-        let mut items: Vec<_> = all
+        let mut entries: Vec<_> = all
             .iter()
-            .map(|(channel_id, src)| {
+            .filter(|((ch, _), _)| visible_all || visible_channels.contains(ch))
+            .collect();
+        entries.sort_by_key(|(a, _)| *a);
+        entries
+            .into_iter()
+            .filter_map(|((channel_id, profile), src)| {
+                let can_manage = manage_all || managed_channels.contains(channel_id);
                 let mut viewers: Vec<_> = src
                     .viewers
                     .values()
-                    .filter(|v| v.until > now)
+                    .filter(|v| v.until > now && (can_manage || v.account == caller_account))
                     .map(|v| {
                         json!({
                             "id": v.id,
@@ -298,38 +426,37 @@ impl Pool {
                         })
                     })
                     .collect();
+                if !can_manage && viewers.is_empty() {
+                    return None;
+                }
                 viewers.sort_by(|a, b| {
                     a["id"]
                         .as_str()
                         .unwrap_or_default()
                         .cmp(b["id"].as_str().unwrap_or_default())
                 });
-                json!({
+                Some(json!({
                     "channel_id": channel_id,
+                    "profile": profile.as_str(),
                     "stream": src.stream,
                     "phase": src.phase,
                     "viewers": viewers,
-                })
+                }))
             })
-            .collect();
-        items.sort_by(|a, b| {
-            a["channel_id"]
-                .as_str()
-                .unwrap_or_default()
-                .cmp(b["channel_id"].as_str().unwrap_or_default())
-        });
-        items
+            .collect()
     }
     async fn acquire(
         &self,
         channel: &str,
+        profile: Profile,
         owner: &str,
         account: &str,
         domain: &str,
     ) -> Result<(String, Option<(String, String)>), Code> {
         let mut all = self.0.lock().await;
+        let key = (channel.to_owned(), profile);
         let mut launch = None;
-        if !all.contains_key(channel) {
+        if !all.contains_key(&key) {
             let stream = format!("wvp_{}", random());
             let start = rand::random::<u32>() % 10000;
             let ssrc = (0..10000)
@@ -338,7 +465,7 @@ impl Pool {
                 .ok_or(Code::SERVICE_UNAVAILABLE)?;
             launch = Some((stream.clone(), ssrc.clone()));
             all.insert(
-                channel.into(),
+                key.clone(),
                 Source {
                     media: None,
                     changed: None,
@@ -351,7 +478,7 @@ impl Pool {
                 },
             );
         }
-        let src = all.get_mut(channel).unwrap();
+        let src = all.get_mut(&key).unwrap();
         if !matches!(src.phase, "starting" | "ready") {
             return Err(Code::CONFLICT);
         }
@@ -370,17 +497,17 @@ impl Pool {
         src.empty_since = None;
         Ok((lease, launch))
     }
-    async fn phase(&self, channel: &str, phase: &'static str, url: Option<String>) {
-        if let Some(s) = self.0.lock().await.get_mut(channel) {
+    async fn phase(&self, key: &SourceKey, phase: &'static str, url: Option<String>) {
+        if let Some(s) = self.0.lock().await.get_mut(key) {
             s.phase = phase;
             s.url = url;
         }
     }
-    async fn idle(&self, channel: &str) -> bool {
+    async fn idle(&self, key: &SourceKey) -> bool {
         let mut expired = Vec::new();
         let closing = {
             let mut all = self.0.lock().await;
-            let Some(s) = all.get_mut(channel) else {
+            let Some(s) = all.get_mut(key) else {
                 return true;
             };
             let now = Instant::now();
@@ -481,14 +608,15 @@ impl Pool {
     }
     async fn run(
         &self,
-        channel: String,
+        key: SourceKey,
         stream: String,
         ssrc: String,
         media: Media,
         mut dialog: sip::Dialog,
         db: Option<SqlitePool>,
     ) {
-        if let Some(s) = self.0.lock().await.get_mut(&channel) {
+        let (channel, profile) = (&key.0, key.1);
+        if let Some(s) = self.0.lock().await.get_mut(&key) {
             s.media = Some(media.clone());
         }
         let port = media.open(&stream, &ssrc).await;
@@ -496,10 +624,16 @@ impl Pool {
         let mut failure = "rtp_error";
         if let Some(port) = port {
             if let Some(db) = &db {
-                save_dialog(db, &channel, &stream, &ssrc, port, &dialog.snapshot(false)).await;
+                save_dialog(db, channel, &stream, &ssrc, port, &dialog.snapshot(false)).await;
             }
             established = dialog
-                .invite(media.ip, port, &ssrc, media.rtp_mode == RtpMode::TcpPassive)
+                .invite(
+                    media.ip,
+                    port,
+                    &ssrc,
+                    media.rtp_mode == RtpMode::TcpPassive,
+                    profile == Profile::Sub,
+                )
                 .await;
             if established && let Some(db) = &db {
                 mark_established(db, &dialog.snapshot(true)).await;
@@ -512,7 +646,7 @@ impl Pool {
             let mut ready = false;
             let mut misses = 0;
             loop {
-                if self.idle(&channel).await {
+                if self.idle(&key).await {
                     failure = "closing";
                     break;
                 }
@@ -524,13 +658,13 @@ impl Pool {
                     .0
                     .lock()
                     .await
-                    .get_mut(&channel)
+                    .get_mut(&key)
                     .and_then(|s| s.changed.take());
                 if changed.is_some() || Instant::now() >= next {
                     if changed == Some(true) || media.online(&stream).await == Some(true) {
                         misses = 0;
                         if !ready {
-                            self.phase(&channel, "ready", Some(media.playback(&stream, "")))
+                            self.phase(&key, "ready", Some(media.playback(&stream, "")))
                                 .await;
                             ready = true;
                         }
@@ -553,7 +687,7 @@ impl Pool {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
-        self.phase(&channel, failure, None).await;
+        self.phase(&key, failure, None).await;
         // Keep accepting late final responses after an INVITE timeout.
         let teardown = tokio::spawn(dialog.finish(established, port.is_some()));
         let mut closed = false;
@@ -582,8 +716,8 @@ impl Pool {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
         let mut all = self.0.lock().await;
-        if all.get(&channel).is_some_and(|s| s.stream == stream) {
-            all.remove(&channel);
+        if all.get(&key).is_some_and(|s| s.stream == stream) {
+            all.remove(&key);
         }
     }
 }
@@ -593,6 +727,7 @@ pub async fn start(
     Json(p): Json<Start>,
 ) -> Result<Json<Value>, Code> {
     let id = p.channel_id;
+    let profile = p.profile;
     let user = authorize(&a, &h, "live:play", &id).await?;
     let owner = token(&h)?;
     let (device, code): (String, String) =
@@ -609,19 +744,23 @@ pub async fn start(
         .ssrc_domain(&device)
         .ok_or(Code::CONFLICT)?;
     let media = Media::load().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
-    let (lease, launch) = a.live.acquire(&id, owner.as_str(), &user, &domain).await?;
+    let (lease, launch) = a
+        .live
+        .acquire(&id, profile, owner.as_str(), &user, &domain)
+        .await?;
     if let Some((stream, ssrc)) = launch {
         tokio::spawn(async move {
+            let key = (id, profile);
             if let Some(dialog) = sip::Dialog::create(&a.presence, &device, &code, &stream).await {
                 a.live
-                    .run(id, stream, ssrc, media, dialog, Some(a.db))
+                    .run(key, stream, ssrc, media, dialog, Some(a.db))
                     .await;
             } else {
-                a.live.0.lock().await.remove(&id);
+                a.live.0.lock().await.remove(&key);
             }
         });
     }
-    Ok(Json(json!({"lease":lease})))
+    Ok(Json(json!({"lease":lease,"profile":profile.as_str()})))
 }
 #[derive(Deserialize)]
 pub struct Control {
@@ -637,10 +776,25 @@ pub struct Offer {
     sdp: String,
 }
 pub async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    authorize(&a, &h, "device:list", "*").await?;
-    authorize(&a, &h, "live:play", "*").await?;
+    let user = crate::auth::has_any_role_with_action(&a, &h, "live:play").await?;
     let owner = token(&h)?;
-    Ok(Json(Value::Array(a.live.list(owner.as_str()).await)))
+    let (visible_all, visible_channels) =
+        crate::auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    let global_user_mgr = authorize(&a, &h, "user:manage", "*").await.is_ok();
+    let (dev_all, dev_channels) =
+        crate::auth::allowed_channels_for_action(&a.db, &user, "device:add").await?;
+    Ok(Json(Value::Array(
+        a.live
+            .list_filtered(
+                owner.as_str(),
+                &user,
+                visible_all,
+                &visible_channels,
+                global_user_mgr || dev_all,
+                &dev_channels,
+            )
+            .await,
+    )))
 }
 pub async fn revoke(
     State(a): State<App>,
@@ -648,8 +802,15 @@ pub async fn revoke(
     Path(id): Path<String>,
     Json(p): Json<Revoke>,
 ) -> Result<Code, Code> {
-    authorize(&a, &h, "device:add", &id).await?;
-    authorize(&a, &h, "live:play", &id).await?;
+    let caller = authorize(&a, &h, "live:play", &id).await?;
+    let target_account = a.live.viewer_account(&id, &p.viewer).await;
+    let is_self = target_account.as_deref() == Some(caller.as_str());
+    if !is_self
+        && authorize(&a, &h, "device:add", &id).await.is_err()
+        && authorize(&a, &h, "user:manage", "*").await.is_err()
+    {
+        return Err(Code::FORBIDDEN);
+    }
     if a.live.revoke_viewer(&id, &p.viewer).await {
         Ok(Code::NO_CONTENT)
     } else {
@@ -669,19 +830,26 @@ pub async fn offer(
     }
     let (stream, media, play_token) = {
         let mut all = a.live.0.lock().await;
-        let src = all
-            .get_mut(&id)
-            .filter(|s| s.phase == "ready")
-            .ok_or(Code::CONFLICT)?;
+        let has_ready = all
+            .iter()
+            .any(|((ch, _), s)| ch == &id && s.phase == "ready");
+        if !has_ready {
+            return Err(Code::CONFLICT);
+        }
         let now = Instant::now();
-        let Some(viewer) = src
-            .viewers
-            .get_mut(&p.lease)
-            .filter(|v| v.owner == owner.as_str() && v.until > now)
+        let Some(src) = all
+            .iter_mut()
+            .filter(|((ch, _), s)| ch == &id && s.phase == "ready")
+            .map(|(_, s)| s)
+            .find(|s| {
+                s.viewers
+                    .get(&p.lease)
+                    .is_some_and(|v| v.owner == owner.as_str() && v.until > now)
+            })
         else {
             return Err(Code::FORBIDDEN);
         };
-        let play_token = viewer.mint_token(now);
+        let play_token = src.viewers.get_mut(&p.lease).unwrap().mint_token(now);
         (
             src.stream.clone(),
             src.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?,
@@ -716,15 +884,16 @@ pub async fn renew(
     let mut kick = Vec::new();
     let result = {
         let mut all = a.live.0.lock().await;
-        let src = all.get_mut(&id).ok_or(Code::NOT_FOUND)?;
         let now = Instant::now();
-        let valid = src
-            .viewers
-            .get(&p.lease)
-            .is_some_and(|v| v.owner == owner.as_str() && v.until > now);
-        if !valid {
+        let Some(((_, profile), src)) = all.iter_mut().find(|((ch, _), s)| {
+            ch == &id
+                && s.viewers
+                    .get(&p.lease)
+                    .is_some_and(|v| v.owner == owner.as_str() && v.until > now)
+        }) else {
             return Err(Code::NOT_FOUND);
-        }
+        };
+        let profile_name = profile.as_str();
         if let Err(code) = grant {
             if let Some(removed) = src.viewers.remove(&p.lease)
                 && !removed.sessions.is_empty()
@@ -744,7 +913,7 @@ pub async fn renew(
             } else {
                 None
             };
-            Ok(json!({"state":src.phase,"url":url}))
+            Ok(json!({"state":src.phase,"profile":profile_name,"url":url}))
         }
     };
     kick_all(kick).await;
@@ -761,15 +930,19 @@ pub async fn stop(
     let mut kick = Vec::new();
     {
         let mut all = a.live.0.lock().await;
-        if let Some(s) = all.get_mut(&id)
-            && s.viewers
+        for ((ch, _), s) in all.iter_mut() {
+            if ch != &id {
+                continue;
+            }
+            if s.viewers
                 .get(&p.lease)
                 .is_some_and(|v| v.owner == owner.as_str())
-            && let Some(removed) = s.viewers.remove(&p.lease)
-            && !removed.sessions.is_empty()
-            && let Some(media) = s.media.clone()
-        {
-            kick.push((media, removed.sessions.into_iter().collect()));
+                && let Some(removed) = s.viewers.remove(&p.lease)
+                && !removed.sessions.is_empty()
+                && let Some(media) = s.media.clone()
+            {
+                kick.push((media, removed.sessions.into_iter().collect()));
+            }
         }
     }
     kick_all(kick).await;
@@ -785,17 +958,23 @@ impl Pool {
         account: &str,
         media: Media,
     ) -> (String, String) {
-        let (lease, launch) = self.acquire(channel, owner, account, "20000").await.unwrap();
+        let (lease, launch) = self
+            .acquire(channel, Profile::Main, owner, account, "20000")
+            .await
+            .unwrap();
         let (stream, _) = launch.unwrap();
         let mut all = self.0.lock().await;
-        let src = all.get_mut(channel).unwrap();
+        let src = all.get_mut(&(channel.into(), Profile::Main)).unwrap();
         src.media = Some(media.clone());
         src.phase = "ready";
         src.url = Some(media.playback(&stream, ""));
         (lease, stream)
     }
     pub async fn seed_viewer_for_test(&self, channel: &str, owner: &str, account: &str) -> String {
-        let (lease, other) = self.acquire(channel, owner, account, "20000").await.unwrap();
+        let (lease, other) = self
+            .acquire(channel, Profile::Main, owner, account, "20000")
+            .await
+            .unwrap();
         assert!(other.is_none());
         lease
     }
@@ -855,12 +1034,13 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let pool = Pool::default();
+        let key = ("channel".into(), Profile::Main);
         let (a, launch) = pool
-            .acquire("channel", "alice", "admin", "20000")
+            .acquire("channel", Profile::Main, "alice", "admin", "20000")
             .await
             .unwrap();
         let (b, other) = pool
-            .acquire("channel", "bob", "admin", "20000")
+            .acquire("channel", Profile::Main, "bob", "admin", "20000")
             .await
             .unwrap();
         assert_ne!(a, b);
@@ -878,7 +1058,17 @@ mod tests {
             let p = pool.clone();
             let stream = stream.clone();
             let ssrc = ssrc.clone();
-            async move { p.run("channel".into(), stream, ssrc, media, dialog, None).await }
+            async move {
+                p.run(
+                    ("channel".into(), Profile::Main),
+                    stream,
+                    ssrc,
+                    media,
+                    dialog,
+                    None,
+                )
+                .await
+            }
         });
         let invite = receive(&ipc, "INVITE ").await;
         assert!(invite.contains("m=video 30010 RTP/AVP 96"));
@@ -896,7 +1086,7 @@ mod tests {
         pool.logout("alice").await;
         {
             let all = pool.0.lock().await;
-            let source = &all["channel"];
+            let source = &all[&key];
             assert_eq!(source.phase, "ready");
             assert!(
                 source
@@ -908,8 +1098,8 @@ mod tests {
             assert_eq!(source.viewers.len(), 1);
         }
         pool.logout("bob").await;
-        assert!(!pool.idle("channel").await);
-        pool.0.lock().await.get_mut("channel").unwrap().empty_since =
+        assert!(!pool.idle(&key).await);
+        pool.0.lock().await.get_mut(&key).unwrap().empty_since =
             Some(Instant::now() - Duration::from_secs(11));
         let bye = receive(&ipc, "BYE ").await;
         ipc.send(response(&bye, "200 OK").as_bytes()).await.unwrap();
@@ -927,14 +1117,18 @@ mod tests {
     #[tokio::test]
     async fn hooks_cannot_grant_a_lease_or_match_a_previous_stream() {
         let pool = Pool::default();
-        let (lease, launch) = pool.acquire("a", "viewer", "admin", "20000").await.unwrap();
+        let key = ("a".into(), Profile::Main);
+        let (lease, launch) = pool
+            .acquire("a", Profile::Main, "viewer", "admin", "20000")
+            .await
+            .unwrap();
         let (stream, _) = launch.unwrap();
         pool.notify("wvp_old", true).await;
-        assert!(pool.0.lock().await["a"].changed.is_none());
+        assert!(pool.0.lock().await[&key].changed.is_none());
         pool.notify(&stream, true).await;
-        assert_eq!(pool.0.lock().await["a"].changed, Some(true));
+        assert_eq!(pool.0.lock().await[&key].changed, Some(true));
         assert!(!pool.owns("a", &lease, "viewer").await);
-        pool.phase("a", "ready", None).await;
+        pool.phase(&key, "ready", None).await;
         assert!(pool.owns("a", &lease, "viewer").await);
         assert!(!pool.owns("a", &lease, "other").await);
         pool.logout("viewer").await;
@@ -957,19 +1151,20 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let pool = Pool::default();
+        let key = ("ch1".into(), Profile::Main);
         let (lease_a, launch) = pool
-            .acquire("ch1", "alice-session", "alice", "20000")
+            .acquire("ch1", Profile::Main, "alice-session", "alice", "20000")
             .await
             .unwrap();
         let (stream, _) = launch.unwrap();
         let (lease_b, other) = pool
-            .acquire("ch1", "bob-session", "bob", "20000")
+            .acquire("ch1", Profile::Main, "bob-session", "bob", "20000")
             .await
             .unwrap();
         assert!(other.is_none());
         {
             let mut all = pool.0.lock().await;
-            let src = all.get_mut("ch1").unwrap();
+            let src = all.get_mut(&key).unwrap();
             src.media = Some(media.clone());
             src.phase = "ready";
         }
@@ -1002,26 +1197,27 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expired_leases_and_grace() {
         let pool = Pool::default();
-        pool.acquire("channel", "a", "admin", "20000")
+        let key = ("channel".into(), Profile::Main);
+        pool.acquire("channel", Profile::Main, "a", "admin", "20000")
             .await
             .unwrap();
         tokio::time::advance(TTL).await;
-        assert!(!pool.idle("channel").await);
+        assert!(!pool.idle(&key).await);
         assert!(
-            pool.acquire("channel", "b", "admin", "20000")
+            pool.acquire("channel", Profile::Main, "b", "admin", "20000")
                 .await
                 .unwrap()
                 .1
                 .is_none()
         );
         tokio::time::advance(Duration::from_secs(11)).await;
-        assert!(!pool.idle("channel").await);
+        assert!(!pool.idle(&key).await);
         pool.logout("b").await;
-        assert!(!pool.idle("channel").await);
+        assert!(!pool.idle(&key).await);
         tokio::time::advance(Duration::from_secs(11)).await;
-        assert!(pool.idle("channel").await);
+        assert!(pool.idle(&key).await);
         assert!(
-            pool.acquire("channel", "c", "admin", "20000")
+            pool.acquire("channel", Profile::Main, "c", "admin", "20000")
                 .await
                 .is_err()
         );
@@ -1043,18 +1239,19 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let pool = Pool::default();
+        let key = ("ch1".into(), Profile::Main);
         let (lease_a, launch) = pool
-            .acquire("ch1", "alice-tok", "alice", "20000")
+            .acquire("ch1", Profile::Main, "alice-tok", "alice", "20000")
             .await
             .unwrap();
         let (stream, _) = launch.unwrap();
         let (lease_b, _) = pool
-            .acquire("ch1", "bob-tok", "bob", "20000")
+            .acquire("ch1", Profile::Main, "bob-tok", "bob", "20000")
             .await
             .unwrap();
         {
             let mut all = pool.0.lock().await;
-            let src = all.get_mut("ch1").unwrap();
+            let src = all.get_mut(&key).unwrap();
             src.media = Some(media);
             src.phase = "ready";
         }
@@ -1065,13 +1262,13 @@ mod tests {
         pool.0
             .lock()
             .await
-            .get_mut("ch1")
+            .get_mut(&key)
             .unwrap()
             .viewers
             .get_mut(&lease_a)
             .unwrap()
             .until = Instant::now() - Duration::from_secs(1);
-        assert!(!pool.idle("ch1").await);
+        assert!(!pool.idle(&key).await);
         let kicked = timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
@@ -1095,7 +1292,7 @@ mod tests {
             .unwrap();
             let worker = tokio::spawn(async move {
                 let ok = dialog
-                    .invite(std::net::Ipv4Addr::LOCALHOST, 30100, "0200000001", false)
+                    .invite(std::net::Ipv4Addr::LOCALHOST, 30100, "0200000001", false, false)
                     .await;
                 assert!(!ok);
                 dialog.finish(ok, true).await;
@@ -1172,7 +1369,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let pool = Pool::default();
         let (_, launch) = pool
-            .acquire("channel", "alice", "admin", "20000")
+            .acquire("channel", Profile::Main, "alice", "admin", "20000")
             .await
             .unwrap();
         let (stream, ssrc) = launch.unwrap();
@@ -1191,8 +1388,15 @@ mod tests {
             let db = db.clone();
             let media = media.clone();
             async move {
-                p.run("channel".into(), stream, ssrc, media, dialog, Some(db))
-                    .await
+                p.run(
+                    ("channel".into(), Profile::Main),
+                    stream,
+                    ssrc,
+                    media,
+                    dialog,
+                    Some(db),
+                )
+                .await
             }
         });
         let invite = receive(&ipc, "INVITE ").await;
@@ -1267,7 +1471,7 @@ mod tests {
         .unwrap();
         let worker = tokio::spawn(async move {
             let ok = dialog
-                .invite(std::net::Ipv4Addr::LOCALHOST, 30020, "0200000002", true)
+                .invite(std::net::Ipv4Addr::LOCALHOST, 30020, "0200000002", true, false)
                 .await;
             assert!(ok);
             dialog.finish(ok, true).await;
@@ -1276,7 +1480,63 @@ mod tests {
         assert!(invite.contains("m=video 30020 TCP/RTP/AVP 96\r\n"), "{invite}");
         assert!(invite.contains("a=setup:passive\r\n"), "{invite}");
         assert!(invite.contains("a=connection:new\r\n"), "{invite}");
+        assert!(!invite.contains("a=streamnumber:"), "{invite}");
         assert!(invite.contains("y=0200000002\r\n"), "{invite}");
+        ipc.send(response(&invite, "200 OK").as_bytes())
+            .await
+            .unwrap();
+        receive(&ipc, "ACK ").await;
+        let bye = receive(&ipc, "BYE ").await;
+        ipc.send(response(&bye, "200 OK").as_bytes()).await.unwrap();
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn main_and_sub_profiles_isolate_sources_and_sub_sdp_sets_streamnumber() {
+        let pool = Pool::default();
+        let (lease_main_1, launch_main_1) = pool
+            .acquire("ch1", Profile::Main, "u1", "alice", "20000")
+            .await
+            .unwrap();
+        let (lease_main_2, launch_main_2) = pool
+            .acquire("ch1", Profile::Main, "u2", "bob", "20000")
+            .await
+            .unwrap();
+        let (lease_sub, launch_sub) = pool
+            .acquire("ch1", Profile::Sub, "u3", "carol", "20000")
+            .await
+            .unwrap();
+        assert!(launch_main_1.is_some());
+        assert!(launch_main_2.is_none(), "same profile must share source");
+        assert!(launch_sub.is_some(), "sub profile must open separate source");
+        assert_ne!(lease_main_1, lease_main_2);
+        assert_ne!(lease_main_1, lease_sub);
+        assert_ne!(
+            launch_main_1.as_ref().unwrap().0,
+            launch_sub.as_ref().unwrap().0
+        );
+
+        let (state, ipc, task) = sip::tests::camera().await;
+        let mut dialog = sip::Dialog::create(
+            &state,
+            "34020000001320000001",
+            "34020000001320000010",
+            &random(),
+        )
+        .await
+        .unwrap();
+        let worker = tokio::spawn(async move {
+            let ok = dialog
+                .invite(std::net::Ipv4Addr::LOCALHOST, 30030, "0200000003", false, true)
+                .await;
+            assert!(ok);
+            dialog.finish(ok, true).await;
+        });
+        let invite = receive(&ipc, "INVITE ").await;
+        assert!(invite.contains("a=streamnumber:1\r\n"), "{invite}");
         ipc.send(response(&invite, "200 OK").as_bytes())
             .await
             .unwrap();

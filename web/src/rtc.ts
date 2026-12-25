@@ -5,6 +5,7 @@ export async function connectRtc(
   negotiate: (sdp: string) => Promise<RTCSessionDescriptionInit>,
   signal: AbortSignal,
 ) {
+  const mediaStream = new MediaStream();
   const firstFrame = new Promise<void>((resolve, reject) => {
     el.addEventListener("playing", () => resolve(), { once: true, signal });
     signal.addEventListener("abort", () => reject(Error("协商终止")), {
@@ -12,8 +13,15 @@ export async function connectRtc(
     });
     pc.ontrack = (e) => {
       if (!signal.aborted) {
-        el.srcObject = new MediaStream([e.track]);
-        void el.play().catch(reject);
+        mediaStream.addTrack(e.track);
+        if (el.srcObject !== mediaStream) el.srcObject = mediaStream;
+        void el
+          .play()
+          .catch(() => {
+            el.muted = true;
+            return el.play();
+          })
+          .catch(reject);
       }
     };
     pc.onconnectionstatechange = () => {
@@ -22,6 +30,7 @@ export async function connectRtc(
   });
   const offer = async () => {
     pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
     await pc.setLocalDescription(await pc.createOffer());
     if (pc.iceGatheringState !== "complete") {
       await new Promise<void>((resolve) => {

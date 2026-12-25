@@ -275,14 +275,20 @@ impl Dialog {
         port: u16,
         ssrc: &str,
         tcp_passive: bool,
+        sub_stream: bool,
     ) -> bool {
         let (proto, tcp_attrs) = if tcp_passive {
             ("TCP/RTP/AVP", "a=setup:passive\r\na=connection:new\r\n")
         } else {
             ("RTP/AVP", "")
         };
+        let profile_attr = if sub_stream {
+            "a=streamnumber:1\r\n"
+        } else {
+            ""
+        };
         let body = format!(
-            "v=0\r\no={} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} {proto} 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\n{tcp_attrs}y={ssrc}\r\n",
+            "v=0\r\no={} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} {proto} 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\n{tcp_attrs}{profile_attr}y={ssrc}\r\n",
             self.platform
         );
         let request = self.request("INVITE", &body, ssrc, true);

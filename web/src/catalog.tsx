@@ -31,11 +31,15 @@ export function Catalog({
   channels,
   sync,
   play,
+  canSync = true,
+  canPlay = true,
 }: {
   play: (c: Channel) => void;
   devices: Source[];
   channels: Channel[];
   sync: (id: string) => Promise<void>;
+  canSync?: boolean;
+  canPlay?: boolean;
 }) {
   const [device, choose] = useState(""),
     [channel, select] = useState(""),
@@ -122,17 +126,19 @@ export function Catalog({
           {d && (
             <>
               <span>{phases[d.sync]}</span>
-              <Button
-                variant="outline"
-                disabled={
-                  d.status !== "online" ||
-                  ["queued", "syncing"].includes(d.sync)
-                }
-                onClick={() => sync(d.id)}
-              >
-                <RefreshCw />
-                同步目录
-              </Button>
+              {canSync && (
+                <Button
+                  variant="outline"
+                  disabled={
+                    d.status !== "online" ||
+                    ["queued", "syncing"].includes(d.sync)
+                  }
+                  onClick={() => sync(d.id)}
+                >
+                  <RefreshCw />
+                  同步目录
+                </Button>
+              )}
             </>
           )}
         </div>
@@ -176,7 +182,9 @@ export function Catalog({
                         size="sm"
                         variant="outline"
                         disabled={
-                          source?.status !== "online" || c.status === "OFF"
+                          !canPlay ||
+                          source?.status !== "online" ||
+                          c.status === "OFF"
                         }
                         onClick={() => play(c)}
                       >

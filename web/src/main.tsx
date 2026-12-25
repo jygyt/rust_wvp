@@ -1,5 +1,6 @@
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
+import { AccessControl } from "./access-control";
 import { Live } from "./live";
 import { Catalog, phases, type Channel } from "./catalog";
 import { useEffect, useState, useRef } from "react";
@@ -31,7 +32,12 @@ import { Input } from "@/components/ui/input";
 import "@fontsource/ibm-plex-sans/latin-500.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./style.css";
-type Me = { user: string | null; setup: boolean };
+type Me = {
+  user: string | null;
+  setup: boolean;
+  permissions?: string[];
+  roles?: string[];
+};
 const statuses = {
   online: [CircleCheck, "在线"],
   offline: [CircleOff, "离线"],
@@ -72,8 +78,11 @@ async function api<T>(path: string, data?: unknown): Promise<T> {
       (
         {
           400: "请检查输入格式",
-          401: "管理员密码不正确",
-          403: "没有操作权限",
+          401: "账户名或密码不正确",
+          403:
+            path === "login"
+              ? "该账户已被禁用，请联系管理员"
+              : "没有操作权限",
           409:
             path === "devices"
               ? "此国标编号已存在"
@@ -241,7 +250,14 @@ function Access({ setup }: { setup: boolean }) {
               return fail("两次密码输入不一致");
             setBusy(true);
             try {
-              await api("login", { password: data.get("password"), setup });
+              const username = setup
+                ? "admin"
+                : String(data.get("username") || "admin").trim();
+              await api("login", {
+                username,
+                password: data.get("password"),
+                setup,
+              });
               location.reload();
             } catch (err) {
               fail((err as Error).message);
@@ -253,13 +269,23 @@ function Access({ setup }: { setup: boolean }) {
           <p>
             {setup
               ? "首次使用，请为本机管理员设置密码。"
-              : "使用管理员账户访问视频管理平台。"}
+              : "使用已授权账户访问视频管理平台。"}
           </p>
           <label>
-            管理员账户
+            {setup ? "管理员账户" : "登录账户"}
             <div>
               <UserRound />
-              <Input value="admin" readOnly />
+              <Input
+                name="username"
+                defaultValue="admin"
+                readOnly={setup}
+                required
+                minLength={3}
+                maxLength={32}
+                pattern="[a-z0-9_-]{3,32}"
+                autoComplete="username"
+                placeholder="输入账户名，如 admin"
+              />
             </div>
           </label>
           {(setup ? ["password", "repeat"] : ["password"]).map((name, i) => (
@@ -394,10 +420,21 @@ function MediaCheck() {
     </>
   );
 }
-function Devices() {
+function Devices({
+  user,
+  permissions,
+}: {
+  user: string;
+  permissions: string[];
+}) {
+  const canAdd = permissions.includes("device:add");
+  const canPlay = permissions.includes("live:play");
+  const canPtz = permissions.includes("ptz:control");
+  const canSip = permissions.includes("sip:configure");
+  const canUsers = permissions.includes("user:manage");
   const [tab, view] = useState("devices"),
     [initial, choose] = useState<Channel | null>(null),
-    tree = tab !== "devices",
+    needChannels = tab !== "devices",
     [channels, setChannels] = useState<Channel[]>([]),
     [feedback, notice] = useState("");
   async function sync(id: string) {
@@ -422,7 +459,7 @@ function Devices() {
     try {
       const [data, items] = await Promise.all([
         api<Device[]>("devices"),
-        tree ? api<Channel[]>("channels") : Promise.resolve(null),
+        needChannels ? api<Channel[]>("channels") : Promise.resolve(null),
       ]);
       if (seq !== request.current) return;
       set(data);
@@ -442,7 +479,7 @@ function Devices() {
         !modal.current?.open
       ) {
         e.preventDefault();
-        if (tree)
+        if (tab === "catalog" || tab === "live")
           document
             .querySelector<HTMLInputElement>(".catalog input,.live input")
             ?.focus();
@@ -461,7 +498,7 @@ function Devices() {
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("keydown", key);
     };
-  }, [tree]);
+  }, [needChannels]);
   const results = rows?.filter((d) =>
     (d.id + d.name).toLowerCase().includes(q.toLowerCase().trim()),
   );
@@ -482,21 +519,29 @@ function Devices() {
               .catch((e) => fail(e.message))
           }
         >
-          admin
+          {user}
           <LogOut />
         </Button>
       </header>
       <main className="devices">
         <div className="row">
-          <h1>{tab === "live" ? "实时监控" : "国标设备"}</h1>
+          <h1>
+            {tab === "live"
+              ? "实时监控"
+              : tab === "access"
+                ? "访问权限"
+                : "国标设备"}
+          </h1>
           <div className="flex flex-wrap gap-2 justify-end">
-            <LiveSessions channels={channels} />
-            <SipSettings devices={rows ?? []} reload={load} />
-            <MediaCheck />
-            <Button onClick={open}>
-              <Plus />
-              添加设备
-            </Button>
+            {canPlay && <LiveSessions channels={channels} />}
+            {canSip && <SipSettings devices={rows ?? []} reload={load} />}
+            {canAdd && <MediaCheck />}
+            {canAdd && (
+              <Button onClick={open}>
+                <Plus />
+                添加设备
+              </Button>
+            )}
           </div>
         </div>
         <p>
@@ -507,7 +552,10 @@ function Devices() {
           {updated && ` · 上次更新 ${updated}`}
         </p>
         <nav className="tabs" aria-label="设备视图">
-          <button aria-pressed={!tree} onClick={() => view("devices")}>
+          <button
+            aria-pressed={tab === "devices"}
+            onClick={() => view("devices")}
+          >
             设备列表
           </button>
           <button
@@ -516,41 +564,65 @@ function Devices() {
           >
             通道目录
           </button>
-          <button
-            aria-pressed={tab === "live"}
-            onClick={() => {
-              choose(null);
-              view("live");
-            }}
-          >
-            实时监控
-          </button>
+          {canPlay && (
+            <button
+              aria-pressed={tab === "live"}
+              onClick={() => {
+                choose(null);
+                view("live");
+              }}
+            >
+              实时监控
+            </button>
+          )}
+          {canUsers && (
+            <button
+              aria-pressed={tab === "access"}
+              onClick={() => view("access")}
+            >
+              访问权限
+            </button>
+          )}
         </nav>
         {feedback && <p role="alert">{feedback}</p>}
-        {tree ? (
+        {tab === "access" && canUsers ? (
+          <AccessControl
+            currentUser={user}
+            devices={rows ?? []}
+            channels={channels}
+          />
+        ) : tab === "live" && canPlay ? (
           <>
             {error && (
               <p role="alert">
                 {error}，目录未更新。<button onClick={load}>重试</button>
               </p>
             )}
-            {tab === "live" ? (
-              <Live
-                devices={rows ?? []}
-                channels={channels}
-                initial={initial}
-              />
-            ) : (
-              <Catalog
-                devices={rows ?? []}
-                channels={channels}
-                sync={sync}
-                play={(channel) => {
-                  choose(channel);
-                  view("live");
-                }}
-              />
+            <Live
+              devices={rows ?? []}
+              channels={channels}
+              initial={initial}
+              canPtz={canPtz}
+            />
+          </>
+        ) : tab === "catalog" ? (
+          <>
+            {error && (
+              <p role="alert">
+                {error}，目录未更新。<button onClick={load}>重试</button>
+              </p>
             )}
+            <Catalog
+              devices={rows ?? []}
+              channels={channels}
+              sync={sync}
+              canSync={canAdd}
+              canPlay={canPlay}
+              play={(channel) => {
+                choose(channel);
+                view("live");
+              }}
+            />
           </>
         ) : (
           <div className="panel">
@@ -615,6 +687,7 @@ function Devices() {
                                 variant="outline"
                                 size="sm"
                                 disabled={
+                                  !canAdd ||
                                   d.status !== "online" ||
                                   ["queued", "syncing"].includes(d.sync)
                                 }
@@ -632,16 +705,22 @@ function Devices() {
             {!error && results?.length === 0 && (
               <div className="empty">
                 <Server />
-                {rows?.length ? "未找到匹配设备" : "暂无设备档案"}
+                {rows?.length ? "未找到匹配设备" : "暂无可见设备档案"}
                 {!rows?.length && (
-                  <span>先登记设备，再在 SIP 设置中配置接入密码。</span>
+                  <span>
+                    {canAdd
+                      ? "先登记设备，再在 SIP 设置中配置接入密码。"
+                      : "请联系管理员为您所在角色分配设备或通道范围。"}
+                  </span>
                 )}
-                <Button
-                  variant="outline"
-                  onClick={rows?.length ? () => search("") : open}
-                >
-                  {rows?.length ? "清空搜索" : "登记第一台设备"}
-                </Button>
+                {(rows?.length || canAdd) && (
+                  <Button
+                    variant="outline"
+                    onClick={rows?.length ? () => search("") : open}
+                  >
+                    {rows?.length ? "清空搜索" : "登记第一台设备"}
+                  </Button>
+                )}
               </div>
             )}
             <footer>共 {results?.length ?? "—"} 台设备</footer>
@@ -718,7 +797,12 @@ function App() {
   return !me ? (
     <div className="empty">正在读取平台配置…</div>
   ) : me.user ? (
-    <Devices />
+    <Devices
+      user={me.user}
+      permissions={
+        me.permissions ?? ["device:list", "live:play"]
+      }
+    />
   ) : (
     <Access setup={me.setup} />
   );

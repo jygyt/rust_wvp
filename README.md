@@ -1,6 +1,6 @@
 # Rust WVP 实施方案
 
-目标为数百路规模的视频接入与管理平台。当前开发版支持管理员初始化、登录、退出、SQLite 会话持久化、国标设备登记与搜索，以及可选的 SIP UDP/TCP 注册、心跳、注销、Catalog 目录同步、通道查询、WebRTC / WS-FLV 实时预览和云台点动。尚未实现多用户管理或 PostgreSQL 运行模式。
+目标为数百路规模的视频接入与管理平台。当前开发版支持管理员初始化、多用户与角色范围管理（同角色动作+通道范围联检）、SQLite 会话持久化、国标设备登记与搜索，以及可选的 SIP UDP/TCP 注册、心跳、注销、Catalog 目录同步、通道查询、WebRTC / WS-FLV 主子码流实时预览、单路声音开关、逐连接撤权踢流、重启孤立流 `BYE` 回收和云台点动。尚未实现 PostgreSQL 运行模式或录像回放。
 
 - [架构、容量和实施路线](docs/architecture.md)
 - [功能对照和验收清单](docs/parity.md)
@@ -58,7 +58,15 @@ cargo run --locked
 - 按设备和 SN 去重。每个设备最多 10000 个 20 位编号的目录条目。以设备上报的 SumNum 为准，累计数量相等时在事务中替换该设备目录，完整的空目录会移除旧通道。设备少报 SumNum 可能导致提前完成，需要在真机联调时核对。
 - 8 秒没有新条目或查询持续 60 秒后结束。部分结果仅更新已收到的条目，保留旧通道并标为「目录不完整」。无响应时标为「同步失败」，可手动重试。暂未实现查询事务重传和目录订阅。同步进度保存在内存中，通道保存在 SQLite 中。
 - 通道目录按设备分组，支持名称、编号搜索和前端分页。状态为最近一次目录上报值，未连接时优先显示设备未连接。ParentID 已保存，当前界面仅展示设备和通道两级。多个设备使用相同国标编号的通道时，按所属设备区分。
-- GET /api/v1/channels 使用全局设备查看权限，返回全部通道。POST /api/v1/devices/{id}/catalog 同时检查全局查看和目标设备的 device:add 权限，排队成功返回 202，未连接返回 409。沿用现有登录 Cookie 和 X-WVP 请求头。
+- GET /api/v1/devices 与 GET /api/v1/channels 按当前登录账户的 `device:list` 角色直接下推范围过滤（全局 `*`、整机 `device:{id}` 或单通道 `channel_id`）。POST /api/v1/devices/{id}/catalog 同时检查目标设备的同角色查看与 `device:add` 权限，排队成功返回 202，未连接返回 409。沿用现有登录 Cookie 和 X-WVP 请求头。
+
+## 多用户与同角色通道范围联检
+
+首次访问为内置 `admin` 设置密码，自动绑定不可删除的 `administrator` 角色（拥有 `device:list`、`device:add`、`live:play`、`ptz:control`、`sip:configure`、`user:manage` 全部动作与全局 `*` 范围）。升级存量 `data/wvp.db` 时会自动将既有管理员迁移到新 RBAC 表。
+
+- 管理端「访问权限」页支持创建自定义角色与平台用户：按角色并列配置动作权限与设备/通道范围，保存前展示权限增减与受影响账户。
+- 严格执行**同角色动作 + 通道范围联检**：同一用户拥有多个角色时，必须在**同一个角色**内同时具备请求动作和目标通道/设备范围才会放行，防止跨角色权限交叉放大（例如甲角色可控通道 A、乙角色仅可看通道 B，控制通道 B 会返回 403）。
+- 角色缩减范围、移除 `live:play`、禁用账户或点击「踢下线」（POST /api/v1/users/{username}/kick）时，服务端立即更新 Sa-Token 权限/会话，并对该账户越权或全部活跃观看租约调用 ZLM `kick_session` 实时断流，同流其他合法观看者不受影响。
 
 ## ZLMediaKit 只读检测
 
@@ -78,14 +86,14 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 
 ## 实时监控开发版
 
-先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264 的桌面浏览器为基线，静音播放。
+先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、主/子码流档位选择（默认单屏主码流、多屏子码流，子码流下发 GB/T 28181 `a=streamnumber:1`）、多画面互斥单路声音开关、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264 的桌面浏览器为基线，默认静音起播。
 
 - 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体默认使用 UDP RTP/PS；可在 data/zlm.json 中设置 `"rtp_mode": "tcp_passive"` 切换为 GB/T 28181 TCP 被动收流（`TCP/RTP/AVP` + `a=setup:passive`），或设置 `"strict_ssrc": false` 关闭 ZLM 端口的严格 SSRC 过滤以兼容非标准摄像机。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
-- 点击预览会在配置的节点申请动态端口，使用本次生成的独立流名。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，并在续租就绪时为每个观看租约签发短期单次播放票据（`?token=...`），浏览器直连 ZLM 的 `/rtp/{stream}.live.flv?token=...`。此版本不会自动修改远端节点配置。
-- POST /api/v1/live-sessions 接收 channel_id，返回 lease；GET /api/v1/live-sessions 返回当前活跃源流与观看租约，POST /api/v1/live-sessions/{channel_id}/revoke 可按 viewer ID 单独断开指定观看者而不影响同通道其他观看者（对应顶部「活跃会话」弹窗）。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，同通道复用源流，最后一个租约释放后宽限 10 秒再拆流。首次升级会为内置管理员添加 live:play。
+- 点击预览会在配置的节点申请动态端口，按 `(channel_id, profile)` 共享源流（同通道的主码流与子码流各自独立建流与复用）。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，并在续租就绪时为每个观看租约签发短期单次播放票据（`?token=...`），浏览器直连 ZLM 的 `/rtp/{stream}.live.flv?token=...`。此版本不会自动修改远端节点配置。
+- POST /api/v1/live-sessions 接收 `channel_id` 与可选 `profile`（`"main"` 或 `"sub"`，默认 `"main"`），返回 `lease`；GET /api/v1/live-sessions 按调用者权限返回活跃源流与观看租约，POST /api/v1/live-sessions/{channel_id}/revoke 可按 viewer ID 单独断开指定观看者而不影响同通道其他观看者（对应顶部「活跃会话」弹窗）。POST /api/v1/live-sessions/{channel_id}/renew 和 /stop 都以 JSON 提交 lease。前端在建流期轮询，就绪后约 8 秒续租一次。每个租约绑定登录会话，40 秒失效，最后一个租约释放后宽限 10 秒再拆流。
 - 活跃 SIP Dialog 关键元组持久化保存在 SQLite 的 `active_dialogs` 表中；控制服务异常退出并重启后，启动阶段（以及首次通过「SIP 设置」启动监听时）会自动扫描遗留的 `wvp_` 命名空间记录，向设备发送合法 `BYE`（UDP 支持短时重传）并调用 ZLM `closeRtpServer` 回收端口。
-- 限制：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；未部署 ZLM Hook 时浏览器仍可直连播放，但知道 URL 的其他客户端可能在源流存续期间访问视频。HLS 回退、音频播放、多用户管理与 PostgreSQL 尚未实现。
-- 验证：`cargo test --locked live::tests` 和 `cargo test --locked tests::hook_play_auth_and_session_revoke_routes` 在回环地址模拟 SIP 与 ZLM 管理/回调接口，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC、双浏览器观看撤权与重启后的端口和对话回收。
+- 限制：逐连接播放鉴权与即时踢流需要启用下方 ZLM Hook（`on_play` / `on_flow_report`）；未部署 ZLM Hook 时浏览器仍可直连播放，但知道 URL 的其他客户端可能在源流存续期间访问视频。WS-FLV 音频播放需要摄像机或 ZLM 输出浏览器兼容的 AAC 音轨（WebRTC 原生支持 G.711A/Opus）。HLS 回退、录像回放与 PostgreSQL 尚未实现。
+- 验证：`cargo test --locked` 在回环地址覆盖 SIP、ZLM 管理与回调接口、同角色防越权联检、主子码流隔离及崩溃恢复，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC/子码流兼容性、双浏览器观看撤权与重启后的端口和对话回收。
 
 ## 低延迟播放与云台
 

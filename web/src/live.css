@@ -153,6 +153,11 @@
 .tile-name button:hover {
   background: #263b58;
 }
+.tile-name button[aria-pressed="true"] {
+  background: #1d4ed8;
+  color: white;
+  border-radius: 4px;
+}
 @media (max-width: 850px) {
   .live-body {
     flex-direction: column;

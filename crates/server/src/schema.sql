@@ -43,3 +43,66 @@ SELECT 'admin','administrator',action,'*' FROM (SELECT 'ptz:control' AS action U
 WHERE EXISTS(SELECT 1 FROM admins) AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='controls-v1');
 INSERT OR IGNORE INTO applied_changes VALUES('controls-v1');
 COMMIT;
+CREATE TABLE IF NOT EXISTS users(
+  username TEXT PRIMARY KEY,
+  hash TEXT NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS roles(
+  name TEXT PRIMARY KEY,
+  description TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS user_roles(
+  username TEXT NOT NULL,
+  role TEXT NOT NULL,
+  PRIMARY KEY(username,role)
+);
+CREATE TABLE IF NOT EXISTS role_permissions(
+  role TEXT NOT NULL,
+  action TEXT NOT NULL,
+  PRIMARY KEY(role,action)
+);
+CREATE TABLE IF NOT EXISTS role_channel_scopes(
+  role TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  PRIMARY KEY(role,scope)
+);
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO users(username,hash,disabled)
+SELECT 'admin',hash,0 FROM admins WHERE id=1
+AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO roles(name,description)
+SELECT 'administrator','内置系统管理员' WHERE EXISTS(SELECT 1 FROM users WHERE username='admin')
+AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO user_roles(username,role)
+SELECT 'admin','administrator' WHERE EXISTS(SELECT 1 FROM users WHERE username='admin')
+AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO role_permissions(role,action)
+SELECT 'administrator',action FROM (
+  SELECT 'device:list' AS action
+  UNION ALL SELECT 'device:add'
+  UNION ALL SELECT 'live:play'
+  UNION ALL SELECT 'ptz:control'
+  UNION ALL SELECT 'sip:configure'
+  UNION ALL SELECT 'user:manage'
+)
+WHERE EXISTS(SELECT 1 FROM users WHERE username='admin')
+AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO role_channel_scopes(role,scope)
+SELECT 'administrator','*' WHERE EXISTS(SELECT 1 FROM users WHERE username='admin')
+AND NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO roles(name,description)
+SELECT DISTINCT role,'' FROM grants
+WHERE NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO user_roles(username,role)
+SELECT DISTINCT account,role FROM grants
+WHERE NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO role_permissions(role,action)
+SELECT DISTINCT role,action FROM grants
+WHERE NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO role_channel_scopes(role,scope)
+SELECT DISTINCT role,scope FROM grants
+WHERE NOT EXISTS(SELECT 1 FROM applied_changes WHERE name='rbac-v1');
+INSERT OR IGNORE INTO applied_changes VALUES('rbac-v1');
+COMMIT;

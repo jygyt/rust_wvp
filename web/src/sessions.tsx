@@ -12,6 +12,7 @@ type ViewerInfo = {
 };
 type LiveGroup = {
   channel_id: string;
+  profile?: string;
   stream: string;
   phase: string;
   viewers: ViewerInfo[];
@@ -156,8 +157,21 @@ export function LiveSessions({ channels }: { channels: Channel[] }) {
             </thead>
             <tbody>
               {rows.map(({ group, viewer }) => (
-                <tr key={group.channel_id + ":" + viewer.id}>
-                  <td>{names.get(group.channel_id) ?? group.channel_id}</td>
+                <tr
+                  key={
+                    group.channel_id +
+                    ":" +
+                    (group.profile ?? "main") +
+                    ":" +
+                    viewer.id
+                  }
+                >
+                  <td>
+                    {names.get(group.channel_id) ?? group.channel_id}
+                    <span className="session-tag">
+                      {group.profile === "sub" ? "子流" : "主流"}
+                    </span>
+                  </td>
                   <td>
                     {viewer.account}
                     {viewer.current && (
