@@ -105,6 +105,7 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 - `POST /api/v1/channels/{id}/records/query`：下发 GB/T 28181 `RecordInfo` 查询并按 `(device_id, SN)` 合并分批响应（支持跨日、空片段、`SumNum` 去重与 8 秒静默超时部分返回）。
 - `POST /api/v1/channels/{id}/playback/start`、`/renew`、`/control`、`/stop`：独立 `Playback` 会话（`1` 开头 10 位 SSRC、`s=Playback`、`t=start end`），持久化至 `active_dialogs`（`session_kind='playback'`）；通过 SIP `INFO` 发送 `MANSRTSP/1.0` `PAUSE` / `PLAY` / `Scale`（0.5x–4.0x）/ `Range: npt=...-` 流控指令，结束时发送 `BYE` 并调用 ZLM `closeRtpServer`。
 - `POST /api/v1/channels/{id}/downloads`、`GET /api/v1/downloads`、`POST /api/v1/downloads/{task_id}/cancel`：独立 `Download` 会话（`s=Download`、`a=downloadspeed:{speed}`），任务状态落库至 `download_tasks`，取消即发送 `BYE` 并回收 RTP 端口。
+- **云端录像计划、MP4 索引与分级清理**：管理端「录像回放」页支持在「设备录像 / 云端录像 / 录像计划」间切换。后端维护 `record_plans` 与 `cloud_records` 表，定时（及 `POST /api/v1/record-plans/reconcile`）调度 ZLM `startRecord` / `stopRecord` 并将录制通道计入源流引用保活防止无人观看误拆流；通过 `/hooks/zlm/on_record_mp4` 回调自动入库 MP4 索引，按通道保留天数、通道空间上限与全局高水位执行非阻塞过期文件清理并在「运行概览」上报磁盘告警；`GET /api/v1/cloud-records/{id}/file` 提供 HTTP Range `206` 点播与 `?download=1` 下载，严格遵循同角色 `live:play` 通道范围联检并限制访问目录防止路径穿越。
 - 验证：`cargo test --locked` 在回环地址覆盖 SIP、ZLM 管理与回调接口、同角色防越权联检、主子码流隔离及崩溃恢复，无需访问真实设备。真机验收应另行确认首帧、跨网 RTP、摄像机 SSRC/子码流兼容性、双浏览器观看撤权与重启后的端口和对话回收。
 
 ## 低延迟播放与云台

@@ -307,6 +307,34 @@ impl Media {
         .await
         .is_some()
     }
+    pub async fn start_record(&self, stream: &str, max_second: u32) -> bool {
+        let secs = max_second.clamp(10, 3600).to_string();
+        self.call(
+            "startRecord",
+            &[
+                ("type", "1"),
+                ("vhost", "__defaultVhost__"),
+                ("app", "rtp"),
+                ("stream", stream),
+                ("max_second", &secs),
+            ],
+        )
+        .await
+        .is_some()
+    }
+    pub async fn stop_record(&self, stream: &str) -> bool {
+        self.call(
+            "stopRecord",
+            &[
+                ("type", "1"),
+                ("vhost", "__defaultVhost__"),
+                ("app", "rtp"),
+                ("stream", stream),
+            ],
+        )
+        .await
+        .is_some()
+    }
     async fn negotiate_typed(
         &self,
         stream: &str,
@@ -593,6 +621,36 @@ mod tests {
         let (m2, f2) = rx.recv().await.unwrap();
         assert_eq!(m2, "stopSendRtp");
         assert!(f2.contains("stream=wvp_talk_1"), "{f2}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn t07_start_and_stop_mp4_record_calls_zlm() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = Router::new().route(
+            "/index/api/{method}",
+            post(
+                move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send((method.clone(), body)).await.unwrap();
+                        Json(json!({"code":0,"result":true}))
+                    }
+                },
+            ),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr);
+        assert!(node.start_record("wvp_rec_1", 300).await);
+        let (m1, f1) = rx.recv().await.unwrap();
+        assert_eq!(m1, "startRecord");
+        assert!(f1.contains("type=1") && f1.contains("stream=wvp_rec_1"), "{f1}");
+        assert!(node.stop_record("wvp_rec_1").await);
+        let (m2, f2) = rx.recv().await.unwrap();
+        assert_eq!(m2, "stopRecord");
+        assert!(f2.contains("type=1") && f2.contains("stream=wvp_rec_1"), "{f2}");
         task.abort();
     }
 }

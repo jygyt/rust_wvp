@@ -1,5 +1,6 @@
 mod audit;
 mod auth;
+mod cloud_record;
 mod hook;
 mod live;
 mod record;
@@ -30,6 +31,7 @@ struct App {
     presence: sip::Shared,
     live: live::Pool,
     record: record::RecordPool,
+    cloud_record: cloud_record::CloudRecordPool,
     talk: talk::TalkPool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
@@ -100,6 +102,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live: Default::default(),
         record: Default::default(),
+        cloud_record: Default::default(),
         talk: Default::default(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
@@ -692,6 +695,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         Vec::new()
     };
 
+    let storage = a.cloud_record.storage_summary(&a.db).await;
     Ok(Json(json!({
         "devices": {
             "total": devices.len(),
@@ -711,6 +715,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         "shares": {
             "active": active_shares,
         },
+        "storage": storage,
         "sip": {
             "running": sip_info.is_some(),
             "listen": sip_info.as_ref().map(|(l, _)| l),
@@ -804,6 +809,24 @@ fn router(a: App) -> Router {
             "/api/v1/downloads/{id}/cancel",
             post(record::download_cancel),
         )
+        .route("/api/v1/record-plans", get(cloud_record::list_plans))
+        .route(
+            "/api/v1/channels/{id}/record-plan",
+            post(cloud_record::save_plan),
+        )
+        .route(
+            "/api/v1/record-plans/reconcile",
+            post(cloud_record::reconcile),
+        )
+        .route("/api/v1/cloud-records", get(cloud_record::list_records))
+        .route(
+            "/api/v1/cloud-records/storage",
+            get(cloud_record::storage),
+        )
+        .route(
+            "/api/v1/cloud-records/{id}/file",
+            get(cloud_record::serve_file),
+        )
         .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
@@ -840,6 +863,7 @@ fn router(a: App) -> Router {
         .route("/hooks/zlm/on_flow_report", post(hook::flow_report))
         .route("/hooks/zlm/on_stream_none_reader", post(hook::none_reader))
         .route("/hooks/zlm/on_publish", post(hook::publish))
+        .route("/hooks/zlm/on_record_mp4", post(hook::record_mp4))
         .with_state(a)
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))
 }
@@ -868,6 +892,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let n = live.recover(db, presence, media).await;
             if n > 0 {
                 eprintln!("Recovered {n} orphaned live dialog(s)");
+            }
+        }
+    });
+    tokio::spawn({
+        let cloud = app.cloud_record.clone();
+        let db = app.db.clone();
+        let live = app.live.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = cloud.reconcile_and_cleanup(&db, &live).await;
             }
         }
     });

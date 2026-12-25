@@ -106,6 +106,7 @@ struct Source {
     phase: &'static str,
     url: Option<String>,
     viewers: HashMap<String, Viewer>,
+    pinned: HashSet<String>,
     empty_since: Option<Instant>,
 }
 #[derive(Default, Clone)]
@@ -185,6 +186,42 @@ async fn delete_dialog(db: &SqlitePool, call_id: &str) {
 }
 
 impl Pool {
+    pub async fn pin_source(
+        &self,
+        channel: &str,
+        profile: Profile,
+        reason: &str,
+    ) -> Option<String> {
+        let mut all = self.0.lock().await;
+        let src = all.get_mut(&(channel.to_owned(), profile))?;
+        if !matches!(src.phase, "starting" | "ready") {
+            return None;
+        }
+        src.pinned.insert(reason.to_owned());
+        src.empty_since = None;
+        Some(src.stream.clone())
+    }
+    pub async fn unpin_source(&self, channel: &str, profile: Profile, reason: &str) {
+        if let Some(src) = self.0.lock().await.get_mut(&(channel.to_owned(), profile)) {
+            src.pinned.remove(reason);
+        }
+    }
+    pub async fn channel_for_stream(&self, stream: &str) -> Option<String> {
+        self.0
+            .lock()
+            .await
+            .iter()
+            .find(|(_, s)| s.stream == stream)
+            .map(|((ch, _), _)| ch.clone())
+    }
+    #[cfg(test)]
+    pub async fn is_pinned_for_test(&self, channel: &str, profile: Profile) -> bool {
+        self.0
+            .lock()
+            .await
+            .get(&(channel.to_owned(), profile))
+            .is_some_and(|s| !s.pinned.is_empty())
+    }
     pub async fn notify(&self, stream: &str, online: bool) {
         if let Some(s) = self
             .0
@@ -535,6 +572,7 @@ impl Pool {
                     phase: "starting",
                     url: None,
                     viewers: HashMap::new(),
+                    pinned: HashSet::new(),
                     empty_since: None,
                 },
             );
@@ -587,8 +625,11 @@ impl Pool {
             {
                 expired.push((media, sessions));
             }
-            if !s.viewers.is_empty()
-                || now.duration_since(*s.empty_since.get_or_insert(now)) < Duration::from_secs(10)
+            if !s.viewers.is_empty() || !s.pinned.is_empty() {
+                s.empty_since = None;
+                false
+            } else if now.duration_since(*s.empty_since.get_or_insert(now))
+                < Duration::from_secs(10)
             {
                 false
             } else {

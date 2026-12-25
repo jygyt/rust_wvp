@@ -59,6 +59,22 @@ pub struct PublishEvent {
     #[serde(default)]
     params: String,
 }
+#[derive(Deserialize)]
+pub struct RecordMp4Event {
+    #[serde(rename = "mediaServerId")]
+    node: String,
+    app: String,
+    stream: String,
+    vhost: String,
+    file_name: String,
+    file_path: String,
+    #[serde(default)]
+    file_size: i64,
+    #[serde(default)]
+    start_time: i64,
+    #[serde(default)]
+    time_len: i64,
+}
 fn accepts(h: &HeaderMap, key: &str, node: &str, actual: &str) -> bool {
     key.len() >= 32
         && !node.is_empty()
@@ -165,6 +181,30 @@ pub async fn publish(
         } else {
             Json(json!({"code":401,"msg":"unauthorized"}))
         });
+    }
+    Ok(Json(json!({"code":0,"msg":"success"})))
+}
+pub async fn record_mp4(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(event): Json<RecordMp4Event>,
+) -> Result<Json<Value>, Code> {
+    verify(&a, &h, &event.node)?;
+    if managed(&event.app, &event.vhost, &event.stream) {
+        a.cloud_record
+            .ingest_mp4(
+                &a.db,
+                &a.live,
+                crate::cloud_record::Mp4File {
+                    stream: &event.stream,
+                    file_name: &event.file_name,
+                    file_path: &event.file_path,
+                    file_size: event.file_size,
+                    start_time: event.start_time,
+                    duration: event.time_len,
+                },
+            )
+            .await;
     }
     Ok(Json(json!({"code":0,"msg":"success"})))
 }

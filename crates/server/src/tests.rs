@@ -2137,3 +2137,287 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
     sip_task.abort();
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("records");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    let url = format!("sqlite://{}/t07.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "r".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-t07".into()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_addr = listener.local_addr().unwrap();
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel(16);
+    let mock_zlm = Router::new().route(
+        "/index/api/{method}",
+        post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+            let zlm_tx = zlm_tx.clone();
+            async move {
+                zlm_tx.send((method.clone(), body)).await.unwrap();
+                Json(json!({"code":0,"result":true}))
+            }
+        }),
+    );
+    let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+    let media = zlm::Media::local(zlm_addr);
+    a.cloud_record
+        .configure_for_test(rec_dir.clone(), 120, media.clone())
+        .await;
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
+
+    assert_eq!(
+        call(
+            &a,
+            "devices",
+            &admin,
+            Some(json!({"id":"34020000001320000001","name":"仓库NVR"}))
+        )
+        .await
+        .status(),
+        201
+    );
+    sqlx::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-a','34020000001320000001','34020000001320000011','一楼','root','ON',1),('ch-b','34020000001320000001','34020000001320000012','二楼','root','ON',1)",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
+
+    // Seed an active stream on ch-a and create a recording plan covering 00:00..23:59.
+    let (_lease, stream) = a
+        .live
+        .seed_ready_for_test("ch-a", &admin_tok, "admin", media.clone())
+        .await;
+    assert_eq!(
+        call(
+            &a,
+            "channels/ch-a/record-plan",
+            &admin,
+            Some(json!({
+                "enabled": true,
+                "profile": "main",
+                "window_start": "00:00",
+                "window_end": "23:59",
+                "retention_days": 7,
+                "max_bytes": 1000
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // Reconcile plans: must start ZLM record AND pin source so removing all viewers won't close it!
+    let rec_res = call(&a, "record-plans/reconcile", &admin, Some(json!({}))).await;
+    assert_eq!(rec_res.status(), 200);
+    let (m, form) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m, "startRecord");
+    assert!(form.contains(&stream), "{form}");
+
+    // Even after admin logs out of viewing, pinned recording source must NOT go idle/closing.
+    a.live.logout(&admin_tok).await;
+    assert!(a.live.is_pinned_for_test("ch-a", live::Profile::Main).await);
+
+    // Create two MP4 files on disk: one expired (old) + one recent (large, triggers watermark).
+    let old_file = rec_dir.join("old.mp4");
+    let new_file = rec_dir.join("new.mp4");
+    std::fs::write(&old_file, vec![b'O'; 80]).unwrap();
+    std::fs::write(&new_file, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let send_mp4_hook = |fname: &str, fpath: &std::path::Path, fsize: usize, start: i64| {
+        let app = a.clone();
+        let key = hook_key.clone();
+        let st = stream.clone();
+        let fname = fname.to_owned();
+        let fpath = fpath.to_string_lossy().into_owned();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/hooks/zlm/on_record_mp4")
+                .header("content-type", "application/json")
+                .header("x-wvp-hook", key)
+                .body(Body::from(
+                    json!({
+                        "mediaServerId": "node-t07",
+                        "app": "rtp",
+                        "vhost": "__defaultVhost__",
+                        "stream": st,
+                        "file_name": fname,
+                        "file_path": fpath,
+                        "file_size": fsize,
+                        "start_time": start,
+                        "time_len": 60
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            router(app).oneshot(req).await.unwrap()
+        }
+    };
+
+    assert_eq!(
+        send_mp4_hook("old.mp4", &old_file, 80, now_sec - 10 * 86_400)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        send_mp4_hook("new.mp4", &new_file, 72, now_sec - 120)
+            .await
+            .status(),
+        200
+    );
+
+    // List cloud records -> both indexed initially, storage reports high watermark alert (152 > 120).
+    let st_res = call(&a, "cloud-records/storage", &admin, None).await;
+    assert_eq!(st_res.status(), 200);
+    let st_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(st_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_json["alert"], true);
+    assert_eq!(st_json["total_bytes"], 152);
+
+    // Trigger reconcile/cleanup: expired old.mp4 (10 days > 7 days retention) must be evicted from DB and disk.
+    let clean_res = call(&a, "record-plans/reconcile", &admin, Some(json!({}))).await;
+    assert_eq!(clean_res.status(), 200);
+    let clean_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(clean_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(clean_json["deleted"].as_u64().unwrap() >= 1, "{clean_json}");
+    assert!(!old_file.exists(), "expired file must be deleted from disk");
+    assert!(new_file.exists(), "fresh file within watermark must remain");
+
+    // Fetch remaining record ID and verify HTTP Range 206 partial content.
+    let list_res = call(&a, "cloud-records?channel_id=ch-a", &admin, None).await;
+    assert_eq!(list_res.status(), 200);
+    let list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let rec_id = list[0]["id"].as_str().unwrap().to_owned();
+
+    let range_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/cloud-records/{rec_id}/file"))
+        .header("host", "127.0.0.1:18080")
+        .header("cookie", &admin)
+        .header("range", "bytes=0-9")
+        .body(Body::empty())
+        .unwrap();
+    let range_res = router(a.clone()).oneshot(range_req).await.unwrap();
+    assert_eq!(range_res.status(), 206);
+    assert_eq!(
+        range_res.headers()["content-range"].to_str().unwrap(),
+        "bytes 0-9/72"
+    );
+    let slice = axum::body::to_bytes(range_res.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&slice[..], b"0123456789");
+
+    // Restricted user allowed ONLY on ch-b must get 403 when attempting to play ch-a's MP4!
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({"name":"floor2","description":"二楼看护","actions":["device:list","live:play"],"scopes":["ch-b"]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"guard2","password":"Guard2-strong-pass-123","roles":["floor2"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let g_login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"guard2","password":"Guard2-strong-pass-123"})),
+    )
+    .await;
+    let guard2 = g_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        call(&a, &format!("cloud-records/{rec_id}/file"), &guard2, None)
+            .await
+            .status(),
+        403
+    );
+
+    // Disabling the plan calls stopRecord and unpins source.
+    assert_eq!(
+        call(
+            &a,
+            "channels/ch-a/record-plan",
+            &admin,
+            Some(json!({"enabled":false,"profile":"main","window_start":"00:00","window_end":"23:59","retention_days":7,"max_bytes":1000})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(&a, "record-plans/reconcile", &admin, Some(json!({})))
+            .await
+            .status(),
+        200
+    );
+    let (m2, _) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m2, "stopRecord");
+    assert!(!a.live.is_pinned_for_test("ch-a", live::Profile::Main).await);
+
+    zlm_srv.abort();
+}

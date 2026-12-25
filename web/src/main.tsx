@@ -733,7 +733,11 @@ function Devices({
             channels={channels}
           />
         ) : tab === "records" && canPlay ? (
-          <Records devices={rows ?? []} channels={channels} />
+          <Records
+            devices={rows ?? []}
+            channels={channels}
+            canManagePlans={canAdd}
+          />
         ) : tab === "live" && canPlay ? (
           <>
             {error && (

@@ -1,0 +1,689 @@
+//! Cloud MP4 recording plans, ZLM on_record_mp4 indexing, disk watermark alerting, tiered cleanup, and Range serving.
+use crate::{App, Code, audit, auth, internal, live::Profile, zlm::Media};
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, Response, header},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
+use std::{
+    collections::HashMap,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Mutex;
+
+const DEFAULT_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default soft watermark
+
+struct Inner {
+    record_root: PathBuf,
+    watermark_bytes: u64,
+    active: HashMap<String, (String, Profile)>,
+    last_cleanup: Option<i64>,
+    #[cfg(test)]
+    media_override: Option<Media>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            record_root: PathBuf::from("data/records"),
+            watermark_bytes: DEFAULT_WATERMARK_BYTES,
+            active: HashMap::new(),
+            last_cleanup: None,
+            #[cfg(test)]
+            media_override: None,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct CloudRecordPool(Arc<Mutex<Inner>>);
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_hhmm(raw: &str) -> Option<u16> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let h: u16 = h.parse().ok()?;
+    let m: u16 = m.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+fn current_utc_hhmm() -> u16 {
+    let sod = (now_epoch().rem_euclid(86_400)) as u16;
+    sod / 60
+}
+
+pub fn in_window(now_hhmm: u16, start: &str, end: &str) -> bool {
+    let Some(s) = parse_hhmm(start) else {
+        return false;
+    };
+    let Some(e) = parse_hhmm(end) else {
+        return false;
+    };
+    if s <= e {
+        now_hhmm >= s && now_hhmm <= e
+    } else {
+        now_hhmm >= s || now_hhmm <= e
+    }
+}
+
+fn parse_profile(s: &str) -> Profile {
+    if s == "sub" {
+        Profile::Sub
+    } else {
+        Profile::Main
+    }
+}
+
+fn pin_reason(channel_id: &str) -> String {
+    format!("record:{channel_id}")
+}
+
+fn path_within(root: &FsPath, candidate: &FsPath) -> Option<PathBuf> {
+    let root_canon = std::fs::canonicalize(root).ok()?;
+    let cand_canon = std::fs::canonicalize(candidate).ok()?;
+    if cand_canon.starts_with(&root_canon) {
+        Some(cand_canon)
+    } else {
+        None
+    }
+}
+
+fn parse_range_header(raw: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s, e) = first.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if s.is_empty() {
+        let suffix: u64 = e.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: u64 = s.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if e.is_empty() {
+            total - 1
+        } else {
+            e.parse::<u64>().ok()?.min(total - 1)
+        };
+        (start <= end).then_some((start, end))
+    }
+}
+
+pub struct Mp4File<'a> {
+    pub stream: &'a str,
+    pub file_name: &'a str,
+    pub file_path: &'a str,
+    pub file_size: i64,
+    pub start_time: i64,
+    pub duration: i64,
+}
+
+impl CloudRecordPool {
+    #[cfg(test)]
+    pub async fn configure_for_test(
+        &self,
+        record_root: PathBuf,
+        watermark_bytes: u64,
+        media: Media,
+    ) {
+        let mut inner = self.0.lock().await;
+        inner.record_root = record_root;
+        inner.watermark_bytes = watermark_bytes;
+        inner.media_override = Some(media);
+    }
+
+    async fn resolve_media(&self) -> Option<Media> {
+        #[cfg(test)]
+        {
+            if let Some(m) = self.0.lock().await.media_override.clone() {
+                return Some(m);
+            }
+        }
+        Media::load().await
+    }
+
+    pub async fn ingest_mp4(
+        &self,
+        db: &SqlitePool,
+        live: &crate::live::Pool,
+        file: Mp4File<'_>,
+    ) -> bool {
+        let mut channel_id = live.channel_for_stream(file.stream).await;
+        if channel_id.is_none() {
+            let inner = self.0.lock().await;
+            channel_id = inner
+                .active
+                .iter()
+                .find(|(_, (st, _))| st == file.stream)
+                .map(|(ch, _)| ch.clone());
+        }
+        if channel_id.is_none() {
+            channel_id = sqlx::query_scalar::<_, String>(
+                "SELECT channel_id FROM active_dialogs WHERE stream_id=? LIMIT 1",
+            )
+            .bind(file.stream)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+        }
+        let Some(channel_id) = channel_id else {
+            return false;
+        };
+        let id = format!("{:016x}", rand::random::<u64>());
+        sqlx::query(
+            "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,?,'local') ON CONFLICT(stream_id,file_name) DO UPDATE SET file_path=excluded.file_path,file_size=excluded.file_size,duration=excluded.duration",
+        )
+        .bind(id)
+        .bind(channel_id)
+        .bind(file.stream)
+        .bind(file.file_name)
+        .bind(file.file_path)
+        .bind(file.file_size.max(0))
+        .bind(file.start_time)
+        .bind(file.duration.max(0))
+        .execute(db)
+        .await
+        .is_ok()
+    }
+
+    pub async fn storage_summary(&self, db: &SqlitePool) -> Value {
+        let (watermark, last_cleanup) = {
+            let inner = self.0.lock().await;
+            (inner.watermark_bytes, inner.last_cleanup)
+        };
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(file_size),0) AS total, COUNT(*) AS cnt FROM cloud_records WHERE storage_kind='local'",
+        )
+        .fetch_one(db)
+        .await;
+        let (total_bytes, count) = match row {
+            Ok(r) => (
+                r.get::<i64, _>("total").max(0) as u64,
+                r.get::<i64, _>("cnt").max(0) as u64,
+            ),
+            Err(_) => (0, 0),
+        };
+        let usage_percent = if watermark == 0 {
+            0.0
+        } else {
+            ((total_bytes as f64 / watermark as f64) * 100.0).min(100.0)
+        };
+        let alert = watermark > 0 && total_bytes >= watermark;
+        json!({
+            "total_bytes": total_bytes,
+            "watermark_bytes": watermark,
+            "usage_percent": (usage_percent * 10.0).round() / 10.0,
+            "alert": alert,
+            "record_count": count,
+            "last_cleanup": last_cleanup,
+        })
+    }
+
+    pub async fn reconcile_and_cleanup(
+        &self,
+        db: &SqlitePool,
+        live: &crate::live::Pool,
+    ) -> Value {
+        let now_hhmm = current_utc_hhmm();
+        let now = now_epoch();
+        let media = self.resolve_media().await;
+
+        let plans = sqlx::query(
+            "SELECT channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes FROM record_plans",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+
+        let mut started = 0u64;
+        let mut stopped = 0u64;
+
+        for row in &plans {
+            let ch: String = row.get("channel_id");
+            let enabled = row.get::<i64, _>("enabled") != 0;
+            let profile = parse_profile(&row.get::<String, _>("profile"));
+            let w_start: String = row.get("window_start");
+            let w_end: String = row.get("window_end");
+            let should_record = enabled && in_window(now_hhmm, &w_start, &w_end);
+            let current = self.0.lock().await.active.get(&ch).cloned();
+
+            if should_record {
+                if current.is_none()
+                    && let Some(ref m) = media
+                    && let Some(stream) = live.pin_source(&ch, profile, &pin_reason(&ch)).await
+                {
+                    if m.start_record(&stream, 600).await {
+                        self.0.lock().await.active.insert(ch.clone(), (stream, profile));
+                        let _ = sqlx::query(
+                            "UPDATE record_plans SET recording=1,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+                        )
+                        .bind(&ch)
+                        .execute(db)
+                        .await;
+                        started += 1;
+                    } else {
+                        live.unpin_source(&ch, profile, &pin_reason(&ch)).await;
+                    }
+                }
+            } else if let Some((stream, prof)) = current {
+                if let Some(ref m) = media {
+                    let _ = m.stop_record(&stream).await;
+                }
+                live.unpin_source(&ch, prof, &pin_reason(&ch)).await;
+                self.0.lock().await.active.remove(&ch);
+                let _ = sqlx::query(
+                    "UPDATE record_plans SET recording=0,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+                )
+                .bind(&ch)
+                .execute(db)
+                .await;
+                stopped += 1;
+            }
+        }
+
+        // Tiered non-blocking cleanup: (1) per-channel retention_days, (2) per-channel max_bytes, (3) global high watermark.
+        let (root, watermark) = {
+            let inner = self.0.lock().await;
+            (inner.record_root.clone(), inner.watermark_bytes)
+        };
+        let mut to_delete: Vec<(String, String)> = Vec::new();
+
+        for row in &plans {
+            let ch: String = row.get("channel_id");
+            let retention_days = row.get::<i64, _>("retention_days").max(1);
+            let max_bytes = row.get::<i64, _>("max_bytes").max(0);
+            let cutoff = now.saturating_sub(retention_days * 86_400);
+
+            if let Ok(expired) = sqlx::query(
+                "SELECT id,file_path FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND (start_time + duration) < ?",
+            )
+            .bind(&ch)
+            .bind(cutoff)
+            .fetch_all(db)
+            .await
+            {
+                for r in expired {
+                    to_delete.push((r.get("id"), r.get("file_path")));
+                }
+            }
+
+            if max_bytes > 0
+                && let Ok(all_ch) = sqlx::query(
+                    "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' ORDER BY start_time ASC",
+                )
+                .bind(&ch)
+                .fetch_all(db)
+                .await
+            {
+                let mut sum: i64 = all_ch.iter().map(|r| r.get::<i64, _>("file_size")).sum();
+                for r in all_ch {
+                    if sum <= max_bytes {
+                        break;
+                    }
+                    let id: String = r.get("id");
+                    if !to_delete.iter().any(|(d, _)| d == &id) {
+                        sum -= r.get::<i64, _>("file_size");
+                        to_delete.push((id, r.get("file_path")));
+                    }
+                }
+            }
+        }
+
+        let mut deleted = 0u64;
+        for (id, fpath) in to_delete {
+            if let Some(safe) = path_within(&root, FsPath::new(&fpath)) {
+                let _ = tokio::fs::remove_file(safe).await;
+            }
+            if sqlx::query("DELETE FROM cloud_records WHERE id=?")
+                .bind(&id)
+                .execute(db)
+                .await
+                .is_ok_and(|r| r.rows_affected() > 0)
+            {
+                deleted += 1;
+            }
+        }
+
+        // Step 3: Global watermark eviction down to 85% target if still above high watermark.
+        let mut total_bytes: u64 = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(SUM(file_size),0) FROM cloud_records WHERE storage_kind='local'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap_or(0)
+        .max(0) as u64;
+        let high_watermark_hit = watermark > 0 && total_bytes >= watermark;
+        if high_watermark_hit {
+            let target = (watermark as f64 * 0.85) as u64;
+            if let Ok(oldest) = sqlx::query(
+                "SELECT id,file_path,file_size FROM cloud_records WHERE storage_kind='local' ORDER BY start_time ASC LIMIT 200",
+            )
+            .fetch_all(db)
+            .await
+            {
+                for r in oldest {
+                    if total_bytes <= target {
+                        break;
+                    }
+                    let id: String = r.get("id");
+                    let fpath: String = r.get("file_path");
+                    let sz = r.get::<i64, _>("file_size").max(0) as u64;
+                    if let Some(safe) = path_within(&root, FsPath::new(&fpath)) {
+                        let _ = tokio::fs::remove_file(safe).await;
+                    }
+                    if sqlx::query("DELETE FROM cloud_records WHERE id=?")
+                        .bind(&id)
+                        .execute(db)
+                        .await
+                        .is_ok_and(|res| res.rows_affected() > 0)
+                    {
+                        total_bytes = total_bytes.saturating_sub(sz);
+                        deleted += 1;
+                    }
+                }
+            }
+        }
+
+        self.0.lock().await.last_cleanup = Some(now);
+        if deleted > 0 {
+            audit::record(
+                db,
+                "system",
+                "record.cleanup",
+                "cloud_records",
+                &format!("deleted={deleted} remaining_bytes={total_bytes}"),
+            )
+            .await;
+        }
+
+        json!({
+            "started": started,
+            "stopped": stopped,
+            "deleted": deleted,
+            "disk_alert": watermark > 0 && total_bytes >= watermark,
+            "total_bytes": total_bytes,
+            "watermark_bytes": watermark,
+        })
+    }
+}
+
+pub async fn list_plans(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let (all_ch, allowed) =
+        auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+    let rows = sqlx::query(
+        "SELECT p.channel_id,c.name AS channel_name,p.enabled,p.profile,p.window_start,p.window_end,p.retention_days,p.max_bytes,p.recording,p.updated FROM record_plans p LEFT JOIN channels c ON c.channel_id=p.channel_id ORDER BY p.channel_id",
+    )
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let ch: String = r.get("channel_id");
+        if !(all_ch || allowed.contains(&ch)) {
+            continue;
+        }
+        out.push(json!({
+            "channel_id": ch,
+            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
+            "enabled": r.get::<i64, _>("enabled") != 0,
+            "profile": r.get::<String, _>("profile"),
+            "window_start": r.get::<String, _>("window_start"),
+            "window_end": r.get::<String, _>("window_end"),
+            "retention_days": r.get::<i64, _>("retention_days"),
+            "max_bytes": r.get::<i64, _>("max_bytes"),
+            "recording": r.get::<i64, _>("recording") != 0,
+            "updated": r.get::<String, _>("updated"),
+        }));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+#[derive(Deserialize)]
+pub struct SavePlanInput {
+    enabled: bool,
+    #[serde(default)]
+    profile: Profile,
+    #[serde(default = "default_start")]
+    window_start: String,
+    #[serde(default = "default_end")]
+    window_end: String,
+    #[serde(default = "default_retention")]
+    retention_days: i64,
+    #[serde(default)]
+    max_bytes: i64,
+}
+fn default_start() -> String {
+    "00:00".into()
+}
+fn default_end() -> String {
+    "23:59".into()
+}
+fn default_retention() -> i64 {
+    7
+}
+
+pub async fn save_plan(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(p): Json<SavePlanInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", &channel_id).await?;
+    if parse_hhmm(&p.window_start).is_none()
+        || parse_hhmm(&p.window_end).is_none()
+        || !(1..=3650).contains(&p.retention_days)
+        || p.max_bytes < 0
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+            .bind(&channel_id)
+            .fetch_one(&a.db)
+            .await
+            .map_err(internal)?;
+    if !exists {
+        return Err(Code::NOT_FOUND);
+    }
+    sqlx::query(
+        "INSERT INTO record_plans(channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes) VALUES(?,?,?,?,?,?,?) ON CONFLICT(channel_id) DO UPDATE SET enabled=excluded.enabled,profile=excluded.profile,window_start=excluded.window_start,window_end=excluded.window_end,retention_days=excluded.retention_days,max_bytes=excluded.max_bytes,updated=CURRENT_TIMESTAMP",
+    )
+    .bind(&channel_id)
+    .bind(i64::from(p.enabled))
+    .bind(p.profile.as_str())
+    .bind(&p.window_start)
+    .bind(&p.window_end)
+    .bind(p.retention_days)
+    .bind(p.max_bytes)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    audit::record(
+        &a.db,
+        &actor,
+        "record.plan.save",
+        &channel_id,
+        &format!(
+            "enabled={} {}-{} keep={}d",
+            p.enabled, p.window_start, p.window_end, p.retention_days
+        ),
+    )
+    .await;
+    Ok(Code::OK)
+}
+
+pub async fn reconcile(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    auth::authorize(&a, &h, "device:add", "*").await?;
+    Ok(Json(
+        a.cloud_record.reconcile_and_cleanup(&a.db, &a.live).await,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RecordFilter {
+    #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default)]
+    start: Option<i64>,
+    #[serde(default)]
+    end: Option<i64>,
+}
+
+pub async fn list_records(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<RecordFilter>,
+) -> Result<Json<Value>, Code> {
+    let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
+    let (all_ch, allowed) =
+        auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    if let Some(ref ch) = q.channel_id
+        && !(all_ch || allowed.contains(ch))
+    {
+        return Err(Code::FORBIDDEN);
+    }
+    let rows = sqlx::query(
+        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300",
+    )
+    .bind(q.channel_id.as_deref())
+    .bind(q.start)
+    .bind(q.end)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let ch: String = r.get("channel_id");
+        if !(all_ch || allowed.contains(&ch)) {
+            continue;
+        }
+        out.push(json!({
+            "id": r.get::<String, _>("id"),
+            "channel_id": ch,
+            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
+            "stream_id": r.get::<String, _>("stream_id"),
+            "file_name": r.get::<String, _>("file_name"),
+            "file_size": r.get::<i64, _>("file_size"),
+            "start_time": r.get::<i64, _>("start_time"),
+            "duration": r.get::<i64, _>("duration"),
+            "storage_kind": r.get::<String, _>("storage_kind"),
+            "created": r.get::<String, _>("created"),
+        }));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn storage(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    Ok(Json(a.cloud_record.storage_summary(&a.db).await))
+}
+
+#[derive(Deserialize)]
+pub struct FileQuery {
+    #[serde(default)]
+    download: Option<u8>,
+}
+
+pub async fn serve_file(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Result<Response<Body>, Code> {
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT channel_id,file_name,file_path FROM cloud_records WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?;
+    let Some((channel_id, file_name, file_path)) = row else {
+        return Err(Code::NOT_FOUND);
+    };
+    auth::authorize(&a, &h, "live:play", &channel_id).await?;
+
+    let root = a.cloud_record.0.lock().await.record_root.clone();
+    let safe_path = path_within(&root, FsPath::new(&file_path)).ok_or(Code::NOT_FOUND)?;
+    let mut file = tokio::fs::File::open(&safe_path)
+        .await
+        .map_err(|_| Code::NOT_FOUND)?;
+    let meta = file.metadata().await.map_err(|_| Code::NOT_FOUND)?;
+    let total = meta.len();
+
+    let clean_name: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let disp_name = if clean_name.is_empty() {
+        "record.mp4".to_owned()
+    } else {
+        clean_name
+    };
+
+    if let Some(range_val) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_range_header(range_val, total) else {
+            return Err(Code::RANGE_NOT_SATISFIABLE);
+        };
+        let len = end - start + 1;
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(internal)?;
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact(&mut buf).await.map_err(internal)?;
+        let mut builder = Response::builder()
+            .status(Code::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{total}"),
+            );
+        if q.download == Some(1) {
+            builder = builder.header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{disp_name}\""),
+            );
+        }
+        return builder.body(Body::from(buf)).map_err(internal);
+    }
+
+    let mut buf = Vec::with_capacity(total as usize);
+    file.read_to_end(&mut buf).await.map_err(internal)?;
+    let mut builder = Response::builder()
+        .status(Code::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total.to_string());
+    if q.download == Some(1) {
+        builder = builder.header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{disp_name}\""),
+        );
+    }
+    builder.body(Body::from(buf)).map_err(internal)
+}

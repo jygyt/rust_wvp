@@ -47,6 +47,8 @@ export const ACTION_LABELS: Record<string, string> = {
   "record.playback.stop": "停止录像回放",
   "record.download.start": "创建录像下载",
   "record.download.cancel": "取消录像下载",
+  "record.plan.save": "保存云端录像计划",
+  "record.cleanup": "云端录像自动清理",
   "live.revoke": "断开观看者",
   "share.create": "创建分享链接",
   "share.revoke": "撤销分享链接",

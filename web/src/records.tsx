@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Cctv,
   Download,
+  HardDrive,
   Pause,
   Play,
   RefreshCw,
   Search,
   Square,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import type { Channel } from "./catalog";
@@ -14,6 +17,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 type DeviceLite = { id: string; name: string; status: string };
+
+type SourceTab = "device" | "cloud" | "plans";
 
 type RecordItem = {
   device_id: string;
@@ -25,6 +30,41 @@ type RecordItem = {
   end_epoch: number;
   rec_type: string;
   file_size: number;
+};
+
+type CloudRecordRow = {
+  id: string;
+  channel_id: string;
+  channel_name: string;
+  stream_id: string;
+  file_name: string;
+  file_size: number;
+  start_time: number;
+  duration: number;
+  storage_kind: string;
+  created: string;
+};
+
+type RecordPlanRow = {
+  channel_id: string;
+  channel_name: string;
+  enabled: boolean;
+  profile: "main" | "sub";
+  window_start: string;
+  window_end: string;
+  retention_days: number;
+  max_bytes: number;
+  recording: boolean;
+  updated: string;
+};
+
+type StorageInfo = {
+  total_bytes: number;
+  watermark_bytes: number;
+  usage_percent: number;
+  alert: boolean;
+  record_count: number;
+  last_cleanup: number | null;
 };
 
 type DownloadTask = {
@@ -56,6 +96,7 @@ function normalizeIso(raw: string) {
 
 function fmtSize(bytes: number) {
   if (!bytes || bytes <= 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024)
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -70,6 +111,11 @@ function fmtDur(secs: number) {
   return h > 0
     ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
     : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function fmtEpoch(epoch: number) {
+  if (!epoch) return "—";
+  return new Date(epoch * 1000).toLocaleString("zh-CN", { hour12: false });
 }
 
 function fmtTick(epoch: number) {
@@ -98,9 +144,11 @@ const dlStatusLabel: Record<string, string> = {
 export function Records({
   devices,
   channels,
+  canManagePlans = false,
 }: {
   devices: DeviceLite[];
   channels: Channel[];
+  canManagePlans?: boolean;
 }) {
   const today = useMemo(() => {
     const start = new Date();
@@ -110,6 +158,7 @@ export function Records({
     return { start: toLocalInput(start), end: toLocalInput(end) };
   }, []);
 
+  const [sourceTab, setSourceTab] = useState<SourceTab>("device");
   const [q, setQ] = useState("");
   const [selectedId, setSelectedId] = useState(channels[0]?.id ?? "");
   const [startTime, setStartTime] = useState(today.start);
@@ -120,7 +169,20 @@ export function Records({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  // Playback state
+  // Cloud records & plans state
+  const [cloudItems, setCloudItems] = useState<CloudRecordRow[]>([]);
+  const [cloudActiveId, setCloudActiveId] = useState("");
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
+  const [plans, setPlans] = useState<RecordPlanRow[]>([]);
+  const [planEnabled, setPlanEnabled] = useState(false);
+  const [planProfile, setPlanProfile] = useState<"main" | "sub">("main");
+  const [planStart, setPlanStart] = useState("00:00");
+  const [planEnd, setPlanEnd] = useState("23:59");
+  const [planDays, setPlanDays] = useState("7");
+  const [planMaxMb, setPlanMaxMb] = useState("0");
+  const [planBusy, setPlanBusy] = useState(false);
+
+  // Device playback state
   const [lease, setLease] = useState("");
   const [pbRange, setPbRange] = useState<{ start: number; end: number } | null>(
     null,
@@ -167,13 +229,98 @@ export function Records({
     }
   }, []);
 
+  const loadStorage = useCallback(async () => {
+    try {
+      const r = await fetch("/api/v1/cloud-records/storage");
+      if (r.ok) setStorage((await r.json()) as StorageInfo);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const loadCloudRecords = useCallback(async () => {
+    if (!selectedId) {
+      setCloudItems([]);
+      return;
+    }
+    setQuerying(true);
+    setError("");
+    try {
+      const params = new URLSearchParams({ channel_id: selectedId });
+      const s = parseInputEpoch(startTime);
+      const e = parseInputEpoch(endTime);
+      if (s > 0) params.set("start", String(s));
+      if (e > 0) params.set("end", String(e));
+      const r = await fetch(`/api/v1/cloud-records?${params.toString()}`);
+      if (!r.ok) {
+        if (r.status === 401) location.reload();
+        throw Error(
+          r.status === 403 ? "无权限查看此通道云端录像" : "加载云端录像失败",
+        );
+      }
+      const list = (await r.json()) as CloudRecordRow[];
+      setCloudItems(list);
+      setNotice(
+        list.length === 0
+          ? "所选时间段暂无云端录像文件。"
+          : `共检索到 ${list.length} 个云端 MP4 录像文件。`,
+      );
+      await loadStorage();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setQuerying(false);
+    }
+  }, [selectedId, startTime, endTime, loadStorage]);
+
+  const loadPlans = useCallback(async () => {
+    try {
+      const r = await fetch("/api/v1/record-plans");
+      if (r.ok) {
+        const list = (await r.json()) as RecordPlanRow[];
+        setPlans(list);
+        const cur = list.find((p) => p.channel_id === selectedId);
+        if (cur) {
+          setPlanEnabled(cur.enabled);
+          setPlanProfile(cur.profile);
+          setPlanStart(cur.window_start);
+          setPlanEnd(cur.window_end);
+          setPlanDays(String(cur.retention_days));
+          setPlanMaxMb(
+            cur.max_bytes > 0
+              ? String(Math.round(cur.max_bytes / 1024 / 1024))
+              : "0",
+          );
+        } else {
+          setPlanEnabled(false);
+          setPlanProfile("main");
+          setPlanStart("00:00");
+          setPlanEnd("23:59");
+          setPlanDays("7");
+          setPlanMaxMb("0");
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [selectedId]);
+
   useEffect(() => {
     void loadDownloads();
+    void loadStorage();
     const t = window.setInterval(() => {
       if (!document.hidden) void loadDownloads();
     }, 6000);
     return () => window.clearInterval(t);
-  }, [loadDownloads]);
+  }, [loadDownloads, loadStorage]);
+
+  useEffect(() => {
+    if (sourceTab === "cloud") void loadCloudRecords();
+    if (sourceTab === "plans") {
+      void loadPlans();
+      void loadStorage();
+    }
+  }, [sourceTab, selectedId, loadCloudRecords, loadPlans, loadStorage]);
 
   const stopPlayback = useCallback(async (quiet = false) => {
     const curLease = leaseRef.current;
@@ -184,6 +331,7 @@ export function Records({
     setPlayOffset(0);
     setPaused(false);
     setPbProto("");
+    setCloudActiveId("");
     if (videoRef.current) {
       videoRef.current.removeAttribute("src");
       videoRef.current.load();
@@ -205,7 +353,7 @@ export function Records({
     };
   }, [stopPlayback]);
 
-  // Poll playback renew & attach WS-FLV player once ready.
+  // Poll device playback renew & attach WS-FLV player once ready.
   useEffect(() => {
     if (!lease || !selectedId) return;
     let active = true;
@@ -276,7 +424,7 @@ export function Records({
     };
   }, [lease, selectedId]);
 
-  async function queryRecords() {
+  async function queryDeviceRecords() {
     if (!selectedId) {
       setError("请先在左侧选择通道。");
       return;
@@ -365,6 +513,18 @@ export function Records({
     }
   }
 
+  async function playCloudRecord(rec: CloudRecordRow) {
+    await stopPlayback(true);
+    setError("");
+    setPbHint("");
+    setCloudActiveId(rec.id);
+    setPbProto("MP4 Range");
+    if (videoRef.current) {
+      videoRef.current.src = `/api/v1/cloud-records/${rec.id}/file`;
+      void videoRef.current.play().catch(() => {});
+    }
+  }
+
   async function controlPlayback(
     action: "play" | "pause" | "scale" | "seek",
     extra?: { scale?: number; offset_secs?: number },
@@ -437,21 +597,103 @@ export function Records({
     }
   }
 
+  async function savePlan(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedId) return;
+    setPlanBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const maxMb = Number(planMaxMb) || 0;
+      const r = await fetch(`/api/v1/channels/${selectedId}/record-plan`, {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: planEnabled,
+          profile: planProfile,
+          window_start: planStart,
+          window_end: planEnd,
+          retention_days: Number(planDays),
+          max_bytes: Math.max(0, Math.round(maxMb * 1024 * 1024)),
+        }),
+      });
+      if (!r.ok) {
+        throw Error(
+          r.status === 403
+            ? "没有配置录像计划的权限"
+            : r.status === 400
+              ? "请检查时间格式（HH:MM）和保留天数"
+              : "保存录像计划失败",
+        );
+      }
+      setNotice("已保存通道云端录像计划。");
+      await loadPlans();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPlanBusy(false);
+    }
+  }
+
+  async function triggerReconcile() {
+    setPlanBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const r = await fetch("/api/v1/record-plans/reconcile", {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!r.ok) throw Error("触发调度与清理失败（需要全局管理权限）");
+      const res = (await r.json()) as {
+        started: number;
+        stopped: number;
+        deleted: number;
+      };
+      setNotice(
+        `调度完成：启动 ${res.started} 路，停止 ${res.stopped} 路，清理过期/超额文件 ${res.deleted} 个。`,
+      );
+      await Promise.all([loadPlans(), loadStorage()]);
+      if (sourceTab === "cloud") await loadCloudRecords();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPlanBusy(false);
+    }
+  }
+
   const winStart = parseInputEpoch(startTime);
   const winEnd = Math.max(winStart + 1, parseInputEpoch(endTime));
   const winSpan = winEnd - winStart;
 
   function handleTimelineClick(e: React.MouseEvent<HTMLDivElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ratio = Math.max(
+      0,
+      Math.min(1, (e.clientX - rect.left) / rect.width),
+    );
     const targetEpoch = Math.floor(winStart + ratio * winSpan);
+    if (sourceTab === "cloud") {
+      if (cloudItems.length) {
+        const hit =
+          cloudItems.find(
+            (c) =>
+              targetEpoch >= c.start_time &&
+              targetEpoch <= c.start_time + Math.max(1, c.duration),
+          ) ?? cloudItems[0];
+        void playCloudRecord(hit);
+      }
+      return;
+    }
     if (lease && pbRange) {
       const off = Math.max(0, targetEpoch - pbRange.start);
       void controlPlayback("seek", { offset_secs: off });
     } else if (items?.length) {
       const hit =
         items.find(
-          (seg) => targetEpoch >= seg.start_epoch && targetEpoch <= seg.end_epoch,
+          (seg) =>
+            targetEpoch >= seg.start_epoch && targetEpoch <= seg.end_epoch,
         ) ?? items[0];
       void startPlayback(hit.start_time, hit.end_time);
     }
@@ -504,54 +746,114 @@ export function Records({
 
       <section className="records-main">
         <div className="rec-toolbar">
-          <span className="session-tag">设备录像</span>
-          <label className="rec-dt">
-            开始
-            <input
-              type="datetime-local"
-              step={1}
-              value={startTime}
-              onChange={(e) => setStartTime(e.target.value)}
-            />
-          </label>
-          <label className="rec-dt">
-            结束
-            <input
-              type="datetime-local"
-              step={1}
-              value={endTime}
-              onChange={(e) => setEndTime(e.target.value)}
-            />
-          </label>
-          <Button
-            size="sm"
-            disabled={querying || !selectedId}
-            onClick={() => void queryRecords()}
-          >
-            <Search size={14} />
-            {querying ? "检索中…" : "检索录像"}
-          </Button>
-          <div className="rec-dl-group">
-            <select
-              className="policy"
-              aria-label="下载倍速"
-              value={dlSpeed}
-              onChange={(e) => setDlSpeed(e.target.value)}
-            >
-              <option value="1">1x</option>
-              <option value="2">2x</option>
-              <option value="4">4x</option>
-            </select>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!selectedId}
-              onClick={() => void startDownload(startTime, endTime)}
-            >
-              <Download size={14} />
-              下载时段
-            </Button>
+          <div className="rec-source-tabs" role="group" aria-label="录像来源">
+            {(
+              [
+                ["device", "设备录像"],
+                ["cloud", "云端录像"],
+                ["plans", "录像计划"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={sourceTab === k}
+                onClick={() => {
+                  setError("");
+                  setNotice("");
+                  setSourceTab(k);
+                }}
+              >
+                {label}
+              </button>
+            ))}
           </div>
+
+          {sourceTab !== "plans" && (
+            <>
+              <label className="rec-dt">
+                开始
+                <input
+                  type="datetime-local"
+                  step={1}
+                  value={startTime}
+                  onChange={(e) => setStartTime(e.target.value)}
+                />
+              </label>
+              <label className="rec-dt">
+                结束
+                <input
+                  type="datetime-local"
+                  step={1}
+                  value={endTime}
+                  onChange={(e) => setEndTime(e.target.value)}
+                />
+              </label>
+              <Button
+                size="sm"
+                disabled={querying || !selectedId}
+                onClick={() =>
+                  void (sourceTab === "device"
+                    ? queryDeviceRecords()
+                    : loadCloudRecords())
+                }
+              >
+                <Search size={14} />
+                {querying ? "检索中…" : "检索录像"}
+              </Button>
+            </>
+          )}
+
+          {sourceTab === "device" && (
+            <div className="rec-dl-group">
+              <select
+                className="policy"
+                aria-label="下载倍速"
+                value={dlSpeed}
+                onChange={(e) => setDlSpeed(e.target.value)}
+              >
+                <option value="1">1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+              </select>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!selectedId}
+                onClick={() => void startDownload(startTime, endTime)}
+              >
+                <Download size={14} />
+                下载时段
+              </Button>
+            </div>
+          )}
+
+          {sourceTab !== "device" && storage && (
+            <div className="rec-storage-chip">
+              <HardDrive size={14} />
+              <span className="mono">
+                {fmtSize(storage.total_bytes)} / {fmtSize(storage.watermark_bytes)} (
+                {storage.usage_percent}%)
+              </span>
+              {storage.alert && (
+                <span className="presence offline">
+                  <AlertTriangle size={13} />
+                  高水位
+                </span>
+              )}
+              {canManagePlans && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={planBusy}
+                  onClick={() => void triggerReconcile()}
+                >
+                  <Trash2 size={13} />
+                  调度/清理
+                </Button>
+              )}
+            </div>
+          )}
         </div>
 
         {(error || notice) && (
@@ -563,263 +865,538 @@ export function Records({
           </p>
         )}
 
-        <div className="rec-stage">
-          <video ref={videoRef} playsInline muted controls={false} />
-          {pbProto && (
-            <span className="protocol">
-              {pbProto} · {scale}x{paused ? " · 已暂停" : ""}
-            </span>
-          )}
-          {!lease && !pbHint && (
-            <div className="live-hint">
-              {activeChannel
-                ? `已选「${activeChannel.name}」，请检索并点击录像片段或时间轴回放`
-                : "请先在左侧选择通道"}
-            </div>
-          )}
-          {pbHint && (
-            <div className="live-hint" role="status">
-              {pbHint}
-            </div>
-          )}
-        </div>
-
-        <div className="rec-controls">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!lease}
-            onClick={() => void controlPlayback(paused ? "play" : "pause")}
-          >
-            {paused ? <Play size={14} /> : <Pause size={14} />}
-            {paused ? "继续" : "暂停"}
-          </Button>
-          <select
-            className="policy"
-            aria-label="回放倍速"
-            disabled={!lease}
-            value={scale}
-            onChange={(e) =>
-              void controlPlayback("scale", { scale: Number(e.target.value) })
-            }
-          >
-            <option value="0.5">0.5x</option>
-            <option value="1">1.0x</option>
-            <option value="2">2.0x</option>
-            <option value="4">4.0x</option>
-          </select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!lease}
-            onClick={() => void stopPlayback()}
-          >
-            <Square size={14} />
-            停止回放
-          </Button>
-          <span className="mono rec-pos">
-            {pbRange ? `偏移 +${fmtDur(playOffset)}` : "未播放"}
-          </span>
-        </div>
-
-        <div className="rec-timeline-wrap">
-          <div
-            className="rec-timeline"
-            role="slider"
-            aria-label="录像时间轴（点击定位）"
-            aria-valuemin={winStart}
-            aria-valuemax={winEnd}
-            aria-valuenow={pbRange ? pbRange.start + playOffset : winStart}
-            tabIndex={0}
-            onClick={handleTimelineClick}
-          >
-            {(items ?? []).map((seg, i) => {
-              const left = Math.max(
-                0,
-                Math.min(100, ((seg.start_epoch - winStart) / winSpan) * 100),
-              );
-              const right = Math.max(
-                left,
-                Math.min(100, ((seg.end_epoch - winStart) / winSpan) * 100),
-              );
-              return (
-                <div
-                  key={`${seg.start_time}-${i}`}
-                  className="rec-seg"
-                  style={{
-                    left: `${left}%`,
-                    width: `${Math.max(0.6, right - left)}%`,
-                  }}
-                  title={`${seg.start_time} ~ ${seg.end_time} (${fmtSize(
-                    seg.file_size,
-                  )})`}
-                />
-              );
-            })}
-            {pbRange && (
-              <div
-                className="rec-needle"
-                style={{
-                  left: `${Math.max(
-                    0,
-                    Math.min(
-                      100,
-                      ((pbRange.start + playOffset - winStart) / winSpan) * 100,
-                    ),
-                  )}%`,
-                }}
-              />
+        {sourceTab === "plans" ? (
+          <div className="rec-tables">
+            {canManagePlans && (
+              <div className="rec-box">
+                <div className="rec-box-head">
+                  <h3>
+                    通道录像计划 · {activeChannel?.name ?? "请选择通道"}
+                  </h3>
+                </div>
+                <form
+                  className="plan-form"
+                  onSubmit={(e) => void savePlan(e)}
+                >
+                  <label className="drawer-auto">
+                    <input
+                      type="checkbox"
+                      checked={planEnabled}
+                      onChange={(e) => setPlanEnabled(e.target.checked)}
+                    />
+                    启用云端录像
+                  </label>
+                  <label>
+                    码流
+                    <select
+                      className="policy"
+                      value={planProfile}
+                      onChange={(e) =>
+                        setPlanProfile(e.target.value as "main" | "sub")
+                      }
+                    >
+                      <option value="main">主码流</option>
+                      <option value="sub">子码流</option>
+                    </select>
+                  </label>
+                  <label>
+                    开始 (HH:MM)
+                    <Input
+                      pattern="[0-9]{2}:[0-9]{2}"
+                      value={planStart}
+                      onChange={(e) => setPlanStart(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    结束 (HH:MM)
+                    <Input
+                      pattern="[0-9]{2}:[0-9]{2}"
+                      value={planEnd}
+                      onChange={(e) => setPlanEnd(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    保留天数
+                    <Input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      value={planDays}
+                      onChange={(e) => setPlanDays(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    空间上限 (MB, 0=不限)
+                    <Input
+                      type="number"
+                      min={0}
+                      value={planMaxMb}
+                      onChange={(e) => setPlanMaxMb(e.target.value)}
+                    />
+                  </label>
+                  <Button
+                    size="sm"
+                    type="submit"
+                    disabled={planBusy || !selectedId}
+                  >
+                    {planBusy ? "保存中…" : "保存计划"}
+                  </Button>
+                </form>
+              </div>
             )}
-          </div>
-          <div className="rec-ticks mono">
-            {[0, 0.25, 0.5, 0.75, 1].map((p) => (
-              <span key={p}>{fmtTick(Math.floor(winStart + p * winSpan))}</span>
-            ))}
-          </div>
-        </div>
 
-        <div className="rec-tables">
-          <div className="rec-box">
-            <div className="rec-box-head">
-              <h3>
-                录像片段 {items ? `(${items.length})` : ""}
-                {partial && <span className="session-tag">部分结果</span>}
-              </h3>
-            </div>
-            <div className="scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>开始时间</th>
-                    <th>结束时间</th>
-                    <th className="num">时长</th>
-                    <th className="num">大小</th>
-                    <th>类型</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {!items ? (
+            <div className="rec-box">
+              <div className="rec-box-head">
+                <h3>已配置录像计划 ({plans.length})</h3>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void loadPlans()}
+                >
+                  <RefreshCw size={13} />
+                  刷新
+                </Button>
+              </div>
+              <div className="scroll">
+                <table>
+                  <thead>
                     <tr>
-                      <td colSpan={6} className="rec-empty-cell">
-                        选择时间范围后点击「检索录像」
-                      </td>
+                      <th>通道</th>
+                      <th>启用</th>
+                      <th>码流</th>
+                      <th>时间段</th>
+                      <th className="num">保留天数</th>
+                      <th className="num">空间上限</th>
+                      <th>当前状态</th>
                     </tr>
-                  ) : items.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="rec-empty-cell">
-                        所选时间段无设备录像
-                      </td>
-                    </tr>
-                  ) : (
-                    items.map((seg, i) => (
-                      <tr key={`${seg.file_path}-${i}`}>
-                        <td className="mono">{seg.start_time}</td>
-                        <td className="mono">{seg.end_time}</td>
-                        <td className="num">
-                          {fmtDur(Math.max(0, seg.end_epoch - seg.start_epoch))}
-                        </td>
-                        <td className="num">{fmtSize(seg.file_size)}</td>
-                        <td>{seg.rec_type || "all"}</td>
-                        <td>
-                          <div className="ov-row-actions">
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() =>
-                                void startPlayback(seg.start_time, seg.end_time)
-                              }
-                            >
-                              <Play size={13} />
-                              播放
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() =>
-                                void startDownload(
-                                  seg.start_time,
-                                  seg.end_time,
-                                  seg.file_size,
-                                )
-                              }
-                            >
-                              <Download size={13} />
-                              下载
-                            </Button>
-                          </div>
+                  </thead>
+                  <tbody>
+                    {plans.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="rec-empty-cell">
+                          暂无已配置的云端录像计划
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      plans.map((p) => (
+                        <tr key={p.channel_id}>
+                          <td>{p.channel_name || p.channel_id}</td>
+                          <td>{p.enabled ? "已启用" : "停用"}</td>
+                          <td>{p.profile === "sub" ? "子流" : "主流"}</td>
+                          <td className="mono">
+                            {p.window_start}–{p.window_end}
+                          </td>
+                          <td className="num">{p.retention_days} 天</td>
+                          <td className="num">
+                            {p.max_bytes > 0 ? fmtSize(p.max_bytes) : "不限"}
+                          </td>
+                          <td>
+                            <span
+                              className={
+                                "presence " + (p.recording ? "online" : "")
+                              }
+                            >
+                              {p.recording ? "录制中" : "待机"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
+        ) : (
+          <>
+            <div className="rec-stage">
+              <video
+                ref={videoRef}
+                playsInline
+                muted={sourceTab === "device"}
+                controls={sourceTab === "cloud" && Boolean(cloudActiveId)}
+              />
+              {pbProto && (
+                <span className="protocol">
+                  {pbProto}
+                  {sourceTab === "device"
+                    ? ` · ${scale}x${paused ? " · 已暂停" : ""}`
+                    : ""}
+                </span>
+              )}
+              {!lease && !cloudActiveId && !pbHint && (
+                <div className="live-hint">
+                  {activeChannel
+                    ? `已选「${activeChannel.name}」，请检索并点击录像片段或时间轴回放`
+                    : "请先在左侧选择通道"}
+                </div>
+              )}
+              {pbHint && (
+                <div className="live-hint" role="status">
+                  {pbHint}
+                </div>
+              )}
+            </div>
 
-          <div className="rec-box">
-            <div className="rec-box-head">
-              <h3>下载任务 ({downloads.length})</h3>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={dlBusy}
-                onClick={() => void loadDownloads()}
+            {sourceTab === "device" && (
+              <div className="rec-controls">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!lease}
+                  onClick={() =>
+                    void controlPlayback(paused ? "play" : "pause")
+                  }
+                >
+                  {paused ? <Play size={14} /> : <Pause size={14} />}
+                  {paused ? "继续" : "暂停"}
+                </Button>
+                <select
+                  className="policy"
+                  aria-label="回放倍速"
+                  disabled={!lease}
+                  value={scale}
+                  onChange={(e) =>
+                    void controlPlayback("scale", {
+                      scale: Number(e.target.value),
+                    })
+                  }
+                >
+                  <option value="0.5">0.5x</option>
+                  <option value="1">1.0x</option>
+                  <option value="2">2.0x</option>
+                  <option value="4">4.0x</option>
+                </select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!lease}
+                  onClick={() => void stopPlayback()}
+                >
+                  <Square size={14} />
+                  停止回放
+                </Button>
+                <span className="mono rec-pos">
+                  {pbRange ? `偏移 +${fmtDur(playOffset)}` : "未播放"}
+                </span>
+              </div>
+            )}
+
+            <div className="rec-timeline-wrap">
+              <div
+                className="rec-timeline"
+                role="slider"
+                aria-label="录像时间轴（点击定位）"
+                aria-valuemin={winStart}
+                aria-valuemax={winEnd}
+                aria-valuenow={pbRange ? pbRange.start + playOffset : winStart}
+                tabIndex={0}
+                onClick={handleTimelineClick}
               >
-                <RefreshCw size={13} />
-                刷新
-              </Button>
+                {sourceTab === "device"
+                  ? (items ?? []).map((seg, i) => {
+                      const left = Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          ((seg.start_epoch - winStart) / winSpan) * 100,
+                        ),
+                      );
+                      const right = Math.max(
+                        left,
+                        Math.min(
+                          100,
+                          ((seg.end_epoch - winStart) / winSpan) * 100,
+                        ),
+                      );
+                      return (
+                        <div
+                          key={`${seg.start_time}-${i}`}
+                          className="rec-seg"
+                          style={{
+                            left: `${left}%`,
+                            width: `${Math.max(0.6, right - left)}%`,
+                          }}
+                          title={`${seg.start_time} ~ ${seg.end_time} (${fmtSize(
+                            seg.file_size,
+                          )})`}
+                        />
+                      );
+                    })
+                  : cloudItems.map((seg) => {
+                      const left = Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          ((seg.start_time - winStart) / winSpan) * 100,
+                        ),
+                      );
+                      const right = Math.max(
+                        left,
+                        Math.min(
+                          100,
+                          ((seg.start_time + Math.max(1, seg.duration) - winStart) /
+                            winSpan) *
+                            100,
+                        ),
+                      );
+                      return (
+                        <div
+                          key={seg.id}
+                          className="rec-seg"
+                          style={{
+                            left: `${left}%`,
+                            width: `${Math.max(0.6, right - left)}%`,
+                          }}
+                          title={`${seg.file_name} (${fmtSize(seg.file_size)})`}
+                        />
+                      );
+                    })}
+                {sourceTab === "device" && pbRange && (
+                  <div
+                    className="rec-needle"
+                    style={{
+                      left: `${Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          ((pbRange.start + playOffset - winStart) / winSpan) *
+                            100,
+                        ),
+                      )}%`,
+                    }}
+                  />
+                )}
+              </div>
+              <div className="rec-ticks mono">
+                {[0, 0.25, 0.5, 0.75, 1].map((p) => (
+                  <span key={p}>
+                    {fmtTick(Math.floor(winStart + p * winSpan))}
+                  </span>
+                ))}
+              </div>
             </div>
-            <div className="scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>通道</th>
-                    <th>时间段</th>
-                    <th className="num">倍速</th>
-                    <th>状态</th>
-                    <th className="num">进度</th>
-                    <th>创建人</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {downloads.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="rec-empty-cell">
-                        暂无录像下载任务
-                      </td>
-                    </tr>
-                  ) : (
-                    downloads.map((d) => (
-                      <tr key={d.id}>
-                        <td>{d.channel_name || d.channel_id}</td>
-                        <td className="mono">
-                          {d.start_time} ~ {d.end_time}
-                        </td>
-                        <td className="num">{d.speed}x</td>
-                        <td>{dlStatusLabel[d.status] ?? d.status}</td>
-                        <td className="num">{Math.round(d.progress)}%</td>
-                        <td>{d.created_by}</td>
-                        <td>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={d.status !== "downloading"}
-                            onClick={() => void cancelDownload(d.id)}
-                          >
-                            <XCircle size={13} />
-                            取消
-                          </Button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+
+            {sourceTab === "cloud" ? (
+              <div className="rec-tables">
+                <div className="rec-box">
+                  <div className="rec-box-head">
+                    <h3>云端录像文件 ({cloudItems.length})</h3>
+                  </div>
+                  <div className="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>文件名</th>
+                          <th>开始时间</th>
+                          <th className="num">时长</th>
+                          <th className="num">大小</th>
+                          <th>存储</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {cloudItems.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="rec-empty-cell">
+                              所选时间段暂无云端 MP4 录像
+                            </td>
+                          </tr>
+                        ) : (
+                          cloudItems.map((seg) => (
+                            <tr
+                              key={seg.id}
+                              className={
+                                cloudActiveId === seg.id
+                                  ? "row-selected"
+                                  : undefined
+                              }
+                            >
+                              <td className="mono">{seg.file_name}</td>
+                              <td className="mono">{fmtEpoch(seg.start_time)}</td>
+                              <td className="num">{fmtDur(seg.duration)}</td>
+                              <td className="num">{fmtSize(seg.file_size)}</td>
+                              <td>
+                                {seg.storage_kind === "s3" ? "对象存储" : "本地"}
+                              </td>
+                              <td>
+                                <div className="ov-row-actions">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => void playCloudRecord(seg)}
+                                  >
+                                    <Play size={13} />
+                                    播放
+                                  </Button>
+                                  <a
+                                    className="rec-dl-link"
+                                    href={`/api/v1/cloud-records/${seg.id}/file?download=1`}
+                                  >
+                                    <Download size={13} />
+                                    下载
+                                  </a>
+                                </div>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="rec-tables">
+                <div className="rec-box">
+                  <div className="rec-box-head">
+                    <h3>
+                      录像片段 {items ? `(${items.length})` : ""}
+                      {partial && <span className="session-tag">部分结果</span>}
+                    </h3>
+                  </div>
+                  <div className="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>开始时间</th>
+                          <th>结束时间</th>
+                          <th className="num">时长</th>
+                          <th className="num">大小</th>
+                          <th>类型</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {!items ? (
+                          <tr>
+                            <td colSpan={6} className="rec-empty-cell">
+                              选择时间范围后点击「检索录像」
+                            </td>
+                          </tr>
+                        ) : items.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="rec-empty-cell">
+                              所选时间段无设备录像
+                            </td>
+                          </tr>
+                        ) : (
+                          items.map((seg, i) => (
+                            <tr key={`${seg.file_path}-${i}`}>
+                              <td className="mono">{seg.start_time}</td>
+                              <td className="mono">{seg.end_time}</td>
+                              <td className="num">
+                                {fmtDur(
+                                  Math.max(0, seg.end_epoch - seg.start_epoch),
+                                )}
+                              </td>
+                              <td className="num">{fmtSize(seg.file_size)}</td>
+                              <td>{seg.rec_type || "all"}</td>
+                              <td>
+                                <div className="ov-row-actions">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() =>
+                                      void startPlayback(
+                                        seg.start_time,
+                                        seg.end_time,
+                                      )
+                                    }
+                                  >
+                                    <Play size={13} />
+                                    播放
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() =>
+                                      void startDownload(
+                                        seg.start_time,
+                                        seg.end_time,
+                                        seg.file_size,
+                                      )
+                                    }
+                                  >
+                                    <Download size={13} />
+                                    下载
+                                  </Button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div className="rec-box">
+                  <div className="rec-box-head">
+                    <h3>下载任务 ({downloads.length})</h3>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={dlBusy}
+                      onClick={() => void loadDownloads()}
+                    >
+                      <RefreshCw size={13} />
+                      刷新
+                    </Button>
+                  </div>
+                  <div className="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>通道</th>
+                          <th>时间段</th>
+                          <th className="num">倍速</th>
+                          <th>状态</th>
+                          <th className="num">进度</th>
+                          <th>创建人</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {downloads.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="rec-empty-cell">
+                              暂无录像下载任务
+                            </td>
+                          </tr>
+                        ) : (
+                          downloads.map((d) => (
+                            <tr key={d.id}>
+                              <td>{d.channel_name || d.channel_id}</td>
+                              <td className="mono">
+                                {d.start_time} ~ {d.end_time}
+                              </td>
+                              <td className="num">{d.speed}x</td>
+                              <td>{dlStatusLabel[d.status] ?? d.status}</td>
+                              <td className="num">{Math.round(d.progress)}%</td>
+                              <td>{d.created_by}</td>
+                              <td>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={d.status !== "downloading"}
+                                  onClick={() => void cancelDownload(d.id)}
+                                >
+                                  <XCircle size={13} />
+                                  取消
+                                </Button>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
+        )}
       </section>
     </div>
   );

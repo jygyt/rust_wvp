@@ -168,3 +168,28 @@ CREATE TABLE IF NOT EXISTS download_tasks(
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS record_plans(
+  channel_id TEXT PRIMARY KEY REFERENCES channels(channel_id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  profile TEXT NOT NULL DEFAULT 'main',
+  window_start TEXT NOT NULL DEFAULT '00:00',
+  window_end TEXT NOT NULL DEFAULT '23:59',
+  retention_days INTEGER NOT NULL DEFAULT 7,
+  max_bytes INTEGER NOT NULL DEFAULT 0,
+  recording INTEGER NOT NULL DEFAULT 0,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS cloud_records(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+  stream_id TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  start_time INTEGER NOT NULL,
+  duration INTEGER NOT NULL DEFAULT 0,
+  storage_kind TEXT NOT NULL DEFAULT 'local',
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(stream_id, file_name)
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_records_ch_start ON cloud_records(channel_id, start_time DESC);

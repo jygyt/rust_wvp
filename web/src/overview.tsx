@@ -42,6 +42,13 @@ type OverviewData = {
   shares: {
     active: number;
   };
+  storage?: {
+    total_bytes: number;
+    watermark_bytes: number;
+    usage_percent: number;
+    alert: boolean;
+    record_count: number;
+  };
   sip: {
     running: boolean;
     listen: string | null;
@@ -141,6 +148,16 @@ export function Overview({
           <Button variant="outline" size="sm" onClick={() => void load()}>
             重试
           </Button>
+        </div>
+      )}
+
+      {data?.storage?.alert && (
+        <div className="ov-alert" role="alert">
+          <AlertTriangle size={16} />
+          <span>
+            云端录像磁盘水位告警：当前占用 {data.storage.usage_percent}%（共{" "}
+            {data.storage.record_count} 个录像文件），请检查保留策略或触发清理。
+          </span>
         </div>
       )}
 
