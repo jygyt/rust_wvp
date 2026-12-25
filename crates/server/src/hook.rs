@@ -49,6 +49,16 @@ pub struct NoneReaderEvent {
     #[serde(rename = "mediaServerId")]
     node: String,
 }
+#[derive(Deserialize)]
+pub struct PublishEvent {
+    #[serde(rename = "mediaServerId")]
+    node: String,
+    app: String,
+    stream: String,
+    vhost: String,
+    #[serde(default)]
+    params: String,
+}
 fn accepts(h: &HeaderMap, key: &str, node: &str, actual: &str) -> bool {
     key.len() >= 32
         && !node.is_empty()
@@ -132,6 +142,25 @@ pub async fn none_reader(
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node)?;
     Ok(Json(json!({"code":0,"close":false})))
+}
+pub async fn publish(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(event): Json<PublishEvent>,
+) -> Result<Json<Value>, Code> {
+    verify(&a, &h, &event.node)?;
+    if event.app == "rtp" && event.vhost == "__defaultVhost__" && event.stream.starts_with("wvp_talk_") {
+        let allowed = match param(&event.params, "token") {
+            Some(tok) => a.talk.authorize_publish(&event.stream, tok).await,
+            None => false,
+        };
+        return Ok(if allowed {
+            Json(json!({"code":0,"msg":"success"}))
+        } else {
+            Json(json!({"code":401,"msg":"unauthorized"}))
+        });
+    }
+    Ok(Json(json!({"code":0,"msg":"success"})))
 }
 #[test]
 fn checks_independent_key_and_node() {

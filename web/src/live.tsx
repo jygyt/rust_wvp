@@ -1,6 +1,7 @@
 import { Ptz } from "./ptz";
+import { Talk } from "./talk";
 import { connectRtc } from "./rtc";
-import { Crosshair } from "lucide-react";
+import { Crosshair, Mic } from "lucide-react";
 import { useEffect, useState, useRef } from "react";
 import {
   Cctv,
@@ -324,6 +325,7 @@ export function Live({
     [q, search] = useState(""),
     [sidebar, show] = useState(true);
   const [ptz, toggle] = useState(false);
+  const [talkOpen, setTalkOpen] = useState(false);
   const [proto, setProto] = useState<PlayProtocol>(size === 1 ? "rtc" : "flv");
   const [profilePolicy, setProfilePolicy] = useState<ProfilePolicy>("auto");
   const [soundTile, setSoundTile] = useState<number | null>(null);
@@ -376,6 +378,17 @@ export function Live({
           >
             <Crosshair size={16} />
             云台
+          </button>
+        )}
+        {canPtz && (
+          <button
+            className="ptz-toggle"
+            aria-pressed={talkOpen}
+            title="语音对讲"
+            onClick={() => setTalkOpen((v) => !v)}
+          >
+            <Mic size={16} />
+            对讲
           </button>
         )}
         <select
@@ -586,13 +599,24 @@ export function Live({
             );
           })}
         </div>
-        {canPtz && ptz && (
-          <Ptz
-            key={current?.key ?? -1}
-            name={current?.channel.name ?? "未选择通道"}
-            channel={current?.channel.id ?? ""}
-            lease={current ? (leases[current.key] ?? "") : ""}
-          />
+        {canPtz && (ptz || talkOpen) && (
+          <div className="live-right-pane">
+            {talkOpen && (
+              <Talk
+                key={`talk-${current?.key ?? -1}`}
+                name={current?.channel.name ?? "未选择通道"}
+                channel={current?.channel.id ?? ""}
+              />
+            )}
+            {ptz && (
+              <Ptz
+                key={current?.key ?? -1}
+                name={current?.channel.name ?? "未选择通道"}
+                channel={current?.channel.id ?? ""}
+                lease={current ? (leases[current.key] ?? "") : ""}
+              />
+            )}
+          </div>
         )}
       </div>
     </div>

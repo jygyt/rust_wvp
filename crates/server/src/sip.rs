@@ -4,6 +4,7 @@ mod dialog;
 mod info;
 pub mod ptz;
 pub mod settings;
+pub mod talk;
 pub use dialog::{Dialog, Snapshot as DialogSnapshot};
 mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
@@ -173,6 +174,8 @@ pub struct Presence {
     sender: Option<Signaling>,
     listening: Option<(SocketAddrV4, bool)>,
     routes: HashMap<String, dialog::Route>,
+    pending_broadcasts: HashMap<(String, String), talk::PendingBroadcast>,
+    broadcast_calls: HashMap<String, talk::ActiveBroadcast>,
     sync: HashMap<String, &'static str>,
     info_queue: std::collections::HashSet<String>,
     subscribe_queue: std::collections::HashSet<String>,
@@ -385,6 +388,28 @@ impl Registrar {
         if req.uri.split_once('@')?.0 != format!("sip:{}", self.cfg.platform_id) {
             return Some(reply("404 Not Found", ""));
         }
+        if req.method == "INVITE" || req.method == "ACK" {
+            let state = self.presence.read().await;
+            let Some(Some(reg)) = state.devices.get(id) else {
+                return if req.method == "ACK" {
+                    None
+                } else {
+                    Some(reply("403 Forbidden", ""))
+                };
+            };
+            if reg.peer != peer || !reg.online(now) {
+                return if req.method == "ACK" {
+                    None
+                } else {
+                    Some(reply("403 Forbidden", ""))
+                };
+            }
+            drop(state);
+            if req.method == "ACK" {
+                return None;
+            }
+            return Some(self.receive_broadcast_invite(id, &req, peer).await);
+        }
         if req.method == "MESSAGE" || req.method == "NOTIFY" {
             let mut state = self.presence.write().await;
             let Some(Some(reg)) = state.devices.get_mut(id) else {
@@ -577,7 +602,7 @@ impl<'a> Request<'a> {
         };
         let mut lines = head.split("\r\n");
         let (method, uri) = lines.next()?.strip_suffix(" SIP/2.0")?.split_once(' ')?;
-        if !matches!(method, "REGISTER" | "MESSAGE" | "NOTIFY") {
+        if !matches!(method, "REGISTER" | "MESSAGE" | "NOTIFY" | "INVITE" | "ACK") {
             return None;
         }
         // Preserve the exact request URI for Digest and the original header values for replies.

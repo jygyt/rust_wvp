@@ -268,18 +268,58 @@ impl Media {
     pub async fn kick(&self, id: &str) -> bool {
         self.call("kick_session", &[("id", id)]).await.is_some()
     }
-    pub async fn negotiate(
+    pub async fn start_send_rtp_talk(
         &self,
         stream: &str,
-        play_token: &str,
+        ssrc: &str,
+        dst_url: &str,
+        dst_port: u16,
+        is_udp: bool,
+    ) -> bool {
+        let port = dst_port.to_string();
+        let udp = if is_udp { "1" } else { "0" };
+        self.call(
+            "startSendRtpTalk",
+            &[
+                ("vhost", "__defaultVhost__"),
+                ("app", "rtp"),
+                ("stream", stream),
+                ("ssrc", ssrc),
+                ("dst_url", dst_url),
+                ("dst_port", &port),
+                ("is_udp", udp),
+                ("only_audio", "1"),
+            ],
+        )
+        .await
+        .is_some()
+    }
+    pub async fn stop_send_rtp(&self, stream: &str, ssrc: &str) -> bool {
+        self.call(
+            "stopSendRtp",
+            &[
+                ("vhost", "__defaultVhost__"),
+                ("app", "rtp"),
+                ("stream", stream),
+                ("ssrc", ssrc),
+            ],
+        )
+        .await
+        .is_some()
+    }
+    async fn negotiate_typed(
+        &self,
+        stream: &str,
+        token: &str,
         sdp: String,
+        kind: &str,
     ) -> Option<(String, Option<String>)> {
         let mut url = self.base.join("index/api/webrtc").ok()?;
         url.query_pairs_mut()
             .append_pair("app", "rtp")
             .append_pair("stream", stream)
-            .append_pair("type", "play")
-            .append_pair("token", play_token);
+            .append_pair("type", kind)
+            .append_pair("token", token);
         let res = self
             .client
             .post(url)
@@ -301,6 +341,22 @@ impl Media {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         Some((sdp, session))
+    }
+    pub async fn negotiate(
+        &self,
+        stream: &str,
+        play_token: &str,
+        sdp: String,
+    ) -> Option<(String, Option<String>)> {
+        self.negotiate_typed(stream, play_token, sdp, "play").await
+    }
+    pub async fn negotiate_push(
+        &self,
+        stream: &str,
+        talk_token: &str,
+        sdp: String,
+    ) -> Option<(String, Option<String>)> {
+        self.negotiate_typed(stream, talk_token, sdp, "push").await
     }
     pub fn playback(&self, stream: &str, play_token: &str) -> String {
         let mut url = self.base.clone();
@@ -484,6 +540,59 @@ mod tests {
             node.hls_playback("wvp_act", "hlstok99")
                 .ends_with("/rtp/wvp_act/hls.m3u8?token=hlstok99")
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn t05_talk_push_webrtc_and_send_rtp_talk() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = Router::new()
+            .route(
+                "/index/api/webrtc",
+                post(|uri: axum::http::Uri, body: String| async move {
+                    assert_eq!(
+                        uri.query(),
+                        Some("app=rtp&stream=wvp_talk_1&type=push&token=ttok-1")
+                    );
+                    assert!(body.contains("m=audio"));
+                    Json(json!({"code":0,"type":"answer","id":"rtc-push-1","sdp":"v=0\r\nm=audio 9"}))
+                }),
+            )
+            .route(
+                "/index/api/{method}",
+                post(
+                    move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                        let tx = tx.clone();
+                        async move {
+                            tx.send((method.clone(), body)).await.unwrap();
+                            Json(json!({"code":0}))
+                        }
+                    },
+                ),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = Media::local(addr);
+        assert_eq!(
+            node.negotiate_push("wvp_talk_1", "ttok-1", "v=0\r\nm=audio 9".into())
+                .await,
+            Some(("v=0\r\nm=audio 9".into(), Some("rtc-push-1".into())))
+        );
+        assert!(
+            node.start_send_rtp_talk("wvp_talk_1", "0200000099", "127.0.0.1", 42000, true)
+                .await
+        );
+        let (m1, f1) = rx.recv().await.unwrap();
+        assert_eq!(m1, "startSendRtpTalk");
+        assert!(f1.contains("stream=wvp_talk_1"), "{f1}");
+        assert!(f1.contains("dst_url=127.0.0.1"), "{f1}");
+        assert!(f1.contains("dst_port=42000"), "{f1}");
+        assert!(f1.contains("only_audio=1"), "{f1}");
+        assert!(node.stop_send_rtp("wvp_talk_1", "0200000099").await);
+        let (m2, f2) = rx.recv().await.unwrap();
+        assert_eq!(m2, "stopSendRtp");
+        assert!(f2.contains("stream=wvp_talk_1"), "{f2}");
         task.abort();
     }
 }

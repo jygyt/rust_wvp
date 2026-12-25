@@ -1569,3 +1569,293 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
 
     sip_task.abort();
 }
+
+#[tokio::test]
+async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/t05.db?mode=rwc", dir.path().display());
+    let mut a = init(&url).await.unwrap();
+    let hook_key = "t".repeat(32);
+    a.hook = Some((hook_key.clone(), "node-t05".into()));
+
+    // Start mock ZLM supporting openRtpServer, webrtc(type=push), startSendRtpTalk, stopSendRtp, kick_session, closeRtpServer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_addr = listener.local_addr().unwrap();
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel(32);
+    let mock_zlm = Router::new()
+        .route(
+            "/index/api/webrtc",
+            post({
+                let zlm_tx = zlm_tx.clone();
+                move |uri: axum::http::Uri, body: String| {
+                    let zlm_tx = zlm_tx.clone();
+                    async move {
+                        zlm_tx
+                            .send(("webrtc".into(), uri.query().unwrap_or_default().to_owned(), body))
+                            .await
+                            .unwrap();
+                        Json(json!({"code":0,"type":"answer","id":"rtc-talk-1","sdp":"v=0\r\nm=audio 9"}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/index/api/{method}",
+            post({
+                let zlm_tx = zlm_tx.clone();
+                move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                    let zlm_tx = zlm_tx.clone();
+                    async move {
+                        zlm_tx.send((method.clone(), String::new(), body)).await.unwrap();
+                        Json(match method.as_str() {
+                            "openRtpServer" => json!({"code":0,"port":31002}),
+                            _ => json!({"code":0}),
+                        })
+                    }
+                }
+            }),
+        );
+    let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
+    a.talk.set_media_override_for_test(zlm::Media::local(zlm_addr)).await;
+
+    let (sip_state, ipc, sip_task) = sip::tests::camera_on_db(a.db.clone()).await;
+    a.presence = sip_state;
+
+    let r = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Admin-strong-pass-123","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Create a second operator with ptz:control + live:play to test 409 lock conflict.
+    assert_eq!(
+        call(
+            &a,
+            "roles",
+            &admin,
+            Some(json!({"name":"talker","description":"对讲员","actions":["device:list","live:play","ptz:control"],"scopes":["*"]})),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            "users",
+            &admin,
+            Some(json!({"username":"bob","password":"Bob-strong-pass-1234","roles":["talker"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let bob_login = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"bob","password":"Bob-strong-pass-1234"})),
+    )
+    .await;
+    let bob = bob_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let ch_id: String = sqlx::query_scalar(
+        "SELECT channel_id FROM channels WHERE device_id='34020000001320000001' LIMIT 1",
+    )
+    .fetch_one(&a.db)
+    .await
+    .unwrap();
+
+    // 1. Admin starts GB28181 Broadcast talk.
+    let start_res = call(
+        &a,
+        &format!("channels/{ch_id}/talk/start"),
+        &admin,
+        Some(json!({"mode":"broadcast"})),
+    )
+    .await;
+    assert_eq!(start_res.status(), 200);
+    let started: Value = serde_json::from_slice(
+        &axum::body::to_bytes(start_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let talk_lease = started["lease"].as_str().unwrap().to_owned();
+    let talk_stream = started["stream"].as_str().unwrap().to_owned();
+    let talk_token = started["talk_token"].as_str().unwrap().to_owned();
+    assert!(talk_stream.starts_with("wvp_talk_"), "{talk_stream}");
+
+    // 2. Second user attempting to talk on the same channel gets 409 with holder="admin".
+    let conflict = call(
+        &a,
+        &format!("channels/{ch_id}/talk/start"),
+        &bob,
+        Some(json!({"mode":"broadcast"})),
+    )
+    .await;
+    assert_eq!(conflict.status(), 409);
+    let conflict_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(conflict.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conflict_body["holder"], "admin");
+
+    // 3. Platform must send SIP MESSAGE Broadcast notify to device.
+    let mut buf = [0u8; 4096];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let bcast_msg = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(bcast_msg.contains("<CmdType>Broadcast</CmdType>"), "{bcast_msg}");
+    assert!(bcast_msg.contains("<TargetID>34020000001320000010</TargetID>"), "{bcast_msg}");
+
+    // 4. Device sends reverse INVITE with audio SDP -> platform answers 200 OK and calls ZLM startSendRtpTalk.
+    let dev_sdp = "v=0\r\no=34020000001320000001 0 0 IN IP4 127.0.0.1\r\ns=Broadcast\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 43000 RTP/AVP 8\r\na=recvonly\r\na=rtpmap:8 PCMA/8000\r\n";
+    let dev_invite = format!(
+        "INVITE sip:34020000002000000001@3402000000 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bKbcast1;rport\r\nFrom: <sip:34020000001320000001@3402000000>;tag=devb1\r\nTo: <sip:34020000002000000001@3402000000>\r\nCall-ID: bcast-call-1@localhost\r\nCSeq: 1 INVITE\r\nSubject: 34020000001320000010:0,34020000002000000001:0\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{dev_sdp}",
+        dev_sdp.len()
+    );
+    ipc.send(dev_invite.as_bytes()).await.unwrap();
+    let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let ok_reply = std::str::from_utf8(&buf[..n2]).unwrap();
+    assert!(ok_reply.starts_with("SIP/2.0 200 OK"), "{ok_reply}");
+    assert!(ok_reply.contains("m=audio 31002 RTP/AVP 8"), "{ok_reply}");
+
+    // Wait for ZLM startSendRtpTalk call.
+    let mut saw_start_talk = false;
+    for _ in 0..4 {
+        let (method, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if method == "startSendRtpTalk" {
+            assert!(body.contains(&format!("stream={talk_stream}")), "{body}");
+            assert!(body.contains("dst_port=43000"), "{body}");
+            saw_start_talk = true;
+            break;
+        }
+    }
+    assert!(saw_start_talk, "expected ZLM startSendRtpTalk");
+
+    // 5. on_publish hook verifies single-use talk_token and rejects replay.
+    let send_publish = |tok: &str| {
+        let app = a.clone();
+        let key = hook_key.clone();
+        let st = talk_stream.clone();
+        let tok = tok.to_owned();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/hooks/zlm/on_publish")
+                .header("content-type", "application/json")
+                .header("x-wvp-hook", key)
+                .body(Body::from(
+                    json!({
+                        "mediaServerId": "node-t05",
+                        "app": "rtp",
+                        "vhost": "__defaultVhost__",
+                        "stream": st,
+                        "params": format!("token={tok}")
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = router(app).oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    assert_eq!(send_publish("bad-token").await["code"], 401);
+    assert_eq!(send_publish(&talk_token).await["code"], 0);
+    assert_eq!(send_publish(&talk_token).await["code"], 401);
+
+    // 6. Browser WebRTC push negotiation uses type=push and binds session id.
+    let rtc_res = call(
+        &a,
+        &format!("channels/{ch_id}/talk/webrtc"),
+        &admin,
+        Some(json!({"lease":talk_lease,"sdp":"v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})),
+    )
+    .await;
+    assert_eq!(rtc_res.status(), 200);
+
+    // 7. Admin logout releases the talk lock immediately and triggers ZLM cleanup so Bob can start.
+    assert_eq!(call(&a, "logout", &admin, Some(json!({}))).await.status(), 200);
+    let status_after = call(&a, &format!("channels/{ch_id}/talk"), &bob, None).await;
+    assert_eq!(status_after.status(), 200);
+    let st_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(status_after.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_json["active"], false);
+
+    // Drain ZLM calls to confirm stopSendRtp & kick_session happened on cleanup.
+    let mut saw_stop = false;
+    let mut saw_kick = false;
+    while let Ok((m, _, _)) = zlm_rx.try_recv() {
+        if m == "stopSendRtp" {
+            saw_stop = true;
+        }
+        if m == "kick_session" {
+            saw_kick = true;
+        }
+    }
+    assert!(saw_stop, "expected stopSendRtp on cleanup");
+    assert!(saw_kick, "expected kick_session on cleanup");
+
+    // 8. Bob can now acquire talk lock in sendrecv mode and explicitly stop.
+    let bob_start = call(
+        &a,
+        &format!("channels/{ch_id}/talk/start"),
+        &bob,
+        Some(json!({"mode":"sendrecv"})),
+    )
+    .await;
+    assert_eq!(bob_start.status(), 200);
+    let bob_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bob_start.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bob_lease = bob_body["lease"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/talk/stop"),
+            &bob,
+            Some(json!({"lease":bob_lease})),
+        )
+        .await
+        .status(),
+        204
+    );
+
+    sip_task.abort();
+    zlm_srv.abort();
+}

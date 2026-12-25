@@ -812,6 +812,7 @@ pub async fn kick_user(
     }
     let _ = a.auth.manager.kick_out("login", &username).await;
     let revoked = a.live.revoke_account(&username).await;
+    a.talk.revoke_account(&a.presence, &username).await;
     crate::audit::record(
         &a.db,
         &caller,

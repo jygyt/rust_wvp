@@ -5,6 +5,7 @@ mod live;
 mod share;
 mod sip;
 mod store;
+mod talk;
 mod transcode;
 mod zlm;
 use auth::{account, authorize};
@@ -27,6 +28,7 @@ struct App {
     auth: SaTokenState,
     presence: sip::Shared,
     live: live::Pool,
+    talk: talk::TalkPool,
     settings: Arc<sip::settings::Settings>,
     hook: Option<(String, String)>,
     transcoder: Arc<dyn transcode::TranscodeWorker>,
@@ -94,6 +96,7 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
         presence: Default::default(),
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
         live: Default::default(),
+        talk: Default::default(),
         hook,
         transcoder: Arc::new(transcode::NoopTranscodeWorker),
     };
@@ -112,8 +115,10 @@ async fn logout(
     h: HeaderMap,
 ) -> Result<[(header::HeaderName, &'static str); 1], Code> {
     let actor = account(&a, &h).await.ok();
-    a.live.logout(token(&h)?.as_str()).await;
-    a.auth.manager.logout(&token(&h)?).await.map_err(internal)?;
+    let tok = token(&h)?;
+    a.live.logout(tok.as_str()).await;
+    a.talk.logout(&a.presence, tok.as_str()).await;
+    a.auth.manager.logout(&tok).await.map_err(internal)?;
     if let Some(u) = actor {
         audit::record(&a.db, &u, "auth.logout", &u, "").await;
     }
@@ -764,6 +769,11 @@ fn router(a: App) -> Router {
             post(sip::ptz::home_position),
         )
         .route("/api/v1/channels/{id}/ptz/aux", post(sip::ptz::aux_control))
+        .route("/api/v1/channels/{id}/talk", get(talk::status))
+        .route("/api/v1/channels/{id}/talk/start", post(talk::start))
+        .route("/api/v1/channels/{id}/talk/webrtc", post(talk::offer))
+        .route("/api/v1/channels/{id}/talk/renew", post(talk::renew))
+        .route("/api/v1/channels/{id}/talk/stop", post(talk::stop))
         .route("/api/v1/live-sessions", get(live::list).post(live::start))
         .route("/api/v1/live-sessions/{id}/renew", post(live::renew))
         .route("/api/v1/live-sessions/{id}/stop", post(live::stop))
@@ -799,6 +809,7 @@ fn router(a: App) -> Router {
         .route("/hooks/zlm/on_play", post(hook::play))
         .route("/hooks/zlm/on_flow_report", post(hook::flow_report))
         .route("/hooks/zlm/on_stream_none_reader", post(hook::none_reader))
+        .route("/hooks/zlm/on_publish", post(hook::publish))
         .with_state(a)
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))
 }

@@ -51,7 +51,24 @@ impl Presence {
             let (name, v) = line.split_once(':')?;
             h.insert(name.to_ascii_lowercase(), v.trim());
         }
-        let route = self.routes.get(*h.get("call-id")?)?;
+        let Some(route) = self.routes.get(*h.get("call-id")?) else {
+            if first.starts_with("BYE ")
+                && let Some(bcast) = self.broadcast_calls.get(*h.get("call-id")?)
+                && bcast.peer == peer
+                && h.get("to").is_some_and(|t| t.ends_with(&bcast.local_tag))
+            {
+                let req = super::Request {
+                    method: "BYE",
+                    uri: "",
+                    id: "",
+                    body: "".into(),
+                    seq: 0,
+                    headers: h,
+                };
+                return Some(req.response(peer, "200 OK", ""));
+            }
+            return None;
+        };
         if route.peer != peer {
             return None;
         }

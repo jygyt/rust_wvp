@@ -105,6 +105,8 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 
 选中正在播放的画面，展开「云台」。八方向、变焦及停止使用 SIP DeviceControl。前端在窗口失焦和切换控制对象时尝试停转，后端每次点动 350 ms 后排队发送停止，UDP 额外重发一次。返回 202 仅代表入队，无法保证物理设备已执行。请先在测试设备上确认停止行为。云台面板同时按折叠分区提供**预置位管理**（`GET/POST /api/v1/channels/{id}/presets`、`POST /api/v1/channels/{id}/presets/query` 对应 `PresetQuery` 与 `PTZCmd` `0x81`/`0x82`/`0x83`，支持备注重命名与删除确认）、**巡航组**（`POST /api/v1/channels/{id}/ptz/cruise` 对应 `0x84`–`0x88`）、**看守位**（`POST /api/v1/channels/{id}/ptz/home` 对应 `<HomePosition>` XML）及**光圈/聚焦/雨刷**（`POST /api/v1/channels/{id}/ptz/aux` 对应 `0x41`/`0x42`/`0x44`/`0x48`/`0x40`/`0x8C`/`0x8D`），所有扩展控制均复用同角色 `ptz:control` 通道联检并写入审计日志。升级时为内置管理员一次性补充 sip:configure、ptz:control，云台点动同时校验 live:play、目标通道及当前观看租约。
 
+- **语音广播与双向对讲**：监控墙右侧支持展开「语音对讲」（`GET /api/v1/channels/{id}/talk`、`POST /talk/start`、`/talk/webrtc`、`/talk/renew`、`/talk/stop`），兼容标准 GB/T 28181 `Broadcast`（平台发 `MESSAGE` 广播通知、接收设备反发 `INVITE` 并调用 ZLM `startSendRtpTalk`）与厂商 `sendrecv` 模式。浏览器上行采用 WebRTC `type=push`（独立单次 `talk_token`，由 `/hooks/zlm/on_publish` 校验防重用），同通道加排他占用锁（冲突返回 `409` 并标明占用者），支持 60 秒续租自动超时释放、静音/挂断及退出登录/踢下线立即释放并调用 `stopSendRtp`/`kick_session`。
+
 ## 可选的 ZLM 回调与逐连接撤权
 
 支持 `on_stream_changed`、`on_play`、`on_flow_report` 与 `on_stream_none_reader` 四个回调。默认禁用。Rust 启动前设置 WVP_HOOK_NODE 为媒体节点 ID，WVP_HOOK_KEY 为独立的高熵随机密钥（至少 32 字节）。通过可信反向代理验证 ZLM 来源，覆盖外部传入的 X-WVP-Hook 头并写入该密钥，仅将 `/hooks/zlm/*` 转给回环管理端。禁止使用管理端会话或 ZLM API 密钥代替。没有部署该代理时保持禁用。

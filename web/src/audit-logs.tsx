@@ -40,6 +40,8 @@ export const ACTION_LABELS: Record<string, string> = {
   "ptz.cruise.stop": "停止巡航",
   "ptz.home": "设置看守位",
   "ptz.aux": "光圈/聚焦/雨刷控制",
+  "talk.start": "发起语音对讲",
+  "talk.stop": "结束语音对讲",
   "live.revoke": "断开观看者",
   "share.create": "创建分享链接",
   "share.revoke": "撤销分享链接",
