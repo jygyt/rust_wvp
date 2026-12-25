@@ -86,7 +86,7 @@
   - 前端：新增「国标级联」页，配置多上级平台、通道授权树、编号冲突提示与级联活跃推流诊断。
   - 验收：两个模拟上级平台使用不同国标编号，分别验证注册、目录推送、实时点播（复用本地源流互不干扰）、回放 `INFO` 转发、PTZ 与掉线重连全通过。
 
-- [x] **T12 Cargo Workspace 模块拆分与 Prometheus 可观测性**
+- [x] **T12 Cargo Workspace 模块拆分与 Prometheus 可观测性**（`7f79802`）
   - 后端：按 `docs/architecture.md` 稳定边界整理为 `crates/core`、`crates/storage`、`crates/sip`、`crates/media`、`crates/cascade`、`crates/server`，杜绝循环依赖；统一接入 `tracing` 关联字段（`request_id`/`call_id`/`stream_id`/`lease_id`，自动脱敏）；暴露 `/metrics` Prometheus 指标端点（在线率、SIP 事务耗时/成功率、RTP 端口余量、活跃源流与观看数、录像写入异常）。
   - 验收：全 workspace `cargo clippy --workspace --locked --all-targets -- -D warnings` 与 `cargo test --workspace --locked` 全绿。
 
