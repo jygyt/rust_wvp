@@ -288,6 +288,110 @@ struct ListPageQuery {
     business_group: String,
 }
 
+struct ProtocolCounts {
+    onvif_total: usize,
+    onvif_online: usize,
+    jt808_total: usize,
+    jt808_online: usize,
+    vendor_total: usize,
+    vendor_online: usize,
+}
+
+async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCounts, Code> {
+    let (all_ch, allowed) = auth::allowed_channels_for_action(db, user, "device:list").await?;
+
+    let mut out = ProtocolCounts {
+        onvif_total: 0,
+        onvif_online: 0,
+        jt808_total: 0,
+        jt808_online: 0,
+        vendor_total: 0,
+        vendor_online: 0,
+    };
+
+    // ONVIF devices visible to user
+    let onvif_rows: Vec<(String, String)> =
+        wvp_storage::db::query_as("SELECT id,status FROM onvif_devices")
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+    for (id, st) in onvif_rows {
+        let visible = if all_ch {
+            true
+        } else {
+            let chs: Vec<String> = wvp_storage::db::query_scalar(
+                "SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?",
+            )
+            .bind(&id)
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+            chs.iter().any(|c| allowed.contains(c))
+        };
+        if visible {
+            out.onvif_total += 1;
+            if st == "online" {
+                out.onvif_online += 1;
+            }
+        }
+    }
+
+    // JT/T 808 terminals visible to user
+    let jt_rows: Vec<(String, String)> =
+        wvp_storage::db::query_as("SELECT gb_device_id,status FROM jt808_terminals")
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+    for (gb_dev, st) in jt_rows {
+        let visible = if all_ch {
+            true
+        } else {
+            let chs: Vec<String> =
+                wvp_storage::db::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
+                    .bind(&gb_dev)
+                    .fetch_all(db)
+                    .await
+                    .map_err(internal)?;
+            chs.iter().any(|c| allowed.contains(c))
+        };
+        if visible {
+            out.jt808_total += 1;
+            if st == "online" {
+                out.jt808_online += 1;
+            }
+        }
+    }
+
+    // Vendor SDK / ISUP devices visible to user
+    let vendor_rows: Vec<(String, String)> =
+        wvp_storage::db::query_as("SELECT id,status FROM vendor_devices")
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+    for (vid, st) in vendor_rows {
+        let visible = if all_ch {
+            true
+        } else {
+            let chs: Vec<String> = wvp_storage::db::query_scalar(
+                "SELECT channel_id FROM vendor_channels WHERE vendor_device_id=?",
+            )
+            .bind(&vid)
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+            chs.iter().any(|c| allowed.contains(c))
+        };
+        if visible {
+            out.vendor_total += 1;
+            if st == "online" {
+                out.vendor_online += 1;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 async fn devices(
     State(a): State<App>,
     h: HeaderMap,
@@ -377,6 +481,9 @@ async fn devices(
         })
         .collect();
     if pq.page.is_some() || pq.page_size.is_some() {
+        let ext = count_external_protocols(&a.db, &user).await?;
+        let all_total = cnt_total + ext.onvif_total + ext.jt808_total + ext.vendor_total;
+        let all_online = cnt_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
         let total = items.len();
         let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
@@ -396,6 +503,18 @@ async fn devices(
                 "pending": cnt_pending,
                 "unconfigured": cnt_unconfigured,
                 "issues": cnt_issues,
+                "all_total": all_total,
+                "all_online": all_online,
+                "by_protocol": {
+                    "gb28181": cnt_total,
+                    "gb28181_online": cnt_online,
+                    "onvif": ext.onvif_total,
+                    "onvif_online": ext.onvif_online,
+                    "jt808": ext.jt808_total,
+                    "jt808_online": ext.jt808_online,
+                    "vendor": ext.vendor_total,
+                    "vendor_online": ext.vendor_online,
+                },
             }
         })));
     }
@@ -1566,6 +1685,9 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     let storage = a.cloud_record.storage_summary(&a.db).await;
     let alarms_pending = alarm::count_pending(&a.db, vis_all, &vis_ch).await;
     let media_nodes = a.media.summary(&a.db).await;
+    let ext = count_external_protocols(&a.db, &user).await?;
+    let all_total = devices.len() + ext.onvif_total + ext.jt808_total + ext.vendor_total;
+    let all_online = dev_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
     Ok(Json(json!({
         "devices": {
             "total": devices.len(),
@@ -1573,6 +1695,18 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
             "offline": dev_offline,
             "pending": dev_pending,
             "unconfigured": dev_unconfigured,
+            "all_total": all_total,
+            "all_online": all_online,
+            "by_protocol": {
+                "gb28181": devices.len(),
+                "gb28181_online": dev_online,
+                "onvif": ext.onvif_total,
+                "onvif_online": ext.onvif_online,
+                "jt808": ext.jt808_total,
+                "jt808_online": ext.jt808_online,
+                "vendor": ext.vendor_total,
+                "vendor_online": ext.vendor_online,
+            },
             "issues": sync_issues,
         },
         "channels": {

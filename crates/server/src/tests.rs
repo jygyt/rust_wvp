@@ -9132,3 +9132,172 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
     parent_task.abort();
     zlm_srv.abort();
 }
+
+#[tokio::test]
+async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("multi_proto_page.db").display()
+    ))
+    .await
+    .unwrap();
+
+    let setup = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password": "AdminPassword1234", "setup": true})),
+    )
+    .await;
+    assert_eq!(setup.status(), Code::NO_CONTENT);
+    let admin_cookie = cookie(&setup);
+
+    // 1. Seed 1 offline GB28181 device, 3 ONVIF devices (2 online, 1 offline),
+    //    2 JT/T 808 terminals (1 online, 1 offline), and 2 Vendor devices (1 online, 1 offline).
+    assert_eq!(
+        call(
+            &app,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id": "34020000001320000001", "name": "国标离线机"})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+    for i in 1..=3 {
+        let st = if i <= 2 { "online" } else { "offline" };
+        let gbid = format!("8200000000132000000{i}");
+        wvp_storage::db::query(
+            "INSERT INTO devices(id,name,source_type) VALUES(?,?,'onvif')",
+        )
+        .bind(&gbid)
+        .bind(format!("ONVIF-{i}"))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        wvp_storage::db::query(
+            "INSERT INTO onvif_devices(id,name,xaddr,manufacturer,model,gb_device_id,status) VALUES(?,?,?,'HIKVISION','DS-2CD',?,?)",
+        )
+        .bind(format!("od-{i}"))
+        .bind(format!("ONVIF相机-{i}"))
+        .bind(format!("http://192.0.2.{i}/onvif/device_service"))
+        .bind(&gbid)
+        .bind(st)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    for i in 1..=2 {
+        let st = if i == 1 { "online" } else { "offline" };
+        let gbid = format!("8100000000132000000{i}");
+        wvp_storage::db::query(
+            "INSERT INTO jt808_terminals(id,phone,name,plate_no,protocol_version,channel_count,gb_device_id,status) VALUES(?,?,?,?,'2019',4,?,?)",
+        )
+        .bind(format!("jt-{i}"))
+        .bind(format!("1380013800{i}"))
+        .bind(format!("车载终端-{i}"))
+        .bind(format!("京A0000{i}"))
+        .bind(&gbid)
+        .bind(st)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    wvp_storage::db::query(
+        "INSERT INTO vendor_gateways(id,name,vendor,listen_addr,enabled) VALUES('vg-1','海康ISUP','hikvision_isup','',1)",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    for i in 1..=2 {
+        let st = if i == 1 { "online" } else { "offline" };
+        wvp_storage::db::query(
+            "INSERT INTO vendor_devices(id,gateway_id,device_code,name,model,gb_device_id,status) VALUES(?,'vg-1',?,?,'NVR',?,?)",
+        )
+        .bind(format!("vd-{i}"))
+        .bind(format!("HK-DEV-{i}"))
+        .bind(format!("厂商设备-{i}"))
+        .bind(format!("8300000000132000000{i}"))
+        .bind(st)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+
+    // 2. Verify /api/v1/devices?page=1&page_size=25 returns accurate all_total (1+3+2+2=8)
+    //    and all_online (0+2+1+1=4) across all 4 protocols!
+    let dev_res = call(&app, "devices?page=1&page_size=25", &admin_cookie, None).await;
+    assert_eq!(dev_res.status(), Code::OK);
+    let dev_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dev_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dev_json["counts"]["total"], 1);
+    assert_eq!(dev_json["counts"]["online"], 0);
+    assert_eq!(dev_json["counts"]["all_total"], 8);
+    assert_eq!(dev_json["counts"]["all_online"], 4);
+    assert_eq!(dev_json["counts"]["by_protocol"]["onvif"], 3);
+    assert_eq!(dev_json["counts"]["by_protocol"]["onvif_online"], 2);
+    assert_eq!(dev_json["counts"]["by_protocol"]["jt808"], 2);
+    assert_eq!(dev_json["counts"]["by_protocol"]["jt808_online"], 1);
+    assert_eq!(dev_json["counts"]["by_protocol"]["vendor"], 2);
+    assert_eq!(dev_json["counts"]["by_protocol"]["vendor_online"], 1);
+
+    // 3. Verify /api/v1/overview also exposes matching multi-protocol all_total & all_online!
+    let ov_res = call(&app, "overview", &admin_cookie, None).await;
+    assert_eq!(ov_res.status(), Code::OK);
+    let ov_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ov_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ov_json["devices"]["all_total"], 8);
+    assert_eq!(ov_json["devices"]["all_online"], 4);
+
+    // 4. Verify server-side pagination + search + status filter on ONVIF, JT/T 808, and Vendor devices!
+    let onvif_p1 = call(
+        &app,
+        "onvif/devices?page=1&page_size=2&status=online",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(onvif_p1.status(), Code::OK);
+    let onvif_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(onvif_p1.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(onvif_json["total"], 2);
+    assert_eq!(onvif_json["items"].as_array().unwrap().len(), 2);
+
+    let jt_p = call(
+        &app,
+        "jt808/terminals?page=1&page_size=1&q=13800138001",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(jt_p.status(), Code::OK);
+    let jt_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(jt_p.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jt_json["total"], 1);
+    assert_eq!(jt_json["items"][0]["phone"], "13800138001");
+
+    let vd_p = call(
+        &app,
+        "vendor/devices?page=1&page_size=1&status=offline",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(vd_p.status(), Code::OK);
+    let vd_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(vd_p.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vd_json["total"], 1);
+    assert_eq!(vd_json["items"][0]["device_code"], "HK-DEV-2");
+}

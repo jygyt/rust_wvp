@@ -555,6 +555,18 @@ function Devices({
       pending: number;
       unconfigured: number;
       issues: number;
+      all_total?: number;
+      all_online?: number;
+      by_protocol?: {
+        gb28181: number;
+        gb28181_online: number;
+        onvif: number;
+        onvif_online: number;
+        jt808: number;
+        jt808_online: number;
+        vendor: number;
+        vendor_online: number;
+      };
     } | null>(null),
     [channelsRev, setChannelsRev] = useState(0),
     [sseState, setSseState] = useState<"connecting" | "live" | "reconnecting">(
@@ -695,6 +707,18 @@ function Devices({
           pending: number;
           unconfigured: number;
           issues: number;
+          all_total?: number;
+          all_online?: number;
+          by_protocol?: {
+            gb28181: number;
+            gb28181_online: number;
+            onvif: number;
+            onvif_online: number;
+            jt808: number;
+            jt808_online: number;
+            vendor: number;
+            vendor_online: number;
+          };
         };
       }>("devices?" + qs.toString());
       if (seq !== pageReqRef.current) return;
@@ -935,6 +959,9 @@ function Devices({
     0;
   const onlineCount =
     devCounts?.online ?? rows?.filter((d) => d.status === "online").length ?? 0;
+  const allDevicesTotal = devCounts?.all_total ?? rows?.length ?? 0;
+  const allDevicesOnline = devCounts?.all_online ?? onlineCount;
+  const protoCounts = devCounts?.by_protocol;
 
   const results = devPageItems;
   const devTotalPages = Math.max(1, Math.ceil(devPageTotal / devPageSize));
@@ -1416,12 +1443,14 @@ function Devices({
                             "side-item-badge" + (issueCount > 0 ? " warn" : "")
                           }
                           title={
-                            issueCount > 0
-                              ? `${issueCount} 台异常 / ${rows.length} 台总计`
-                              : `${onlineCount} 台在线 / ${rows.length} 台总计`
+                            protoCounts
+                              ? `总计 ${allDevicesTotal} 台（在线 ${allDevicesOnline}）· 国标 ${protoCounts.gb28181} · ONVIF ${protoCounts.onvif} · 808 ${protoCounts.jt808} · 厂商 ${protoCounts.vendor}`
+                              : issueCount > 0
+                                ? `${issueCount} 台异常 / ${allDevicesTotal} 台总计`
+                                : `${allDevicesOnline} 台在线 / ${allDevicesTotal} 台总计`
                           }
                         >
-                          {issueCount > 0 ? `${issueCount} 异常` : rows.length}
+                          {issueCount > 0 ? `${issueCount} 异常` : allDevicesTotal}
                         </span>
                       )}
                     </button>
@@ -1430,10 +1459,17 @@ function Devices({
             </div>
           ))}
           <div className="side-footer">
-            <div className="side-footer-row">
-              <span>国标在线</span>
+            <div
+              className="side-footer-row"
+              title={
+                protoCounts
+                  ? `国标 ${protoCounts.gb28181_online}/${protoCounts.gb28181} · ONVIF ${protoCounts.onvif_online}/${protoCounts.onvif} · 808 ${protoCounts.jt808_online}/${protoCounts.jt808} · 厂商 ${protoCounts.vendor_online}/${protoCounts.vendor}`
+                  : undefined
+              }
+            >
+              <span>设备在线</span>
               <strong className="mono">
-                {rows ? `${onlineCount} / ${rows.length}` : "—"}
+                {rows || devCounts ? `${allDevicesOnline} / ${allDevicesTotal}` : "—"}
               </strong>
             </div>
             {updated && (
@@ -1647,7 +1683,7 @@ function Devices({
                       <Cctv size={14} />
                       国标 GB/T 28181
                       <span className="proto-tab-count">
-                        {rows?.length ?? "—"}
+                        {protoCounts?.gb28181 ?? rows?.length ?? "—"}
                       </span>
                     </button>
                     <button
@@ -1658,6 +1694,9 @@ function Devices({
                     >
                       <Car size={14} />
                       车载部标 JT/T 808
+                      <span className="proto-tab-count">
+                        {protoCounts?.jt808 ?? "—"}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1667,6 +1706,9 @@ function Devices({
                     >
                       <Radar size={14} />
                       ONVIF 摄像机
+                      <span className="proto-tab-count">
+                        {protoCounts?.onvif ?? "—"}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1676,6 +1718,9 @@ function Devices({
                     >
                       <Cpu size={14} />
                       厂商 SDK / ISUP
+                      <span className="proto-tab-count">
+                        {protoCounts?.vendor ?? "—"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1689,7 +1734,10 @@ function Devices({
                       choose(channel);
                       view("live");
                     }}
-                    onChanged={() => void load()}
+                    onChanged={() => {
+                      void load();
+                      void loadDevicePage();
+                    }}
                   />
                 ) : deviceProto === "onvif" ? (
                   <OnvifPanel
@@ -1701,7 +1749,10 @@ function Devices({
                       view("live");
                     }}
                     onOpenDiscover={() => setOnvifOpen(true)}
-                    onChanged={() => void load()}
+                    onChanged={() => {
+                      void load();
+                      void loadDevicePage();
+                    }}
                   />
                 ) : deviceProto === "vendor" ? (
                   <VendorSdkPanel
@@ -1712,7 +1763,10 @@ function Devices({
                       choose(channel);
                       view("live");
                     }}
-                    onChanged={() => void load()}
+                    onChanged={() => {
+                      void load();
+                      void loadDevicePage();
+                    }}
                   />
                 ) : (
                   <>
@@ -2213,6 +2267,7 @@ function Devices({
                   onEnrolled={() => {
                     setDeviceProto("onvif");
                     void load();
+                    void loadDevicePage();
                   }}
                 />
               )}

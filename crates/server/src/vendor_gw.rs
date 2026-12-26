@@ -842,7 +842,23 @@ pub async fn sync_gateway(
     Ok(Json(json!({"devices": synced})))
 }
 
-pub async fn list_devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+#[derive(Deserialize, Default)]
+pub struct VendorListQuery {
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+pub async fn list_devices(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Query(pq): axum::extract::Query<VendorListQuery>,
+) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
     let rows = wvp_storage::db::query(
@@ -851,6 +867,11 @@ pub async fn list_devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Val
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
+    let kw = pq.q.trim().to_ascii_lowercase();
+    let st_f = pq.status.trim().to_ascii_lowercase();
+    let mut cnt_total = 0usize;
+    let mut cnt_online = 0usize;
+    let mut cnt_offline = 0usize;
     let mut out = Vec::new();
     for r in rows {
         let vid: String = r.get("id");
@@ -879,19 +900,71 @@ pub async fn list_devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Val
         if !all_ch && channels.is_empty() {
             continue;
         }
+        let gateway_name: String = r.get("gateway_name");
+        let vendor: String = r.get("vendor");
+        let device_code: String = r.get("device_code");
+        let name: String = r.get("name");
+        let model: String = r.get("model");
+        let gb_device_id: String = r.get("gb_device_id");
+        let status: String = r.get("status");
+        cnt_total += 1;
+        if status == "online" {
+            cnt_online += 1;
+        } else {
+            cnt_offline += 1;
+        }
+        if !kw.is_empty()
+            && !name.to_ascii_lowercase().contains(&kw)
+            && !device_code.to_ascii_lowercase().contains(&kw)
+            && !gateway_name.to_ascii_lowercase().contains(&kw)
+            && !vendor.to_ascii_lowercase().contains(&kw)
+            && !model.to_ascii_lowercase().contains(&kw)
+            && !gb_device_id.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
+        if !st_f.is_empty() && st_f != "all" {
+            let ok = if st_f == "online" {
+                status == "online"
+            } else {
+                status != "online"
+            };
+            if !ok {
+                continue;
+            }
+        }
         out.push(json!({
             "id": vid,
             "gateway_id": r.get::<String, _>("gateway_id"),
-            "gateway_name": r.get::<String, _>("gateway_name"),
-            "vendor": r.get::<String, _>("vendor"),
-            "device_code": r.get::<String, _>("device_code"),
-            "name": r.get::<String, _>("name"),
-            "model": r.get::<String, _>("model"),
-            "gb_device_id": r.get::<String, _>("gb_device_id"),
-            "status": r.get::<String, _>("status"),
+            "gateway_name": gateway_name,
+            "vendor": vendor,
+            "device_code": device_code,
+            "name": name,
+            "model": model,
+            "gb_device_id": gb_device_id,
+            "status": status,
             "last_seen": r.get::<Option<i64>, _>("last_seen"),
             "channels": channels,
         }));
+    }
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = out.len();
+        let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "total": cnt_total,
+                "online": cnt_online,
+                "offline": cnt_offline,
+            }
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

@@ -26,6 +26,18 @@ type OverviewData = {
     offline: number;
     pending: number;
     unconfigured: number;
+    all_total?: number;
+    all_online?: number;
+    by_protocol?: {
+      gb28181: number;
+      gb28181_online: number;
+      onvif: number;
+      onvif_online: number;
+      jt808: number;
+      jt808_online: number;
+      vendor: number;
+      vendor_online: number;
+    };
     issues: DeviceIssue[];
   };
   channels: {
@@ -194,10 +206,12 @@ export function Overview({
 
       {(() => {
         if (!data) return null;
+        const allDevTotal = dev ? (dev.all_total ?? dev.total) : 0;
+        const allDevOnline = dev ? (dev.all_online ?? dev.online) : 0;
         const step1 = (data.media_nodes?.online ?? 0) > 0;
-        const step2 = (dev?.total ?? 0) > 0;
+        const step2 = allDevTotal > 0;
         const step3 = data.sip.running;
-        const step4 = (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0;
+        const step4 = allDevOnline > 0 && (ch?.total ?? 0) > 0;
         const step5 = Boolean(firstFrameAt) || (live?.sources ?? 0) > 0;
         const doneCount = [step1, step2, step3, step4, step5].filter(Boolean).length;
         if (doneCount === 5) return null;
@@ -226,10 +240,10 @@ export function Overview({
                 },
                 {
                   done: step2,
-                  title: "2. 登记或自动发现首台国标设备",
+                  title: "2. 登记或自动发现首台设备",
                   desc: step2
-                    ? `已登记 ${dev?.total} 台设备档案`
-                    : "录入 20 位国标设备编号，或配置全局默认 SIP 密码自动入库",
+                    ? `已接入 ${allDevTotal} 台设备（国标 ${dev?.total ?? 0} · ONVIF ${dev?.by_protocol?.onvif ?? 0}）`
+                    : "录入 20 位国标设备编号、使用 ONVIF 发现或配置全局默认 SIP 密码自动入库",
                   actionLabel: "登记设备",
                   onAction: onAddDevice,
                   showAction: canAdd,
@@ -248,13 +262,13 @@ export function Overview({
                   done: step4,
                   title: "4. 摄像机上线并同步通道目录",
                   desc: step4
-                    ? `已有 ${dev?.online} 台设备在线、${ch?.total} 路通道就绪`
-                    : data.devices.online > 0
+                    ? `已有 ${allDevOnline} 台设备在线、${ch?.total} 路通道就绪`
+                    : allDevOnline > 0
                       ? "设备已上线，尚未收到通道。请检查目录同步结果。"
-                      : "将 SIP 参数填入摄像机，注册成功后等待自动同步目录。",
-                  actionLabel: data.devices.online > 0 ? "检查目录" : "检查注册",
+                      : "将 SIP 参数填入摄像机或通过 ONVIF 接入，等待通道就绪。",
+                  actionLabel: allDevOnline > 0 ? "检查目录" : "检查注册",
                   onAction: () => onDrillDevices("all"),
-                  showAction: data.devices.total > 0,
+                  showAction: allDevTotal > 0,
                 },
                 {
                   done: step5,
@@ -336,14 +350,14 @@ export function Overview({
               </tbody>
             </table>
           </div>
-        ) : dev && dev.total === 0 ? (
+        ) : dev && (dev.all_total ?? dev.total) === 0 ? (
           <EmptyState
             compact
             icon={<Server size={20} />}
             title="暂无可见设备档案"
             description={
               canAdd
-                ? "请先登记设备，再在顶栏「SIP 设置」配置接入密码以完成注册与目录同步。"
+                ? "请先登记设备或通过 ONVIF 发现接入，再在顶栏「SIP 设置」配置接入密码以完成注册与目录同步。"
                 : "请联系管理员分配设备或通道范围。"
             }
             action={
@@ -358,8 +372,8 @@ export function Overview({
           <div className="ov-healthy">
             <CircleCheck size={15} />
             <span>
-              当前没有离线设备或目录同步异常（共 {dev?.total ?? "—"} 台设备，
-              {dev?.online ?? "—"} 台在线）。
+              当前没有离线设备或目录同步异常（共 {dev ? (dev.all_total ?? dev.total) : "—"} 台设备，
+              {dev ? (dev.all_online ?? dev.online) : "—"} 台在线）。
             </span>
           </div>
         ) : (
@@ -441,26 +455,37 @@ export function Overview({
           >
             <span className="ov-label">设备在线</span>
             <strong className="num">
-              {dev ? `${dev.online} / ${dev.total}` : "—"}
+              {dev
+                ? `${dev.all_online ?? dev.online} / ${dev.all_total ?? dev.total}`
+                : "—"}
               <small>台</small>
             </strong>
             <div className="ov-bar" aria-hidden="true">
               <i
                 className="ok"
-                style={{ width: dev ? pct(dev.online, dev.total) : "0%" }}
+                style={{
+                  width: dev
+                    ? pct(dev.all_online ?? dev.online, dev.all_total ?? dev.total)
+                    : "0%",
+                }}
               />
               <i
                 className="warn"
-                style={{ width: dev ? pct(dev.pending, dev.total) : "0%" }}
+                style={{
+                  width: dev ? pct(dev.pending, dev.all_total ?? dev.total) : "0%",
+                }}
               />
               <i
                 className="err"
-                style={{ width: dev ? pct(dev.offline, dev.total) : "0%" }}
+                style={{
+                  width: dev ? pct(dev.offline, dev.all_total ?? dev.total) : "0%",
+                }}
               />
             </div>
             <span className="ov-sub">
-              离线 {dev?.offline ?? "—"} · 等待 {dev?.pending ?? "—"} · 未配置{" "}
-              {dev?.unconfigured ?? "—"}
+              {dev?.by_protocol
+                ? `国标 ${dev.by_protocol.gb28181_online}/${dev.by_protocol.gb28181} · ONVIF ${dev.by_protocol.onvif_online}/${dev.by_protocol.onvif} · 808 ${dev.by_protocol.jt808} · 厂商 ${dev.by_protocol.vendor}`
+                : `离线 ${dev?.offline ?? "—"} · 等待 ${dev?.pending ?? "—"} · 未配置 ${dev?.unconfigured ?? "—"}`}
             </span>
           </button>
 

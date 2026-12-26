@@ -5,11 +5,13 @@ import {
   Radar,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import { confirmAction } from "@/components/ui/confirm-dialog";
 import type { Channel } from "./catalog";
@@ -347,24 +349,49 @@ export function OnvifPanel({
   onChanged: () => void;
 }) {
   const [devices, setDevices] = useState<OnvifDevice[]>();
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [q, setQ] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState("");
+  const reqSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
-      const res = await fetch("/api/v1/onvif/devices");
+      const qs = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+        q: q.trim(),
+        status: statusFilter,
+      });
+      const res = await fetch("/api/v1/onvif/devices?" + qs.toString());
       if (!res.ok) throw Error("无法加载 ONVIF 设备列表");
-      setDevices((await res.json()) as OnvifDevice[]);
+      const data = (await res.json()) as
+        | OnvifDevice[]
+        | { items: OnvifDevice[]; total: number };
+      if (seq !== reqSeq.current) return;
+      if (Array.isArray(data)) {
+        setDevices(data);
+        setTotal(data.length);
+      } else {
+        setDevices(data.items);
+        setTotal(data.total);
+      }
       setErr("");
     } catch (e) {
-      setErr((e as Error).message);
+      if (seq === reqSeq.current) setErr((e as Error).message);
     }
-  }, []);
+  }, [page, pageSize, q, statusFilter]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   async function act(id: string, kind: "sync-time" | "reboot" | "delete") {
     if (
@@ -420,20 +447,51 @@ export function OnvifPanel({
   return (
     <div>
       <div className="filter-bar">
-        <span className="text-sm font-medium">
-          ONVIF 摄像机 ({devices?.length ?? "—"})
-        </span>
-        <div className="flex-1" />
-        <Button size="sm" variant="outline" onClick={() => void load()}>
-          <RefreshCw size={13} />
-          刷新
-        </Button>
-        {canAdd && (
-          <Button size="sm" onClick={onOpenDiscover}>
-            <Radar size={14} />
-            ONVIF 发现与接入
+        <div className="search-box">
+          <Search size={15} />
+          <Input
+            aria-label="搜索 ONVIF 摄像机"
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
+            placeholder="搜索名称、XAddr、厂商型号或虚拟国标号"
+          />
+        </div>
+        <div className="filter-chips" role="group" aria-label="ONVIF 状态">
+          {(
+            [
+              ["all", "全部"],
+              ["online", "在线"],
+              ["offline", "离线"],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={statusFilter === k}
+              onClick={() => {
+                setStatusFilter(k);
+                setPage(1);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 ml-auto">
+          <Button size="sm" variant="outline" onClick={() => void load()}>
+            <RefreshCw size={13} />
+            刷新
           </Button>
-        )}
+          {canAdd && (
+            <Button size="sm" onClick={onOpenDiscover}>
+              <Radar size={14} />
+              ONVIF 发现与接入
+            </Button>
+          )}
+        </div>
       </div>
 
       {err && (
@@ -566,6 +624,43 @@ export function OnvifPanel({
           </tbody>
         </table>
       </div>
+      <footer className="row">
+        <span className="mono">共 {devices ? total : "—"} 台 ONVIF 摄像机</span>
+        <div className="flex items-center gap-2 ml-auto">
+          <Select
+            className="policy text-xs"
+            aria-label="ONVIF 每页条数"
+            value={String(pageSize)}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value) || 25);
+              setPage(1);
+            }}
+          >
+            <option value="25">25 条/页</option>
+            <option value="50">50 条/页</option>
+            <option value="100">100 条/页</option>
+          </Select>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+          >
+            上一页
+          </Button>
+          <span className="mono text-xs">
+            {page} / {totalPages}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={page >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+          >
+            下一页
+          </Button>
+        </div>
+      </footer>
     </div>
   );
 }

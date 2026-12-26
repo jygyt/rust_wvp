@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Car,
   CircleCheck,
@@ -84,12 +84,16 @@ export function Jt808Panel({
   onChanged: () => void;
 }) {
   const [rows, setRows] = useState<TerminalRow[] | null>(null);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [gw, setGw] = useState<GwStatus | null>(null);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const reqSeq = useRef(0);
 
   const dialog = useRef<HTMLDialogElement>(null);
   const [editing, setEditing] = useState<TerminalRow | null>(null);
@@ -102,36 +106,42 @@ export function Jt808Panel({
   const [fErr, setFErr] = useState("");
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
+      const qs = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+        q: q.trim(),
+        status: filter,
+      });
       const [list, st] = await Promise.all([
-        jtApi<TerminalRow[]>("jt808/terminals"),
+        jtApi<TerminalRow[] | { items: TerminalRow[]; total: number }>(
+          "jt808/terminals?" + qs.toString(),
+        ),
         jtApi<GwStatus>("jt808/status"),
       ]);
-      setRows(list);
+      if (seq !== reqSeq.current) return;
+      if (Array.isArray(list)) {
+        setRows(list);
+        setTotal(list.length);
+      } else {
+        setRows(list.items);
+        setTotal(list.total);
+      }
       setGw(st);
       setError("");
     } catch (e) {
-      setError((e as Error).message);
+      if (seq === reqSeq.current) setError((e as Error).message);
     }
-  }, []);
+  }, [page, pageSize, q, filter]);
 
   useEffect(() => {
     void load();
   }, [load]);
   useVisibleInterval(() => void load(), 10000);
 
-  const filtered = useMemo(() => {
-    if (!rows) return null;
-    const kw = q.trim().toLowerCase();
-    return rows.filter((r) => {
-      const hit = (r.name + r.phone + r.plate_no + r.gb_device_id)
-        .toLowerCase()
-        .includes(kw);
-      if (!hit) return false;
-      if (filter === "all") return true;
-      return r.status === filter;
-    });
-  }, [rows, q, filter]);
+  const filtered = rows;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   function openNew() {
     setEditing(null);
@@ -233,7 +243,10 @@ export function Jt808Panel({
           <Input
             aria-label="搜索车载部标终端"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
             placeholder="搜索车牌号、终端手机号或国标映射 ID"
           />
         </div>
@@ -249,7 +262,10 @@ export function Jt808Panel({
               key={k}
               type="button"
               aria-pressed={filter === k}
-              onClick={() => setFilter(k)}
+              onClick={() => {
+                setFilter(k);
+                setPage(1);
+              }}
             >
               {label}
             </button>
@@ -380,7 +396,7 @@ export function Jt808Panel({
           <EmptyState
             compact
             icon={<Car size={20} />}
-            title={rows?.length ? "未找到匹配部标终端" : "暂无 JT/T 808 车载终端"}
+            title={q || filter !== "all" ? "未找到匹配部标终端" : "暂无 JT/T 808 车载终端"}
             description="支持部标 2013/2019 终端自动注册接入，或手工预登记并映射 20 位国标编码。"
             action={
               canAdd ? (
@@ -392,7 +408,43 @@ export function Jt808Panel({
           />
         )}
       </div>
-      <footer>共 {filtered?.length ?? "—"} 台车载部标 808 终端</footer>
+      <footer className="row">
+        <span className="mono">共 {filtered ? total : "—"} 台车载部标 808 终端</span>
+        <div className="flex items-center gap-2 ml-auto">
+          <Select
+            className="policy text-xs"
+            aria-label="部标终端每页条数"
+            value={String(pageSize)}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value) || 25);
+              setPage(1);
+            }}
+          >
+            <option value="25">25 条/页</option>
+            <option value="50">50 条/页</option>
+            <option value="100">100 条/页</option>
+          </Select>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+          >
+            上一页
+          </Button>
+          <span className="mono text-xs">
+            {page} / {totalPages}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={page >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+          >
+            下一页
+          </Button>
+        </div>
+      </footer>
 
       <dialog ref={dialog} aria-label="JT/T 808 终端参数配置">
         <form onSubmit={save}>

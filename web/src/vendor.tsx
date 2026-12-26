@@ -5,6 +5,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   Trash2,
   X,
@@ -95,9 +96,15 @@ export function VendorSdkPanel({
   const dlgRef = useRef<HTMLDialogElement>(null);
   const [gateways, setGateways] = useState<VendorGateway[] | null>(null);
   const [devices, setDevices] = useState<VendorDevice[] | null>(null);
+  const [devTotal, setDevTotal] = useState(0);
+  const [devPage, setDevPage] = useState(1);
+  const [devPageSize, setDevPageSize] = useState(25);
+  const [devQ, setDevQ] = useState("");
+  const [devStatus, setDevStatus] = useState("all");
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState("");
+  const reqSeq = useRef(0);
 
   const [name, setName] = useState("");
   const [vendor, setVendor] = useState<"hikvision_isup" | "hikvision_sdk" | "dahua_sdk">(
@@ -109,23 +116,43 @@ export function VendorSdkPanel({
   const [syncCode, setSyncCode] = useState("");
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
+      const qs = new URLSearchParams({
+        page: String(devPage),
+        page_size: String(devPageSize),
+        q: devQ.trim(),
+        status: devStatus,
+      });
       const [gRes, dRes] = await Promise.all([
         fetch("/api/v1/vendor/gateways"),
-        fetch("/api/v1/vendor/devices"),
+        fetch("/api/v1/vendor/devices?" + qs.toString()),
       ]);
       if (!gRes.ok || !dRes.ok) throw Error("读取厂商 SDK / ISUP 网关失败");
-      setGateways((await gRes.json()) as VendorGateway[]);
-      setDevices((await dRes.json()) as VendorDevice[]);
+      const gwList = (await gRes.json()) as VendorGateway[];
+      const devData = (await dRes.json()) as
+        | VendorDevice[]
+        | { items: VendorDevice[]; total: number };
+      if (seq !== reqSeq.current) return;
+      setGateways(gwList);
+      if (Array.isArray(devData)) {
+        setDevices(devData);
+        setDevTotal(devData.length);
+      } else {
+        setDevices(devData.items);
+        setDevTotal(devData.total);
+      }
       setErr("");
     } catch (e) {
-      setErr((e as Error).message);
+      if (seq === reqSeq.current) setErr((e as Error).message);
     }
-  }, []);
+  }, [devPage, devPageSize, devQ, devStatus]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const devTotalPages = Math.max(1, Math.ceil(devTotal / devPageSize));
 
   async function createGateway(e: React.FormEvent) {
     e.preventDefault();
@@ -385,9 +412,81 @@ export function VendorSdkPanel({
           </tbody>
         </table>
       </div>
+      <footer className="row">
+        <span className="mono">共 {devices ? devTotal : "—"} 台厂商 SDK / ISUP 设备</span>
+        <div className="flex items-center gap-2 ml-auto">
+          <Select
+            className="policy text-xs"
+            aria-label="厂商设备每页条数"
+            value={String(devPageSize)}
+            onChange={(e) => {
+              setDevPageSize(Number(e.target.value) || 25);
+              setDevPage(1);
+            }}
+          >
+            <option value="25">25 条/页</option>
+            <option value="50">50 条/页</option>
+            <option value="100">100 条/页</option>
+          </Select>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={devPage <= 1}
+            onClick={() => setDevPage((p) => Math.max(1, p - 1))}
+          >
+            上一页
+          </Button>
+          <span className="mono text-xs">
+            {devPage} / {devTotalPages}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={devPage >= devTotalPages}
+            onClick={() => setDevPage((p) => Math.min(devTotalPages, p + 1))}
+          >
+            下一页
+          </Button>
+        </div>
+      </footer>
 
-      <div className="border-t px-4 py-2 text-sm font-medium">
-        已映射设备与通道 ({devices?.length ?? "—"})
+      <div className="filter-bar border-t">
+        <div className="search-box">
+          <Search size={15} />
+          <Input
+            aria-label="搜索厂商映射设备"
+            value={devQ}
+            onChange={(e) => {
+              setDevQ(e.target.value);
+              setDevPage(1);
+            }}
+            placeholder="搜索厂商设备名称、编码、网关或虚拟国标号"
+          />
+        </div>
+        <div className="filter-chips" role="group" aria-label="厂商设备状态">
+          {(
+            [
+              ["all", "全部"],
+              ["online", "在线"],
+              ["offline", "离线"],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={devStatus === k}
+              onClick={() => {
+                setDevStatus(k);
+                setDevPage(1);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-muted-foreground mono ml-auto">
+          已映射设备 {devices ? devTotal : "—"} 台
+        </span>
       </div>
       <div className="scroll">
         <table>
@@ -451,6 +550,43 @@ export function VendorSdkPanel({
           </tbody>
         </table>
       </div>
+      <footer className="row">
+        <span className="mono">共 {devices ? devTotal : "—"} 台厂商 SDK / ISUP 设备</span>
+        <div className="flex items-center gap-2 ml-auto">
+          <Select
+            className="policy text-xs"
+            aria-label="厂商设备每页条数"
+            value={String(devPageSize)}
+            onChange={(e) => {
+              setDevPageSize(Number(e.target.value) || 25);
+              setDevPage(1);
+            }}
+          >
+            <option value="25">25 条/页</option>
+            <option value="50">50 条/页</option>
+            <option value="100">100 条/页</option>
+          </Select>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={devPage <= 1}
+            onClick={() => setDevPage((p) => Math.max(1, p - 1))}
+          >
+            上一页
+          </Button>
+          <span className="mono text-xs">
+            {devPage} / {devTotalPages}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={devPage >= devTotalPages}
+            onClick={() => setDevPage((p) => Math.min(devTotalPages, p + 1))}
+          >
+            下一页
+          </Button>
+        </div>
+      </footer>
 
       <dialog ref={dlgRef} aria-labelledby="vendor-gw-dlg-title">
         <form onSubmit={(e) => void createGateway(e)}>
