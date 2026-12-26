@@ -1,10 +1,17 @@
-# Rust WVP 实施方案
+# Rust WVP 视频接入与管理平台
 
-目标为数百路规模的视频接入与管理平台。当前版本已完成 [长期开发台账](docs/long-term-task.md) 中 **T01–T24 全部功能闭环**（详见 [发布验收与差异报告](docs/release-parity-report.md)）：涵盖 Sa-Token 持久化会话与同角色通道范围联检、登录限速与旧库密码平滑升级、GB/T 28181-2016/2022 信令（UDP/TCP、Digest 无 qop 与 `qop="auth"`、Catalog、云台/预置位/巡航/对讲/录像回放与倒放）、云端录像与 S3/MinIO 归档、多 ZLM 节点池与多上级国标级联、JT/T 808/1078、ONVIF、海康 ISUP/EHome 与大华 SDK 隔离进程、纯 Rust GB 35114 国密与国网 B 接口、旧 WVP API 兼容层、AI 值守助手、五方言信创 DDL 与压测/迁移工具链。
+目标为数百路规模的视频接入与管理平台。当前版本已完成 [长期开发台账](docs/long-term-task.md) 中 **T01–T24 全部功能闭环**及全部代码可落地稳定性迭代（详见 [发布验收与差异报告](docs/release-parity-report.md)）：涵盖双引擎 SQLite WAL / PostgreSQL 16 主库、连接池化 Redis + Sa-Token 全链路动态撤权（实时流/回放/对讲/SSE）、同角色通道范围联检、在线备份与隔离恢复演练、GB/T 28181-2016/2022 信令（含 GB2312/UTF-8 碰撞识别、云台/预置位/巡航/对讲/录像回放与倒放）、云端录像与 S3/MinIO 归档、多 ZLM 节点池与多上级国标级联、JT/T 808/1078、ONVIF（含时钟校偏与 HTTP Digest 401）、海康 ISUP/EHome 与大华 SDK 隔离进程、纯 Rust GB 35114 国密与国网 B 接口、旧 WVP API 兼容层、AI 值守助手、五方言信创 DDL 与压测/迁移工具链。
 
-- [架构、容量和实施路线](docs/architecture.md)
-- [功能对照和验收清单](docs/parity.md)
-- [生产环境 Docker 部署指南](docs/deployment.md)
+## 核心文档导航
+
+| 文档 | 内容说明 |
+| --- | --- |
+| 1. [部署文档](docs/deployment.md) | 生产环境 Docker Compose 全栈部署、端口规划、异常排障与全链路验收 |
+| 2. [说明文档](docs/overview.md) | 项目总览、核心功能矩阵、目录结构、产出二进制与环境变量速查表 |
+| 3. [使用说明（附带系统截图）](docs/user-guide.md) | 全模块图文操作手册（含 15 张实机高清界面截图与排障指引） |
+| 4. [更新服务文档](docs/upgrade-and-ops.md) | 生产滚动升级、在线备份演练、PostgreSQL 切换与 3 分钟应急回滚 SOP |
+| 5. [架构文档](docs/architecture.md) | 总体拓扑、12-Crate 边界、双引擎存储、动态撤权闭环、状态机与容量规划 |
+| — [功能对照清单](docs/parity.md) / [多节点与跨网段 ONVIF](docs/media-and-discovery.md) | 验收矩阵与复杂网络部署补充指南 |
 
 首个交付目标（M1）是用主流品牌真实 IPC 和 NVR 跑通注册、目录同步、浏览器多协议播放、多人复用、单连接撤权与停止回收。
 

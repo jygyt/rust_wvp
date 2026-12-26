@@ -1,146 +1,175 @@
-# 架构与实施路线
+# Rust WVP 系统架构文档
 
-## 部署和容量
+本文档描述 Rust WVP 当前已落地的系统总体架构、12 个 Cargo Workspace 模块边界、双引擎存储与会话模型、媒体调度与信令状态机、多协议接入隔离架构、前端工作台架构、安全与动态撤权闭环以及容量规划基线。
 
-按 500 个可寻址通道规划，分别统计设备、通道、活跃源流、观看连接、转码路数和录像路数。一台 64 路 NVR 可能只有一个 SIP 注册，但承载 64 个通道。
+---
 
-- **起步形态（≤ 200~300 路、轻录像）**：1 个 Rust 控制实例 + PostgreSQL（轻量单机版用 SQLite）+ 1 台独立 ZLM + 专用录像卷；单实例无需 Redis。
-- **满载形态（500 路并发预览 + 全量连续录像）**：1 个 Rust 控制实例（或按需双活）+ PostgreSQL + **2~3 台 ZLM 媒体节点**（各挂独立录像阵列或分布式存储），避免单台 ZLM 承担 250 MB/s 并发写盘、500 路 WebRTC SRTP/音频转码 CPU 与回放读 IO 争抢，同时消除媒体单点故障。**先扩媒体节点，再扩信令实例。**
+## 1. 总体系统拓扑
 
-| 测试场景 | 负载假设 | 纯视频吞吐或事件量 | 关键工程约束 |
-|---|---|---|---|
-| 在线待机 | 500 台设备每 60 秒一次心跳 | 平均 8.3 次/秒 | 另测断电恢复后的集中重连 + Catalog 分包写入风暴及限流背压 |
-| 日常预览 | 100 路不同主流，每路 4 Mbps，各 2 人 | ZLM 入 400 Mbps，出 800 Mbps | 按 70% 链路利用率，出口需超过千兆 |
-| 监控墙 | 10 台浏览器各看 16 路 512 kbps 子流 | 总出 81.92 Mbps（看相同 16 路入 8.19 Mbps；不同 16 路入 81.92 Mbps） | **多屏禁止走 HTTP/1.1 HTTP-FLV**（规避同域 6 连接上限），优先 WS-FLV 或受控路数 WebRTC；另测浏览器硬解上限与服务端 SRTP CPU |
-| 满载预览 | 500 路各 4 Mbps，各 1 人观看 | 入、出各 2 Gbps | 万兆链路，按多 ZLM 节点分摊网络与加密开销 |
-| 连续录像 | 500 路主流保存 30 天 | 写 250 MB/s，21.6 TB/天，648 TB/30 天（约 589 TiB） | 预留 25% 为 810 TB（约 737 TiB）可用空间，RAID 冗余另算；需评估 500 路并发 MP4 写盘、`moov` 写入、过期 `unlink` 抖动与回放读 IO 争抢 |
+控制面与媒体面严格解耦：**视频与音频媒体流始终在摄像机/NVR、ZLMediaKit 节点池、浏览器与上级国标平台之间直连传输**，Rust 控制服务（`wvp-server`）只承载信令、鉴权、状态机、调度、Hook 校验与元数据管理。
 
-十进制容量公式为：`录像路数 × 平均 Mbps × 0.0108 × 天数 × 录像时间占比`。录像与预览复用源流时入流只计一次。跨节点复制、音频转码、协议开销、码率峰值和 H.265 转码另测。以上均为规划值，采购前应采集现场昼夜码率、关键帧间隔与保留策略。
-
-~~~mermaid
+```mermaid
 flowchart LR
-  UI["Shadcn Admin (HTTPS/WSS)"] -->|HTTPS / WS| R["Rust 控制服务"]
-  R <-->|"SIP (UDP/TCP)"| D["IPC / NVR"]
-  D -->|"RTP (PS/H.264/H.265/G.711)"| Z["ZLM 节点池"]
-  R <-->|"API / 签名 Hook"| Z
-  Z <-->|"WebRTC / WS-FLV / HLS & 对讲上行"| UI
-  Z <-->|"按需转码"| T["独立 FFmpeg 转码池 (可选)"]
-  Z --> V["分节点录像卷 / 阵列"]
-  R --> P[("PostgreSQL / SQLite")]
-  R <-->|SIP| U["上级平台 / 网闸"]
-  Z <-->|RTP| U
-~~~
+  UI["Shadcn Admin 管理端<br/>(React 19 / HTTPS / WSS / SSE)"] -->|"HTTP/API/SSE"| Nginx["Nginx 入口代理<br/>(80/443 + 回环 18081)"]
+  Nginx -->|"/api /healthz /"| Server["wvp-server (Rust / Axum / Tokio)"]
+  Nginx -->|"/rtp/ (WS-FLV / WS-TS / HLS)"| ZLM["ZLMediaKit 节点池"]
+  ZLM -->|"6 类 Hook (经 127.0.0.1:18081 注入 X-WVP-Hook)"| Server
+  Server <-->|"REST API (连接池复用 / 4s 超时)"| ZLM
 
-- **多网段与出口路由**：按设备、浏览器和上级平台所属网络域（内网、公网、专网、网闸）配置并动态下发 SDP 收流地址、浏览器可达域名、WebRTC `externIP` / ICE 候选地址及级联出口，不依赖单一全局静态外网地址。
-- **接口与 Hook 安全**：ZLM 管理接口与 Hook 走内网，Hook 通过 **共享密钥/签名 + IP 白名单（或 mTLS）** 校验来源，不强制增加额外代理跳数；浏览器访问与麦克风对讲强制 HTTPS/WSS，仅持有短期播放凭证。视频流直接在设备、ZLM、浏览器与上级平台间传输。
+  GB["GB/T 28181-2016/2022 IPC/NVR"] <-->|"SIP (UDP/TCP 5060)"| Server
+  GB -->|"RTP/PS (UDP/TCP 30000-30500)"| ZLM
+  ONVIF["ONVIF IPC / 跨网段代理"] <-->|"WS-Discovery + SOAP 1.2 (Digest/WSSE)"| Server
+  JT808["JT/T 808/1078 车载终端"] <-->|"TCP 808 + 1078 RTP"| Server
+  Vendor["海康 ISUP / 大华 SDK"] <-->|"独立隔离进程 IPC"| Worker["wvp-vendor-worker"]
+  Worker <-->|"回环 JSON-RPC"| Server
 
-## Cargo Workspace 模块边界与状态持久化
+  ZLM <-->|"WebRTC / WS-FLV / HLS / 麦克风对讲"| UI
+  ZLM <-->|"按需 H.265→H.264 转码"| FFmpeg["FFmpeg 转码 Worker"]
+  ZLM -->|"本地 MP4 录像卷"| StorageVol[("录像磁盘 / S3 MinIO 归档")]
 
-遵循“先收敛核心、稳定再外拆”的模块化单体原则，避免早期切分过多 crate 产生循环依赖与过度抽象。
+  Server --> DB[("wvp_storage::DbPool<br/>SQLite WAL / PostgreSQL 16")]
+  Server --> Redis[("Redis 7 连接池<br/>Sa-Token 共享会话 / 集群租约")]
+  Server <-->|"多上级国标级联 SIP"| Parent["上级平台 / 网闸"]
+  ZLM <-->|"startSendRtp / 固定端口段"| Parent
+```
 
-### 核心模块（M0~M2）
+---
 
-| 目录 | 职责 |
-|---|---|
-| `crates/core` | 领域模型、内部主键定义、配置、统一错误、事件总线与 Prometheus 指标 |
-| `crates/storage` | SQLx 数据访问、分库迁移与一致性测试（**P0 锁定 PostgreSQL + SQLite**） |
-| `crates/sip` | SIP 传输/事务/Dialog 及 GB/T 28181（MANSCDP/MANSRTSP/SDP/编码识别）；M0 用脱敏真机报文评估 `rsip` / `rsipstack` 后确定自研范围 |
-| `crates/media` | 媒体节点调度、ZLM HTTP API/Hook 封装、收流/回放/对讲/录制/推拉流/转码抽象与会话状态机 |
-| `crates/server` | Tokio、Axum、tracing、REST `/api/v1`、WebSocket、`auth` 认证授权模块、在线诊断与静态资源嵌入 |
-| `web`、`tests`、`deploy` | Shadcn Admin 前端、真机报文回放与集成测试、部署模板 |
+## 2. Cargo Workspace 12-Crate 模块边界
 
-### 按需扩展模块（M3+ 独立隔离）
+工程采用无环依赖的分层 Workspace 结构，确保协议解析、存储访问、媒体控制与外部厂商适配彼此隔离、独立可测：
 
-| 目录 | 职责 |
-|---|---|
-| `crates/cascade` | 多上级级联、虚拟目录映射、上级回放/对讲转发与网闸适配 |
-| `crates/compat-wvp` | 独立旧 WVP API 兼容适配层（仅覆盖 M0 盘点确认在用的接口白名单，与 `/api/v1` 状态解耦） |
-| `crates/adapters/*` | JT/T 808/1078、ONVIF、海康/大华 SDK（独立隔离进程）等按需启用的协议适配器 |
+```mermaid
+flowchart TD
+  server["crates/server (wvp-server 主服务)"]
+  server --> core["crates/core (领域模型 / 脱敏 tracing / Prometheus)"]
+  server --> storage["crates/storage (DbPool / SQLite+PG / Redis池 / 5方言DDL / 集群租约)"]
+  server --> sip["crates/sip (GB28181/2022 / GB2312识别 / PTZ / 时间)"]
+  server --> media["crates/media (ZLM HTTP客户端 / ICE改写 / 探测)"]
+  server --> cascade["crates/cascade (多上级级联分帧 / SDP / 冲突检测)"]
+  server --> compat["crates/compat-wvp (旧WVP API独立兼容层)"]
+  server --> jt808["crates/adapters/jt808 (车载部标 808/1078)"]
+  server --> onvif["crates/adapters/onvif (WS-Discovery / SOAP / Digest / 中继)"]
+  server --> vendor["crates/adapters/vendor-sdk (ISUP / SDK隔离进程)"]
+  server --> gb35114["crates/adapters/gb35114 (纯Rust SM2/SM3/SM4 / 国网B)"]
+  tools["crates/tools (wvp-stress / wvp-migrate / wvp-parity)"] --> storage
+```
 
-### 状态持久化与恢复
+| Crate | 核心职责 | 关键设计要点 |
+| --- | --- | --- |
+| `crates/core` | 共享领域类型、`Profile`、`RtpMode`、H.265 三级回退抽象、自动脱敏 `tracing` 订阅器、Prometheus 指标渲染 | 所有日志在订阅器层统一脱敏 `Authorization`/`secret`/`password`/`token`/`api_key` |
+| `crates/storage` | 双引擎 `DbPool`、`Store`（SQLite）、`PgStore`（PostgreSQL）、连接池化 `RedisStore`、五方言 DDL 生成器、集群 Fencing 租约 | 45 张业务表在 SQLite/PG/MySQL8/KingbaseES/DM8 五方言 100% 表级对齐 |
+| `crates/sip` | GB/T 28181-2016 & 2022 MANSCDP/MANSRTSP/PTZCmd 编解码、`decode_sip_body` 编码识别、SIP 日志脱敏 | 优先遵循 `Content-Type`/`<?xml encoding>` 声明，并自动纠正 GB2312 与合法 2 字节 UTF-8 碰撞（如 `前台` ↔ `ǰ̨`） |
+| `crates/media` | ZLMediaKit HTTP 控制面封装、SDP/WebRTC ICE 改写、`MediaTrackInfo` 轨道编解码探测 | 生产环境通过 `OnceLock<reqwest::Client>` 复用连接池并强制 4s/8s 超时与 `Policy::none()` |
+| `crates/cascade` | 上级平台 SIP 分帧、SDP 解析与 `(platform_id, mapped_code)` 编号冲突检测 | 支持网闸固定端口段与出口地址改写 |
+| `crates/compat-wvp` | 独立旧版 WVP-GB28181-Pro 接口兼容白名单 | 挂载于 `/api/v1` CSRF 之外，采用独立 `access-token` 与解耦 `LeaseRegistry`，内部复用同角色 RBAC |
+| `crates/adapters/jt808` | 纯 Rust JT/T 808(2013/2019) 与 JT/T 1078 音视频协议栈 | 终端自动映射为 20 位虚拟国标设备与统一 `channel_id` |
+| `crates/adapters/onvif` | WS-Discovery 组播/单播探测、`wvp-onvif-relay` 跨网段代理、SOAP 1.2 客户端 | 自动 `GetSystemDateAndTime` 时钟校偏、纯 Rust RFC 2617 HTTP Digest `401` 协商、完整 `<Fault>` 错误解析 |
+| `crates/adapters/vendor-sdk` | 海康 ISUP/EHome 协议帧、大华/海康插件 ABI 探测、`wvp-vendor-worker` 隔离工作进程 | 主进程与子进程通过回环 TCP JSON-RPC 通信，驱动崩溃隔离并自动重启 |
+| `crates/adapters/gb35114` | 零外部密码依赖纯 Rust SM2/SM3/SM4、GB 35114 A 级双向鉴权/VKEK、国网 B 接口 | 支持通过 `GmCryptoProvider` 扩展外部 HSM/UKey 硬件密码机 |
+| `crates/tools` | 独立运维工具集：`wvp-stress`、`wvp-migrate`、`wvp-parity` | 支持 50/100/300/500 路压测、旧库迁移（含 `legacy_upgrade$` 密码平滑升级）与验收报告生成 |
+| `crates/server` | Axum 控制面、SIP UDP/TCP 引擎、SSE 事件总线、在线备份演练、任务中心、AI 助手与前端静态资源服务 | 优雅停机（`SIGINT`/`SIGTERM`）+ 启动期孤儿 Dialog `BYE` 与 RTP 端口回收 |
 
-- **通道主键与唯一键**：业务层与所有 `/api/v1` 接口统一使用系统生成的不可变内部主键 `channel_id`（UUID/Snowflake），不直接用 20 位国标号做全局主键。逻辑唯一约束为 `(source_type, source_instance_id, external_channel_id)`（GB28181 下包含父设备唯一 ID），彻底规避不同 NVR 出厂默认通道号冲突。级联映射以 `(platform_id, mapped_code)` 联合唯一。
-- **持久化对象**：设备、通道、目录、用户与角色范围授权、媒体节点、平台映射、录像计划与片段索引、告警、审计日志、**用户会话**以及**活跃 SIP Dialog 关键五元组**（`call_id`、`from_tag`、`to_tag`、`remote_target`、`cseq`、`ssrc`、`zlm_node`、`rtp_port`、`session_kind`）。
-- **内存态与重启恢复**：`DashMap` 保存本实例瞬时 SIP 事务、设备心跳租约和观看租约映射。服务重启后，读取持久化的活跃 SIP Dialog 与录制/级联任务并向 ZLM 查流核对：有效任务继续接管；孤立资源既关闭 ZLM 端口，也使用持久化的 Dialog 发送合法 `BYE` 释放设备侧会话，且只清理带本服务命名空间的资源。
-- **多实例信令集群（M4）**：用 Redis 租约与单调递增 `lease_epoch`（Fencing Token）标识设备归属。不仅 TCP 请求需转发到入向连接持有者，**NAT 后的 UDP 设备也必须保持发包亲和性**（通过前端 L4 一致性哈希或无状态 SIP Proxy 保证回包出自收到心跳的同一 IP:Port）。数据库写操作携带 `WHERE lease_epoch = ?` 条件防脑裂，ZLM 流标识绑定会话代际号，防止旧实例在途清理误杀新实例建流。
+---
 
-## 第一条可运行链路（M1 闭环）
+## 3. 双引擎存储、连接池与灾备架构
 
-1. **注册、NAT 保持与 Catalog 容错合并**
-   - `REGISTER` 完成 Digest 鉴权，记录真实来源 IP:Port（UDP `received`/`rport`）并复用入向 TCP 连接用于后续反向信令；心跳续期，超时标离线。
-   - 按 `(device_id, SN)` 合并分批 Catalog 并去重，自动识别 GBK/GB18030/UTF-8 编码。正常收齐 `SumNum` 立即提交；针对真机 `SumNum` 不准或 UDP 偶发丢包，**设置末包静默超时（如 5~10 秒）**：已收到有效数据时按部分更新策略合并提交并触发“目录不完整”告警，避免目录永久卡死在旧状态或空白状态。
-2. **通道查询与观看租约申请**
-   - `GET /api/v1/channels` 按内部 `channel_id` 与当前用户的通道范围分页查询。
-   - `POST /api/v1/live-sessions` 提交内部 `channel_id` 与码流档位（主/子流），后端执行“同角色动作 + 通道范围”联合校验，返回独立观看租约 `lease_id` 与状态。
-3. **源流共享与建流状态机**
-   - **共享键**：同一 `(channel_id, stream_profile)` 共用一路源流；传输模式（UDP / TCP 被动 / TCP 主动）由设备接入配置决定，不纳入共享键，避免对同一设备重复拉流触发 `486 Busy`。
-   - **生命周期状态机**：`Idle → Starting → Ready → Draining(10s) → Closing → Idle`：
-     - `Draining` 宽限期内若有新引用加入，原子取消拆流任务并直接复用现成流。
-     - `Closing` 阶段若有新请求进入，串行排队等待 `BYE` 完成与端口释放后再触发新 `INVITE`，避免并发 `BYE` + `INVITE` 导致设备拒接。
-   - **收流与 SSRC 兼容**：选健康 ZLM 节点，按规范分配 10 位十进制 SSRC（实时点播 `0` 开头，历史回放/下载 `1` 开头）。UDP/TCP 被动模式先调用 `openRtpServer` 获取单流独立端口再发 `INVITE`；TCP 主动模式按设备 200 OK 返回地址配合 `connectRtpServer` 建连。单流独立端口天然隔离串流，默认允许按 200 OK 修正或按设备配置关闭严格 SSRC 过滤以兼容杂牌真机。
-   - **就绪判定与 ZLM 参数基线**：按节点和流 ID 匹配 `on_stream_changed` 注册回调，允许回调先于 SIP 200 OK 到达，两者均成功后发布 `ready`。M0 固化 ZLM 关键参数（`wait_track_ready_ms`、`wait_add_track_ms`、`gop_cache`、`modify_stamp`），防止无音频流或晚到轨道拖慢首帧。
-4. **多协议播放、音频兼容与 H.265 策略**
-   - WS 推送 `ready` 后，前端凭 `lease_id` 换取短期签名播放凭证（`play_token`）。
-   - **协议选择**：单屏低延迟预览优先 **WebRTC**；4/9/16 分屏监控墙优先 **WS-FLV（`mpegts.js` over WebSocket）** 或受控路数的 WebRTC（严禁多屏使用 HTTP/1.1 HTTP-FLV）；移动端或弱网回退 **HLS**。
-   - **音频兼容（G.711A）**：国标摄像机主流音频为 G.711A (PCMA)。WebRTC 原生透传 PCMA/Opus；WS-FLV / HLS / MP4 录制由 ZLM 按策略转码为 AAC 或按配置静音/去音频，避免浏览器 MSE 解码报错或静音。
-   - **H.265 处理基线**：明确浏览器基线为支持 HEVC 硬解的现代 Chrome/Edge；当终端无法解码 H.265 时，按顺序回退：**① 请求 H.264 子流 → ② 进入独立 FFmpeg 转码 Worker（独立配额与硬件加速预算）→ ③ 可选评估前端 WebCodecs/WASM 软解兜底**。切换封装无法解决解码问题。
-5. **引用计数、断网兜底与优雅拆流**
-   - `DELETE /api/v1/live-sessions/{id}` 幂等释放观看租约。断网或浏览器异常崩溃通过 **WS 租约绑定（断连宽限 15~30 秒超时释放）或 HTTP 心跳续租** 兜底，同时以 ZLM `on_stream_none_reader` / `on_flow_report` 核对并清理孤立连接。
-   - 录像、级联、可撤销分享均计入引用；最后一个引用释放后进入 `Draining(10s)`，到期无新引用则转 `Closing`，按事务状态发 `CANCEL` 或 `BYE`，关闭端口并回收 SSRC。迟到的 200 OK 需先 `ACK` 后 `BYE`，所有回调校验会话代际号，旧回调不能关闭新会话。
-6. **故障注入与可观测性**
-   - 注入重复 Hook、无媒体超时、Catalog 丢包、设备掉线与 ZLM 重启，验证超时补偿与资源零泄漏。
-   - 日志以 `request_id`、`call_id`、`stream_id`、`lease_id` 串联并自动过滤敏感凭据；暴露 Prometheus 指标（设备在线率、SIP 事务成功率/P95 耗时、RTP 端口余量、ZLM 带宽与磁盘水位、录像写入异常），管理端支持按设备实时查看 SIP 信令交互日志。
+### 3.1 不可变通道主键与双引擎 `DbPool`
+- **不可变内部主键 `channel_id`**：业务层与全部 `/api/v1` 接口统一使用系统生成的不可变 `channel_id`（而非裸 20 位国标编码），并结合 `UNIQUE(device_id, code)`，彻底避免多台 NVR 出厂默认通道编号碰撞导致串流或越权。
+- **原生 SQLite + PostgreSQL 双引擎（[db.rs](../crates/storage/src/db.rs)）**：
+  - `DbPool` 封装 `Sqlite(SqlitePool)` 与 `Postgres(PgPool)`，`wvp-server` 全部 510 处查询与集群租约均通过 `wvp_storage::db` 执行。
+  - **SQLite 生产池配置**：通过 `SqliteConnectOptions` 在建池层对**每一条连接**强制注入 `foreign_keys=ON`、`busy_timeout=5s`、`synchronous=NORMAL`（非只读文件库启用 `journal_mode=WAL`，连接池上限 16），杜绝单连接 PRAGMA 遗漏导致的锁库或外键失效。
+  - **PostgreSQL 生产启动守卫**：解析 `WVP_DATABASE_URL=postgres://...` 时在启动期执行 3 秒连接握手与 `SELECT 1` 探针，失败则返回脱敏错误并中止启动，**绝不静默回退至 SQLite**。支持通过 `wvp-server --check-pg <url>` 独立完成 45 张表幂等建表与 `PgStore` 探针校验。
+- **连接池化 Redis 会话客户端（[redis.rs](../crates/storage/src/redis.rs)）**：
+  - `RedisStore` 内置最多 16 条空闲 TCP 连接的复用池（`TCP_NODELAY`、5s 统一 IO 超时），建连时一次完成 `AUTH` 与 `SELECT`，遇服务端重启/空闲断链透明重连一次。
+  - 后台 60 秒维护循环自动执行 `db.purge_expired_sessions()`，持续清理 SQLite/PostgreSQL 中的过期会话记录。
 
-## 核心扩展媒体链路（M2~M3）
+### 3.2 在线事务备份与隔离恢复演练（[backup.rs](../crates/server/src/backup.rs)）
+- **WAL 安全在线快照**：SQLite 模式下通过 `VACUUM INTO` 生成单文件事务一致快照（不阻塞并发读写）；PostgreSQL 模式生成结构化逻辑 JSON 快照。
+- **流式异步校验**：使用 `tokio::task::spawn_blocking` + 64 KiB 固定缓冲流式计算 SHA-256（O(1) 内存、不阻塞 Tokio 异步线程），同步执行 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check` 并输出 `.manifest.json`（记录 14 张核心业务表行数）。
+- **隔离恢复演练与安全恢复**：`--verify-backup` 与 `POST /api/v1/system/backup/verify` 将快照拷贝至独立临时目录重新执行幂等建表并比对全表行数与 SHA-256，篡改文件将被拦截；`--restore` 先验签、自动留存 `.pre-restore-*.bak` 并清理旧 `-wal`/`-shm` 防止脏日志重放。
 
-- **设备录像回放 vs 云端录像回放**：云端录像直接走 MP4 HTTP Range 点播；设备录像回放通过独立 GB28181 `Playback` 会话拉实时流，暂停、倍速与进度拖动通过 **SIP `INFO`（MANSRTSP：`PLAY`/`PAUSE`/`Scale`/`Range`）** 下发给设备，前端拖动时同步 flush/重建播放器缓冲。
-- **语音广播与双向对讲**：强制浏览器 HTTPS 环境，上行路径为“浏览器 WebRTC 麦克风推流 → ZLM（Opus/PCM 转 G.711A）→ `startSendRtpTalk` 推送设备”。同时兼容标准 GB28181 `Broadcast`（平台发 `MESSAGE`、设备反发 `INVITE`）及厂商双向 `sendrecv` `INVITE`，同一通道对讲加排他占用锁并向界面展示占用者。
-- **多上级级联与网闸**：上级点播实时流复用本地源流；上级点播设备录像单独建回放流并透传 `INFO` 控制；上级对讲经本地 ZLM 转发给下级设备。网闸互联场景通过独立出口配置约束固定端口区间、单向/协议白名单及 SIP/SDP 地址改写。
+---
 
-## Shadcn Admin 管理端
+## 4. 认证、同角色防越权与全链路动态撤权
 
-所有页面、弹窗、播放器控件与异常状态均按 ui-craft Dense Dashboard 设计。开发和评审前读取[设计规范](../.ui-craft/brief.md)和[主题与组件参数](../.ui-craft/tokens.md)。模板提供组件和工程基础，页面布局按值守任务组织。
+### 4.1 认证与防越权模型
+- **口令与防爆破**：使用 Argon2id 存储口令（兼容旧库 `legacy_upgrade$md5/sha256` 首次登录自动升级），登录内置双维度限速（单账户 5 次/60s、单 IP 30 次/60s 返回 `429`），限速表与公开分享限速表均设 `10,000` key 容量硬上限与过期淘汰，防止扫描 OOM。
+- **双通道会话与 CSRF**：Web 管理端使用 `HttpOnly` + `SameSite=Strict`（HTTPS 下追加 `Secure`）Cookie，所有 `POST` 强制校验 `X-WVP: 1` 及 `WVP_ALLOWED_HOSTS` 白名单；旧版 WVP 兼容客户端使用独立 `access-token` Header。
+- **同角色动作 + 通道范围联检**：所有接口严格要求调用者在**同一个角色**内同时具备目标动作（如 `live:play` / `ptz:control`）与目标通道/设备范围（`*`、`device:{id}` 或具体 `channel_id`），彻底杜绝跨角色权限叠加放大；列表查询直接将范围条件 SQL 下推。
 
-以 [satnaing/shadcn-admin 固定提交](https://github.com/satnaing/shadcn-admin/tree/de00d9aecf83d50a2aba9770fdf25c4811b39281) 为起点，保留侧栏、顶部导航、深浅主题、布局设置与许可说明，移除演示业务。采用 React、TypeScript、Vite、Tailwind CSS、shadcn/ui、TanStack Router、Query 和 Table。中文默认，播放器独立懒加载。
+### 4.2 动态撤权与实时断流闭环
+当管理员缩减角色权限/范围、删除角色、禁用账户或执行踢下线（`POST /api/v1/users/{u}/kick`）时，服务端在同一个事务提交后**毫秒级联动四条链路**：
 
-| 路由 | 页面与交互 |
-|---|---|
-| `/overview` | 在线通道、活跃源流、观看数、节点带宽、录像剩余天数与写入健康告警，指标可下钻 |
-| `/live` | 左侧可搜索虚拟目录树，中间 1/4/9/16 分屏，右侧可收起云台、预置位、对讲。双击放大，恢复时保留原布局 |
-| `/records` | 设备（SIP INFO 流控）与云端（MP4 点播）来源切换，日期、时间轴、片段缺口、倍速、下载任务和录像计划 |
-| `/devices`、`/streams` | 分页表格、列筛选、批量分组，Sheet 展示详情与**实时 SIP 信令诊断日志**，管理国标、推拉流及已启用适配器 |
-| `/cascade`、`/media` | 平台授权树、编号冲突提示、节点容量、端口、转码队列和活跃会话诊断 |
-| `/alarms`、`/map` | 告警列表联动快照与录像，支持**内网离线瓦片地图**、WGS-84/GCJ-02 坐标转换与轨迹回看 |
-| `/system` | 用户、角色、通道范围权限、审计日志、配置和版本信息 |
+```mermaid
+sequenceDiagram
+  participant Admin as 管理员
+  participant Auth as auth.rs / Sa-Token
+  participant Media as live / record / talk
+  participant SSE as events.rs (SSE Bus)
+  participant ZLM as ZLMediaKit
 
-`web/src/features` 按业务拆分，Query 管理服务端缓存，Zustand 管理分屏、焦点与音量。WS 重连后拉取快照校准状态。播放器统一封装 **WebRTC、WS-FLV（mpegts.js over WS）、HLS（hls.js）** 的挂载、播放、重连换票、停止与销毁。多屏默认子流、优先 WS-FLV 且只开一路声音，切页自动释放租约与连接。危险操作用 `AlertDialog` 明示影响，后端二次鉴权。生产可嵌入前端构建产物，独立部署时 SPA 回退排除 API 与媒体路径。
+  Admin->>Auth: 缩权 / 禁用 / 踢下线
+  Auth->>Auth: 更新 DB 并同步 SaStorage (SQLite/PG/Redis)
+  Auth->>Media: revoke_account / reconcile_account
+  Media->>ZLM: POST /index/api/kick_session (仅踢越权 session_id)
+  Auth->>SSE: notify_auth_changed(username)
+  SSE->>SSE: 实时重算允许通道或推送 event: auth_revoked 并关闭流
+```
 
-## 认证与权限设计
+- **实时预览（`live.rs`）**：仅踢断被撤权通道对应的 ZLM `session_id`，同源流上的其他合法观看者不受影响；无状态 HLS 协议则撤销 30 秒租约与首次来源 IP 绑定，立即拒绝后续 `on_play`。
+- **历史回放（`record.rs`）**：停止对应 SIP `Playback` Dialog 并调用 `kick_session` 断开回放流。
+- **语音对讲（`talk.rs`）**：立即释放排他占用锁、停止 `startSendRtpTalk` 并向设备发 `BYE`。
+- **SSE 长连接（`events.rs`）**：若账户被踢/禁用或失去 `device:list`，立即推送 `auth_revoked` 并主动终止流；若仅缩小通道范围，则原地刷新 `allowed_ch` / `allowed_devs`，不再推送越权事件。
 
-管理端统一使用 [Sa-Token Rust](https://github.com/sa-tokens/sa-token-rust/tree/dadb84319f05dc757d290ab1edf2c99ccd37e001)。本次核对的源码工作区版本为 0.2.1，M0 编译验证后锁定依赖。
+---
 
-- **认证与授权分工**。参考 [Axum 示例](https://github.com/sa-tokens/sa-token-rust/blob/dadb84319f05dc757d290ab1edf2c99ccd37e001/examples/axum-full-example/src/main.rs)，在 crates/server 的 auth 模块接入 sa-token-plugin-axum 的 axum-08 功能和 SaTokenLayer。业务库管理账号与角色授权，Sa-Token 处理登录态、角色与动作检查、注销和踢下线。Authorizer 对具体资源做同角色联检，禁止仅凭合并后的权限列表放行。旧客户端由 compat-wvp 解析独立 Header 凭据，迁移后重新登录。
-- **单实例持久化**。显式选择存储，生产启动发现仅配置内存时拒绝启动。PostgreSQL 接入前须补齐列表与原子操作并通过同一套会话测试。0.2.1 的 list_push 等方法返回 Unsupported，SQLite 登录测试已确认登录流程需要列表操作。候选适配器为 [DatabaseStorage](https://github.com/sa-tokens/sa-token-rust/blob/dadb84319f05dc757d290ab1edf2c99ccd37e001/sa-token-storage-database/src/lib.rs)，复用兼容连接池时通过 from_pool 创建并单独执行 migrate。该提交仅实现 PostgreSQL。SQLite 版在 storage 模块实现 [SaStorage](https://github.com/sa-tokens/sa-token-rust/blob/dadb84319f05dc757d290ab1edf2c99ccd37e001/sa-token-adapter/src/storage.rs)，验证过期、续期、删除、并发和命名空间隔离。多实例使用 Redis 共享会话。
-- **M0 验证**。两种单机库分别测试登录、Cookie 与 Header、重启续用、过期拒绝、单端踢出和全账号退出。构造角色甲可控通道 A、角色乙仅可看通道 B，断言控制 B 返回 403。M1 验证踢出后撤销对应观看租约，登录态持久化与播放恢复分别验收。
-- **同角色动作 + 通道范围联检**：数据库维护 `users`、`roles`、`permissions`、`user_roles`、`role_permissions`、`role_channel_scopes`。角色授予动作权限及对应的通道范围，**必须在同一角色下同时满足动作与目标通道范围才能放行**，防止多角色权限交叉放大。默认拒绝；列表查询直接下推数据范围过滤，单条操作二次校验目标通道归属。
-- **双通道凭证与 CSRF**：Shadcn Admin 登录后请求 `/api/v1/me` 获取菜单、动作和用户信息。未登录返回 `401`，权限不足返回 `403`。浏览器优先采用同站 `HttpOnly`、`Secure` Cookie，写操作校验 CSRF，WS 握手校验 `Origin` 与会话；OpenAPI / 旧客户端使用独立 Header Token 鉴权（免 CSRF）。SIP Digest、ZLM Hook 和设备推流均使用独立凭据，禁止将管理端会话 Token 传给摄像机或拼入媒体 URL。
-- **撤权断流与 ZLM 会话绑定闭环**：
-  - 后端签发短期 `play_token`（绑定 `lease_id`、`user_id`、`channel_id`、`stream_id` 及短过期时间）；播放器连接 ZLM 触发 `on_play` Hook 时，后端核验 `play_token` 并建立 `(lease_id, user_id) ↔ (zlm_node, zlm_session_id, protocol)` 映射，同时通过 `on_flow_report` 清理已断开连接。
-  - **票据防重用**：`play_token` 采用短有效期 + 租约绑定（长连接可按需启用单次消费，前端断线重连凭有效登录态向控制面重新换票）；租约撤销或过期后原播放 URL 立即不可再用。免登录分享使用独立可撤销 `share_token`，与用户会话隔离。
-  - **按协议区分撤权 SLA**：角色变更或踢下线时立即失效权限缓存、撤销观看租约与 WS 订阅，保留同流的其他合法观看者：
-    - **长连接协议（WS-FLV / RTSP / RTMP / WebRTC）**：通过 ZLM `/index/api/kick_session` 立即断开该用户连接；**M0 必须专项实测验证 WebRTC 媒体 `WebRtcSession` 的实际 `session_id` 获取与实时踢断能力**。
-    - **无状态分片协议（HLS）**：撤销租约与 `ZL_COOKIE` 鉴权状态并拒绝后续 `on_play`，在有限分片/Cookie 窗口内停止续播（受协议无状态特性限制，不作为毫秒级即时断流阻塞项，但须记录窗口上限）。
+## 5. 信令引擎与媒体流状态机
 
-## 里程碑、压测与迁移
+### 5.1 GB/T 28181 SIP 引擎（[sip.rs](../crates/server/src/sip.rs)）
+- **厂商与网络兼容**：同时监听 UDP/TCP `5060`，支持无 `@` Request-URI、多 `Via` 头、尾部 NUL 填充、小写 `algorithm=md5`、NAT 临时端口与密码热重载；`challenges`（上限 `8,192`）、`replies`（上限 `8,192`）与 `traces`（上限 `2,048` 设备）均内置过期淘汰与容量封顶。
+- **Catalog 分批与增量同步**：支持按 `(device_id, SN)` 合并分批目录、8 秒末包静默超时部分提交（标为「目录不完整」防卡死）、Catalog `SUBSCRIBE`/`NOTIFY` 增量增删改，以及 GB2312/GBK/GB18030/UTF-8 智能字符集解码。
 
-| 阶段 | 范围定位 | 退出条件 |
-|---|---|---|
-| M0 基线 | 技术验证与边界冻结 | 固定上游提交、ZLM 版本与 **2~3 家主流品牌**测试设备（如海康 + 大华/宇视）；验证 `rsip`/`rsipstack`、ZLM WebRTC/WS-FLV `kick_session`、G.711A→AAC 与 `wait_track_ready_ms` 参数；盘点旧 API 实际在用白名单；搭建核心 crate、PG/SQLite 迁移、CI 与报文回放 |
-| M1 实时视频 | P0 最小闭环 | 主流品牌真机 IPC 与 NVR 跑通第一条链路六步；两个浏览器共用一路，踢掉或关闭其一不影响另一方；重启控制服务后孤立流可 `BYE` 回收 |
-| M2 值守核心 | P0 值守能力 | 云台、语音对讲、设备回放（INFO 控制）、云端录像与清理、告警、离线地图和同角色范围权限联调，验证跨日检索、G.711 音频播放与越权拒绝 |
-| M3 互联与集群 | P0 高可用与级联 | 推拉流代理、多上级级联、多 ZLM 节点调度与故障切换，验证上级实时/回放点播与本地观看互不干扰 |
-| M4 扩展与信创 | P1/P2 按需交付 | 信令集群（含 UDP NAT 亲和与 Fencing）；按业务裁剪落地旧 API 兼容层、JT/T 808/1078、S3 录像、28181-2022、ONVIF、达梦/金仓或厂商 SDK 隔离进程，未立项/缺硬件项明确标注范围状态 |
-| M5 切换上线 | 容量与平滑迁移 | 完成迁移演练、故障注入、多节点容量压测、灰度与回滚，按对照清单出具差异报告 |
+### 5.2 源流共享与生命周期状态机（[live.rs](../crates/server/src/live.rs)）
+- **共享键**：按 `(channel_id, profile)`（`main` / `sub`）隔离共享源流；设备传输策略（`udp` / `tcp_passive` / `tcp_active`）由设备级配置决定，避免对同一设备重复拉流触发 `486 Busy`。
+- **状态机**：`Idle → Starting → Ready → Draining(10s) → Closing → Idle`：
+  - 观看租约、云端录制、上级级联与免登录分享均计入源流引用；最后引用释放后进入 10 秒宽限期，期间新观看加入即原子取消拆流并秒开复用。
+  - 所有活跃 Dialog 关键元组持久化至 `active_dialogs`，控制面异常重启后自动向设备补发合法 `BYE` 并调用 ZLM `closeRtpServer` 回收端口。
+- **多 ZLM 节点调度与 H.265 三级回退**：
+  - 按网络域亲和与加权负载率（`(active_streams + 1) / (max_streams * weight)`，`f64::total_cmp` 防 `NaN`）自动选择健康节点并动态改写 SDP IP、播放基址与 WebRTC ICE 地址；节点失联自动避让并回收孤立会话。
+  - 浏览器无法硬解 H.265 时按「① H.264 子码流 → ② 独立 FFmpeg 实时转码 Worker（携带每任务独立 `push_token` 鉴权）→ ③ 前端软解」顺序回退。
 
-- **容量与性能验收**：M0 完成后再依据接口数、硬件到位与协议验证结果估算人周。分 50、100、300、500 路递增压测，分别报告模拟器与真机结果，记录首帧 P95、成功率、丢包、CPU、内存、端口、磁盘队列深度、MP4 过期清理抖动与网卡吞吐。基准条件为局域网 H.264、关键帧间隔 1 秒下冷启动首帧 P95 ≤ 3 秒，1000 次点播成功率 ≥ 99.5%，多 ZLM 节点满载运行 72 小时，停止后无遗留端口与设备会话；另增测现场典型 **2 秒 GOP** 与 **H.265 混合场景**基线。
-- **平滑迁移与回滚**：先备份旧库与配置，在副本上演练导入设备、通道、权限、平台映射与录像索引，核对数量、关联及抽样播放。针对旧 WVP 的 **历史录像目录与 `streamId` 命名差异**，提供历史索引路径映射适配器而非强制搬迁存量录像文件；旧密码哈希不兼容时支持兼容升级或分批重置。按设备分批切换 SIP 目标，避免双控制冲突；保留旧服务与原录像卷，异常时停止新控制面、核对增量变更并切回旧注册目标。
+---
+
+## 6. 前端工作台架构（Shadcn Admin + Dense Dashboard）
+
+前端位于 [web/](../web/)，基于 **React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + shadcn/ui**，严格遵循 [.ui-craft/brief.md](../.ui-craft/brief.md) 与 [.ui-craft/tokens.md](../.ui-craft/tokens.md) 的 Dense Dashboard 规范：
+
+- **按路由懒加载**：实时监控、录像回放（含 `mpegts.js`）、电子地图、权限管理、安全国密、任务中心与 AI 助手均按路由独立分包，保证首屏秒开。
+- **大列表与增量对账**：设备与通道列表统一使用服务端分页、无依赖虚拟滚动窗口（`useVirtualSlice`）与 `/api/v1/events` 单调序号 `seq` SSE 增量更新；SSE 断线重连后自动调用 `GET /api/v1/sync/state` 比对摘要并按需全量校准。
+- **统一交互与可访问性**：全局命令面板（`Ctrl+K` / `⌘K`）、键盘行导航（`J`/`K`/`Enter`/`Esc`）、原生 Top-Layer `<Select>` 与统一 `ConfirmDialogHost`（零 `window.confirm()`）、页面不可见时自动暂停后台轮询（`useVisibleInterval`）。
+
+---
+
+## 7. 容量规划与多实例扩展基线
+
+### 7.1 推荐部署形态
+- **单机中小规模（≤ 200～300 路、轻录像）**：1 × `wvp-server` + SQLite（WAL 连接池）+ Redis（会话）+ 1 × ZLMediaKit + Nginx。运维最简、零单点复杂度。
+- **满载与高可用规模（500 路并发预览 + 连续录像）**：1～2 × `wvp-server` + PostgreSQL 16 + Redis 7（共享会话 + `lease_epoch` 集群租约）+ **2～3 × ZLMediaKit**（独立录像盘阵列 + S3/MinIO 归档）。**扩展原则：先扩媒体节点，再扩信令实例。**
+
+### 7.2 典型场景吞吐与存储参考
+
+| 场景 | 负载假设 | 估算吞吐 / 空间 | 关键工程约束 |
+| --- | --- | --- | --- |
+| 在线待机 | 500 台设备 / 60s 心跳 | ~8.3 次/秒 | 关注断电集中恢复时的 Catalog 分批入库与限流 |
+| 日常预览 | 100 路 4 Mbps 主流 × 2 观众 | 入 400 Mbps / 出 800 Mbps | 按 70% 利用率需 >1 Gbps 出口 |
+| 多屏监控墙 | 10 浏览器 × 16 路 512 kbps 子流 | 总出 81.92 Mbps | 多屏强制走 WS-FLV（规避 HTTP/1.1 6 连接限制）与子码流 |
+| 满载预览 | 500 路 4 Mbps × 1 观众 | 入/出各 2 Gbps | 万兆网卡 + 多 ZLM 节点分摊网络与 SRTP 加密开销 |
+| 连续录像 | 500 路 4 Mbps × 30 天 | 写 250 MB/s；约 648 TB（留 25% 余量约 810 TB） | 建议分节点挂载录像盘并配合 S3/MinIO 归档与分级清理 |
+
+容量估算公式（十进制）：`录像路数 × 平均 Mbps × 0.0108 × 天数 × 录像时间占比`。
+
+### 7.3 7×24 生产代码硬化基线
+- **无短连接风暴**：Redis 会话客户端与 ZLM/Cluster/LLM HTTP 客户端均采用连接池复用与显式超时。
+- **内存与存储有界**：登录限速、公开分享限速、SIP `challenges` / `replies` / `traces` 均有过期清理与硬容量封顶；过期 `sessions` 每 60 秒自动回收；在线备份流式计算 SHA-256，绝不阻塞异步运行时。
+- **可观测与安全隔离**：`/metrics` 暴露 Prometheus 指标（支持 `WVP_METRICS_TOKEN`），Nginx 公网入口对 `/metrics`、`/hooks/` 与 `/internal/` 一律返回 `403`，数据库/Redis/Hook 入口严格仅监听 `127.0.0.1`。

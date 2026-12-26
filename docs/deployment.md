@@ -4,6 +4,8 @@
 
 > [!IMPORTANT]
 > 本文所有配置中的 `<SERVER_IP>`、`<ZLM_SECRET>`、`<WVP_HOOK_KEY>`、`<WVP_CLUSTER_KEY>`、`<POSTGRES_PASSWORD>`、`<HARBOR_HOST>`、`<HARBOR_USER>`、`<HARBOR_PASSWORD>` 均为占位符，部署时请替换为实际环境值或高熵随机密钥，严禁将真实凭据提交到 Git 仓库。
+>
+> 日常版本升级、备份恢复演练与回滚 SOP 请另见 [服务更新与回滚文档](upgrade-and-ops.md)；部署完成后的功能操作请参见 [系统使用说明（含截图）](user-guide.md)。
 
 ---
 
@@ -218,9 +220,9 @@ docker tag swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/zlmediakit/zlmedia
 ```
 
 > [!NOTE]
-> `deploy/Dockerfile` 已默认内置国内构建镜像加速参数：
+> `deploy/Dockerfile` 已默认内置国内构建镜像加速参数与 BuildKit 缓存挂载（`/usr/local/cargo/registry` 与 `/app/target`，增量构建通常仅需数十秒）：
 > - `NPM_REGISTRY=https://registry.npmmirror.com`（安装 `pnpm@10` 并构建 Shadcn Admin 前端）
-> - `CARGO_MIRROR=rsproxy`（`sparse+https://rsproxy.cn/index/`，基于 `rust:bookworm` 编译 Rust 2024 全部 5 个二进制）
+> - `CARGO_MIRROR=tuna`（默认清华 TUNA 稀疏索引，亦可通过 `--build-arg CARGO_MIRROR=ustc` 或 `rsproxy` 切换，基于 `rust:bookworm` 编译 Rust 2024 全部 5 个二进制）
 > - `APT_MIRROR=mirrors.tuna.tsinghua.edu.cn`（在 `debian:bookworm-slim` 运行镜像中安装 `ca-certificates`、`curl` 与 `ffmpeg`，开箱支持 H.265→H.264 服务端转码）
 
 ---
