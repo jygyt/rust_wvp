@@ -135,8 +135,9 @@ sequenceDiagram
 - **状态机**：`Idle → Starting → Ready → Draining(10s) → Closing → Idle`：
   - 观看租约、云端录制、上级级联与免登录分享均计入源流引用；最后引用释放后进入 10 秒宽限期，期间新观看加入即原子取消拆流并秒开复用。
   - 所有活跃 Dialog 关键元组持久化至 `active_dialogs`，控制面异常重启后自动向设备补发合法 `BYE` 并调用 ZLM `closeRtpServer` 回收端口。
-- **多 ZLM 节点调度与 H.265 三级回退**：
+- **多 ZLM 节点调度、级联冷启动与 H.265 三级回退**：
   - 按网络域亲和与加权负载率（`(active_streams + 1) / (max_streams * weight)`，`f64::total_cmp` 防 `NaN`）自动选择健康节点并动态改写 SDP IP、播放基址与 WebRTC ICE 地址；节点失联自动避让并回收孤立会话。
+  - 统一通道模型支持通过 `POST /api/v1/channels/{id}/update` 将任意接入来源（ONVIF / 推拉流 / 车载 808 / 厂商 SDK / 手工 / 国标）编辑为自定义 20 位国标编码、行政区划与业务分组并同步绑定多上级国标平台；收到上级 `INVITE` 时优先复用本地在播源流，本地无人观看时按 `source_type` 自动冷启动对应协议拉流（`proxy`/`push`/`onvif`/`vendor`/`jt808`/`gb28181`）并 `startSendRtp` 推流，上级 `BYE` 或断链时自动按引用计数回收冷启动源流。
   - 浏览器无法硬解 H.265 时按「① H.264 子码流 → ② 独立 FFmpeg 实时转码 Worker（携带每任务独立 `push_token` 鉴权）→ ③ 前端软解」顺序回退。
 
 ---

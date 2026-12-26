@@ -28,7 +28,7 @@ Rust WVP 是一套基于 **纯 Rust 后端（Tokio + Axum + SQLx）** 与 **Reac
 | **录像回放与云端归档** | 设备录像跨日检索与独立回放/下载（SIP `INFO` MANSRTSP 暂停/播放/0.5x~4x 倍速/倒放/关键帧抽帧/拖动）、云端录像计划与 MP4 HTTP Range 点播、最多 4 路同步多路时间轴对比、S3/MinIO AWS SigV4 异步归档与本地/远端双层生命周期清理 |
 | **多协议设备接入** | RTSP/RTMP 拉流代理与推流鉴权（支持转 20 位国标）、车载部标 JT/T 808(2013/2019) & JT/T 1078 网关、ONVIF WS-Discovery 发现（含跨网段代理）与 SOAP 1.2 全栈控制（自动时钟偏斜校准 + HTTP Digest 401 协商）、海康 ISUP/EHome 与大华 SDK 隔离进程工作器（`wvp-vendor-worker` 崩溃隔离自动拉起） |
 | **告警、离线地图与任务中心** | 告警去重入库、联动 ZLM 抓图与云端录像定位回放（时间轴标红锚点）、MobilePosition GPS 轨迹（WGS-84 ↔ GCJ-02）、离线瓦片电子地图、批量运维执行器（目录同步/刷新信息/告警订阅/批量配置/S3 归档）与统一「任务中心」 |
-| **多节点与国标级联** | 多 ZLMediaKit 节点池容量/权重/故障切换、多网域路由（LAN/WAN/VPN/网闸）与一键基线下发；多上级国标级联（独立映射编号防冲突、实时复用源流、回放 `INFO` 透传、PTZ/对讲转发与网闸固定端口段） |
+| **多节点与国标级联** | 多 ZLMediaKit 节点池容量/权重/故障切换、多网域路由（LAN/WAN/VPN/网闸）与一键基线下发；多上级国标级联（支持在「通道目录」直接将 ONVIF/推拉流/808/厂商 SDK 通道编辑为自定义 20 位国标编码并一键向上注册推送目录，支持冷启动按需起流与 `BYE` 自动回收、实时复用源流、回放 `INFO` 透传、PTZ/对讲转发与网闸固定端口段） |
 | **认证、权限与国密合规** | Argon2id 密码哈希 + 登录限速（防暴力破解）、Sa-Token 持久化会话（SQLite / PostgreSQL / 连接池化 Redis）、严格**同角色动作 + 通道范围联检**、缩权/禁用/踢下线即时断开实时流+回放+对讲+SSE 长连接、可撤销免登录分享链接、全量敏感审计日志、纯 Rust GB 35114 SM2/SM3/SM4 A 级国密安全与国网 B 接口 |
 | **双引擎存储、备份与生态** | `wvp_storage::DbPool` 原生双引擎支持 SQLite（连接级 WAL + `foreign_keys` + `busy_timeout`）与 PostgreSQL 16 主库（拒绝静默回退）、五方言 DDL（SQLite/PG/MySQL8/KingbaseES/DM8）、在线 `VACUUM INTO` 事务快照 + SHA-256 清单 + 隔离恢复演练与安全恢复、旧 WVP API 兼容层（`/api/*`）、AI 智能值守助手（二次确认 + 继承 RBAC）、Prometheus `/metrics` |
 
