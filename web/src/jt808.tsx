@@ -13,7 +13,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -141,7 +146,6 @@ export function Jt808Panel({
   useVisibleInterval(() => void load(), 10000);
 
   const filtered = rows;
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   function openNew() {
     setEditing(null);
@@ -408,43 +412,17 @@ export function Jt808Panel({
           />
         )}
       </div>
-      <footer className="row">
-        <span className="mono">共 {filtered ? total : "—"} 台车载部标 808 终端</span>
-        <div className="flex items-center gap-2 ml-auto">
-          <Select
-            className="policy text-xs"
-            aria-label="部标终端每页条数"
-            value={String(pageSize)}
-            onChange={(e) => {
-              setPageSize(Number(e.target.value) || 25);
-              setPage(1);
-            }}
-          >
-            <option value="25">25 条/页</option>
-            <option value="50">50 条/页</option>
-            <option value="100">100 条/页</option>
-          </Select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-          >
-            上一页
-          </Button>
-          <span className="mono text-xs">
-            {page} / {totalPages}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-          >
-            下一页
-          </Button>
-        </div>
-      </footer>
+      <PaginationBar
+        total={filtered ? total : null}
+        unit="台车载部标 808 终端"
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+      />
 
       <dialog ref={dialog} aria-label="JT/T 808 终端参数配置">
         <form onSubmit={save}>

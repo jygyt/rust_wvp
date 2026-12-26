@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, TableSkeleton } from "@/components/ui/primitives";
+import { Banner, PaginationBar, TableSkeleton } from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -151,8 +151,6 @@ export function VendorSdkPanel({
   useEffect(() => {
     void load();
   }, [load]);
-
-  const devTotalPages = Math.max(1, Math.ceil(devTotal / devPageSize));
 
   async function createGateway(e: React.FormEvent) {
     e.preventDefault();
@@ -412,43 +410,6 @@ export function VendorSdkPanel({
           </tbody>
         </table>
       </div>
-      <footer className="row">
-        <span className="mono">共 {devices ? devTotal : "—"} 台厂商 SDK / ISUP 设备</span>
-        <div className="flex items-center gap-2 ml-auto">
-          <Select
-            className="policy text-xs"
-            aria-label="厂商设备每页条数"
-            value={String(devPageSize)}
-            onChange={(e) => {
-              setDevPageSize(Number(e.target.value) || 25);
-              setDevPage(1);
-            }}
-          >
-            <option value="25">25 条/页</option>
-            <option value="50">50 条/页</option>
-            <option value="100">100 条/页</option>
-          </Select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={devPage <= 1}
-            onClick={() => setDevPage((p) => Math.max(1, p - 1))}
-          >
-            上一页
-          </Button>
-          <span className="mono text-xs">
-            {devPage} / {devTotalPages}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={devPage >= devTotalPages}
-            onClick={() => setDevPage((p) => Math.min(devTotalPages, p + 1))}
-          >
-            下一页
-          </Button>
-        </div>
-      </footer>
 
       <div className="filter-bar border-t">
         <div className="search-box">
@@ -460,7 +421,7 @@ export function VendorSdkPanel({
               setDevQ(e.target.value);
               setDevPage(1);
             }}
-            placeholder="搜索厂商设备名称、编码、网关或虚拟国标号"
+            placeholder="搜索厂商设备、编码、网关或国标号"
           />
         </div>
         <div className="filter-chips" role="group" aria-label="厂商设备状态">
@@ -550,43 +511,17 @@ export function VendorSdkPanel({
           </tbody>
         </table>
       </div>
-      <footer className="row">
-        <span className="mono">共 {devices ? devTotal : "—"} 台厂商 SDK / ISUP 设备</span>
-        <div className="flex items-center gap-2 ml-auto">
-          <Select
-            className="policy text-xs"
-            aria-label="厂商设备每页条数"
-            value={String(devPageSize)}
-            onChange={(e) => {
-              setDevPageSize(Number(e.target.value) || 25);
-              setDevPage(1);
-            }}
-          >
-            <option value="25">25 条/页</option>
-            <option value="50">50 条/页</option>
-            <option value="100">100 条/页</option>
-          </Select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={devPage <= 1}
-            onClick={() => setDevPage((p) => Math.max(1, p - 1))}
-          >
-            上一页
-          </Button>
-          <span className="mono text-xs">
-            {devPage} / {devTotalPages}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={devPage >= devTotalPages}
-            onClick={() => setDevPage((p) => Math.min(devTotalPages, p + 1))}
-          >
-            下一页
-          </Button>
-        </div>
-      </footer>
+      <PaginationBar
+        total={devices ? devTotal : null}
+        unit="台厂商 SDK / ISUP 设备"
+        page={devPage}
+        pageSize={devPageSize}
+        onPageChange={setDevPage}
+        onPageSizeChange={(sz) => {
+          setDevPageSize(sz);
+          setDevPage(1);
+        }}
+      />
 
       <dialog ref={dlgRef} aria-labelledby="vendor-gw-dlg-title">
         <form onSubmit={(e) => void createGateway(e)}>

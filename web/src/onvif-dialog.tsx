@@ -11,8 +11,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select } from "@/components/ui/select";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 import { confirmAction } from "@/components/ui/confirm-dialog";
 import type { Channel } from "./catalog";
 
@@ -391,8 +395,6 @@ export function OnvifPanel({
     void load();
   }, [load]);
 
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
-
   async function act(id: string, kind: "sync-time" | "reboot" | "delete") {
     if (
       kind === "reboot" &&
@@ -624,43 +626,17 @@ export function OnvifPanel({
           </tbody>
         </table>
       </div>
-      <footer className="row">
-        <span className="mono">共 {devices ? total : "—"} 台 ONVIF 摄像机</span>
-        <div className="flex items-center gap-2 ml-auto">
-          <Select
-            className="policy text-xs"
-            aria-label="ONVIF 每页条数"
-            value={String(pageSize)}
-            onChange={(e) => {
-              setPageSize(Number(e.target.value) || 25);
-              setPage(1);
-            }}
-          >
-            <option value="25">25 条/页</option>
-            <option value="50">50 条/页</option>
-            <option value="100">100 条/页</option>
-          </Select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-          >
-            上一页
-          </Button>
-          <span className="mono text-xs">
-            {page} / {totalPages}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-          >
-            下一页
-          </Button>
-        </div>
-      </footer>
+      <PaginationBar
+        total={devices ? total : null}
+        unit="台 ONVIF 摄像机"
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+      />
     </div>
   );
 }
