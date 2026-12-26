@@ -57,6 +57,8 @@ export function OnvifDiscoverDialog({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [scanning, setScanning] = useState(false);
+  const [target, setTarget] = useState("");
+  const scanRequest = useRef<AbortController | null>(null);
   const [found, setFound] = useState<Discovered[]>([]);
   const [xaddr, setXaddr] = useState("");
   const [name, setName] = useState("");
@@ -76,30 +78,50 @@ export function OnvifDiscoverDialog({
     } else if (d.open) {
       d.close();
     }
+    return () => scanRequest.current?.abort();
   }, [open]);
 
   async function scan() {
-    setScanning(true);
     setErr("");
     setMsg("");
+    setFound([]);
+    const address = target.trim();
+    const [ip, port = "3702", extra] = address.split(":");
+    const octets = ip.split(".");
+    if (address && (extra !== undefined || octets.length !== 4 ||
+      octets.some((v) => !/^(0|[1-9]\d{0,2})$/.test(v) || Number(v) > 255) ||
+      Number(octets[0]) === 0 || Number(octets[0]) >= 224 ||
+      !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535)) {
+      setErr("请输入单个 IPv4 地址或 IPv4:端口，例如 192.168.50.2:13702。");
+      return;
+    }
+    const controller = new AbortController();
+    scanRequest.current = controller;
+    setScanning(true);
     try {
       const res = await fetch("/api/v1/onvif/discover", {
         method: "POST",
+        signal: controller.signal,
         headers: { "X-WVP": "1", "Content-Type": "application/json" },
-        body: JSON.stringify({ timeout_ms: 1200 }),
+        body: JSON.stringify(address
+          ? { target: `${ip}:${port}`, timeout_ms: 3000 }
+          : { timeout_ms: 1200 }),
       });
+      if (res.status === 403) throw Error("当前账号没有设备接入权限。");
       if (!res.ok) throw Error("WS-Discovery 扫描失败");
       const data = (await res.json()) as { devices: Discovered[] };
       setFound(data.devices || []);
       setMsg(
         data.devices.length === 0
-          ? "局域网未响应 WS-Discovery 探测，可直接手动输入设备 XAddr 接入。"
+          ? address
+            ? "未收到响应。请检查跨网段路由和 UDP 端口。设备不支持单播时，请使用远端发现代理或填写下方服务地址。"
+            : "本地未发现设备。跨网段可填写设备或发现代理地址。"
           : `发现 ${data.devices.length} 台 ONVIF 摄像机，点击行自动填入服务地址。`,
       );
     } catch (e) {
-      setErr((e as Error).message);
+      if (!controller.signal.aborted) setErr((e as Error).message);
     } finally {
-      setScanning(false);
+      if (scanRequest.current === controller) setScanning(false);
     }
   }
 
@@ -145,6 +167,7 @@ export function OnvifDiscoverDialog({
   return (
     <dialog
       ref={ref}
+      style={{ width: "min(94vw, 620px)", padding: 0 }}
       aria-labelledby="onvif-dlg-title"
       onCancel={(e) => {
         e.preventDefault();
@@ -157,7 +180,7 @@ export function OnvifDiscoverDialog({
       <div className="drawer-head">
         <div>
           <h1 id="onvif-dlg-title">ONVIF 发现与接入</h1>
-          <small>WS-Discovery 局域网探测与 WS-Security PasswordDigest 接入</small>
+          <small>在本地或远端网段发现设备，也可直接填写服务地址。</small>
         </div>
         <button
           type="button"
@@ -169,19 +192,35 @@ export function OnvifDiscoverDialog({
         </button>
       </div>
       <div className="p-4 flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
+        <form className="flex flex-col gap-1" onSubmit={(e) => {
+          e.preventDefault();
+          if (!scanning) void scan();
+        }}>
+          <label htmlFor="onvif-target" className="text-xs">发现目标（可选）</label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input id="onvif-target" className="mono min-w-0 flex-1 basis-48"
+              value={target} disabled={scanning} maxLength={21}
+              aria-describedby="onvif-hint" placeholder="设备 IP 或代理 IP:端口"
+              onChange={(e) => {
+                setTarget(e.target.value);
+                setFound([]);
+                setErr("");
+                setMsg("");
+              }} />
           <Button
-            type="button"
+            type="submit"
             size="sm"
             variant="outline"
             disabled={scanning}
-            onClick={() => void scan()}
           >
             <Radar size={14} />
-            {scanning ? "扫描中…" : "一键扫描局域网摄像机"}
+            {scanning ? "发现中…" : target.trim() ? "定向发现" : "本地发现"}
           </Button>
-          <small className="mono">239.255.255.250:3702</small>
-        </div>
+          </div>
+          <small id="onvif-hint" className="text-muted-foreground">
+            留空使用本地组播。跨网段填设备 IP（默认 UDP 3702）或远端代理地址，例如 192.168.50.2:13702。
+          </small>
+        </form>
 
         {err && (
           <p className="drawer-err" role="alert">
@@ -196,27 +235,37 @@ export function OnvifDiscoverDialog({
 
         {found.length > 0 && (
           <div className="scroll" style={{ maxHeight: 160 }}>
-            <table>
+            <table style={{ tableLayout: "fixed", width: "100%", minWidth: 0 }}>
               <thead>
                 <tr>
-                  <th>名称</th>
-                  <th>硬件</th>
-                  <th>XAddr 服务地址</th>
+                  <th>设备名称 / 型号</th>
+                  <th>服务地址</th>
                 </tr>
               </thead>
               <tbody>
                 {found.map((d, i) => (
                   <tr
                     key={`${d.endpoint_uuid}-${i}`}
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.currentTarget.click();
+                      }
+                    }}
                     style={{ cursor: "pointer" }}
                     onClick={() => {
                       if (d.xaddrs[0]) setXaddr(d.xaddrs[0]);
                       if (d.name) setName(d.name);
                     }}
                   >
-                    <td>{d.name || "—"}</td>
-                    <td className="mono">{d.hardware || "—"}</td>
-                    <td className="mono">{d.xaddrs[0] || "—"}</td>
+                    <td style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                      {d.name || "—"}
+                      <small className="mono block text-muted-foreground">{d.hardware || "—"}</small>
+                    </td>
+                    <td className="mono" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                      {d.xaddrs[0] || "—"}
+                    </td>
                   </tr>
                 ))}
               </tbody>

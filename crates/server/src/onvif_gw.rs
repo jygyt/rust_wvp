@@ -80,10 +80,7 @@ impl OnvifPool {
                 return Some(m);
             }
         }
-        if let Some(m) = a.media.select_media(&a.db, &a.live, "lan", None, None).await {
-            return Some(m);
-        }
-        Media::load().await
+        a.media.select_media(&a.db, &a.live, "lan", None, None).await
     }
 
     pub async fn ensure_stream_for_live(
@@ -117,20 +114,6 @@ impl OnvifPool {
             return Err(Code::BAD_GATEWAY);
         }
         Ok((stream_id, media))
-    }
-
-    pub async fn stop_channel_live(&self, a: &App, channel_id: &str) {
-        let stream_id: Option<String> =
-            sqlx::query_scalar("SELECT stream_id FROM onvif_profiles WHERE channel_id=?")
-                .bind(channel_id)
-                .fetch_optional(&a.db)
-                .await
-                .ok()
-                .flatten();
-        if let (Some(st), Some(media)) = (stream_id, self.resolve_media(a).await) {
-            let key = format!("__defaultVhost__/rtp/{st}");
-            let _ = media.del_stream_proxy(&key).await;
-        }
     }
 }
 
@@ -427,7 +410,6 @@ pub async fn delete_device(
             .await
             .map_err(internal)?;
     for ch in &ch_ids {
-        a.onvif.stop_channel_live(&a, ch).await;
         a.live.revoke_channel(ch).await;
     }
     let mut tx = a.db.begin().await.map_err(internal)?;

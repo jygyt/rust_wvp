@@ -169,7 +169,7 @@ export function Overview({
         </Banner>
       )}
 
-      {data && (dev?.online ?? 0) === 0 && (
+      {data && data.channels.total === 0 && (
         <section className="panel ov-panel onboarding-card" aria-label="快速接入引导">
           <div className="ov-head">
             <div>
@@ -216,7 +216,7 @@ export function Overview({
                 title: "3. 配置 SIP 监听与设备接入密码",
                 desc: data.sip.running
                   ? `SIP 正在监听 ${data.sip.listen ?? "5060"}`
-                  : "在 SIP 设置中为设备填入独立密码以启用 5060 端口监听",
+                  : "在 SIP 设置中填写监听地址和设备密码",
                 actionLabel: "打开 SIP 设置",
                 onAction: onOpenSip,
                 showAction: canSip,
@@ -224,10 +224,12 @@ export function Overview({
               {
                 done: (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0,
                 title: "4. 摄像机注册上线并预览画面",
-                desc: "将 SIP 参数填入摄像机后自动同步目录，即可打开实时监控",
-                actionLabel: "前往实时监控",
-                onAction: onOpenLive,
-                showAction: canPlay,
+                desc: data.devices.online > 0
+                  ? "设备已上线，尚未收到通道。请检查目录同步结果。"
+                  : "将 SIP 参数填入摄像机，注册成功后等待目录同步。",
+                actionLabel: data.devices.online > 0 ? "检查目录" : "检查注册",
+                onAction: () => onDrillDevices("all"),
+                showAction: data.devices.total > 0,
               },
             ].map((step) => (
               <div

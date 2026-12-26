@@ -110,7 +110,10 @@ struct Source {
     tracks: crate::zlm::MediaTrackInfo,
 }
 #[derive(Default, Clone)]
-pub struct Pool(Arc<Mutex<HashMap<SourceKey, Source>>>);
+pub struct Pool(
+    Arc<Mutex<HashMap<SourceKey, Source>>>,
+    Arc<[Mutex<()>; 32]>,
+);
 #[derive(Deserialize)]
 pub struct Start {
     channel_id: String,
@@ -840,7 +843,11 @@ impl Pool {
             } else {
                 None
             };
-            let target_media = node_media.as_ref().or(media.as_ref());
+            let target_media = if zlm_node.is_empty() {
+                media.as_ref()
+            } else {
+                node_media.as_ref()
+            };
             let zlm_ok = if let Some(media) = target_media {
                 let mut closed = false;
                 for attempt in 0..3 {
@@ -854,7 +861,7 @@ impl Pool {
                 }
                 closed
             } else {
-                true
+                false
             };
             if bye_ok && zlm_ok {
                 delete_dialog(&db, &call_id).await;
@@ -1054,6 +1061,12 @@ impl Pool {
                 .await
                 .map_err(internal)?
                 .ok_or(Code::NOT_FOUND)?;
+        // Publish the assigned node before another GB request reads local counts.
+        // No ZLM or SIP network I/O is performed under this lock.
+        let _admission = match media_pool {
+            Some(mp) => Some(mp.admission.lock().await),
+            None => None,
+        };
         let joined = {
             let mut all = self.0.lock().await;
             let key = (channel_id.to_owned(), profile);
@@ -1111,6 +1124,9 @@ impl Pool {
             .acquire(channel_id, profile, owner, account, &domain)
             .await?;
         if let Some((stream, ssrc)) = launch {
+            if let Some(src) = self.0.lock().await.get_mut(&(channel_id.to_owned(), profile)) {
+                src.media = Some(media.clone());
+            }
             let pool = self.clone();
             let presence = presence.clone();
             let db = db.clone();
@@ -1298,6 +1314,11 @@ impl Pool {
         owner: &str,
         account: &str,
     ) -> Result<String, Code> {
+        // Serialize duplicate opens without blocking unrelated channel groups.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        channel_id.hash(&mut hash);
+        let _opening = self.1[hash.finish() as usize % self.1.len()].lock().await;
         if let Some(lease) = {
             let mut all = self.0.lock().await;
             let key = (channel_id.to_owned(), profile);
@@ -1428,8 +1449,10 @@ impl Pool {
                     app_c.jt808.stop_channel_live(&app_c.db, &key.0).await;
                     let _ = media.close(&stream).await;
                 }
-                ProxiedKind::Onvif => app_c.onvif.stop_channel_live(&app_c, &key.0).await,
-                ProxiedKind::Vendor => app_c.vendor.stop_channel_live(&app_c, &key.0).await,
+                ProxiedKind::Onvif | ProxiedKind::Vendor => {
+                    let proxy = format!("__defaultVhost__/rtp/{stream}");
+                    let _ = media.del_stream_proxy(&proxy).await;
+                }
             }
             let mut all = pool.0.lock().await;
             if all.get(&key).is_some_and(|s| s.stream == stream) {

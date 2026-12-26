@@ -27,6 +27,8 @@ cargo run --locked
 
 管理端默认监听 `127.0.0.1:18080`，生产部署可通过环境变量 `WVP_HTTP_LISTEN`、`WVP_ALLOWED_HOSTS`、`WVP_COOKIE_SECURE=1`、`WVP_SESSION_BACKEND=redis` / `WVP_REDIS_URL` 配置，详见 [生产环境 Docker 部署指南](docs/deployment.md) 与 [deploy/](deploy/docker-compose.yml)（含多阶段 `Dockerfile`、`docker-compose.yml`、Nginx SSE/WSS 代理与 `.env.example`）。登录内置单账户 60 秒 5 次失败限速（返回 `429`）。页面组件取自 Shadcn Admin，许可见 [LICENSE](web/LICENSE-shadcn-admin)。
 
+多台 ZLM 的容量与权重设置、跨网段摄像机发现及代理启动命令见[多节点调度与跨网段 ONVIF 接入](docs/media-and-discovery.md)。
+
 ## 主服务存储配置
 
 `wvp-server` 当前只支持 SQLite 业务库。指定其他数据库会中止启动。此前使用 PostgreSQL 地址的部署，升级前请先备份并核对实际使用的 `data/wvp.db`。如需继续使用该文件，请显式设置 `WVP_DATABASE_URL=sqlite://data/wvp.db?mode=rwc`。下文的 PostgreSQL 一致性测试仅覆盖存储层。

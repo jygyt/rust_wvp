@@ -28,6 +28,7 @@ const VALID_ZONES: &[&str] = &["lan", "wan", "vpn", "gatekeeper"];
 #[derive(Default, Clone)]
 pub struct MediaPool {
     rr: Arc<AtomicU64>,
+    pub(crate) admission: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn now_epoch() -> i64 {
@@ -301,12 +302,14 @@ async fn cleanup_node_orphans(
                     transport: row.get("transport"),
                     cseq: row.get::<i64, _>("cseq").max(2) as u32,
                 };
-                let _ = sip::Dialog::recover_bye(presence, &snap).await;
+                if sip::Dialog::recover_bye(presence, &snap).await {
+                    let _ = sqlx::query("UPDATE active_dialogs SET established=0,updated=CURRENT_TIMESTAMP WHERE call_id=?")
+                        .bind(&call_id)
+                        .execute(db)
+                        .await;
+                }
             }
-            let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=?")
-                .bind(&call_id)
-                .execute(db)
-                .await;
+            // Keep the RTP cleanup record until its original node responds.
         }
     }
     evicted
@@ -439,14 +442,17 @@ impl MediaPool {
             .filter(|s| !s.is_empty() && !s.contains(&node.secret))
             .unwrap_or(&node.zlm_node_id)
             .to_owned();
-        let list = media.get_media_list().await.unwrap_or_default();
-        let active_streams = list.len() as i64;
-        let total_bps: i64 = list
-            .iter()
-            .map(|item| item["bytesSpeed"].as_i64().unwrap_or(0).max(0))
-            .sum();
-        let bandwidth_kbps = (total_bps * 8) / 1000;
-        let rtp_ports_used = media.list_rtp_server().await.unwrap_or(0) as i64;
+        // A single publisher may appear once per output protocol.
+        let (active_streams, bandwidth_kbps) = media.get_media_list().await.map(|list| {
+            let bps: i64 = list.iter().map(|item| item["bytesSpeed"].as_i64().unwrap_or(0).max(0)).sum();
+            let count = list.iter().map(|item| {
+                let field = |name: &str| item[name].as_str().unwrap_or_default();
+                (field("vhost"), field("app"), field("stream"))
+            }).collect::<std::collections::HashSet<_>>().len() as i64;
+            (count, bps.saturating_mul(8) / 1000)
+        }).unwrap_or((node.active_streams, node.bandwidth_kbps));
+        let rtp_ports_used = media.list_rtp_server().await
+            .map(|used| used as i64).unwrap_or(node.rtp_ports_used);
         let total_ports = (node.rtp_port_max - node.rtp_port_min + 1).max(1);
         let status = if active_streams >= node.max_streams.max(1)
             || rtp_ports_used >= total_ports
@@ -468,6 +474,28 @@ impl MediaPool {
         .bind(&node.id)
         .execute(db)
         .await;
+        // Bound recovery work per probe and never close a live source.
+        let stale = sqlx::query_as::<_, (String, String)>(
+            "SELECT call_id,stream_id FROM active_dialogs WHERE zlm_node=? AND established=0
+             AND session_kind='live' AND updated < datetime('now','-30 seconds')
+             ORDER BY updated LIMIT 4",
+        )
+        .bind(&node.id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        for (id, stream) in stale {
+            if !stream.starts_with("wvp_") || live.channel_for_stream(&stream).await.is_some() {
+                continue;
+            }
+            if media.close(&stream).await {
+                let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=? AND zlm_node=? AND established=0")
+                    .bind(id).bind(&node.id).execute(db).await;
+            } else {
+                let _ = sqlx::query("UPDATE active_dialogs SET updated=CURRENT_TIMESTAMP WHERE call_id=? AND established=0")
+                    .bind(id).execute(db).await;
+            }
+        }
         Ok((status.into(), 0))
     }
 
@@ -525,13 +553,15 @@ impl MediaPool {
         }
 
         let rr_seed = self.rr.fetch_add(1, Ordering::Relaxed) as usize;
-        let mut candidates: Vec<(u8, u8, f64, usize, NodeRow, ResolvedRoute)> = Vec::new();
-        for (idx, node) in nodes.into_iter().enumerate() {
+        let mut candidates: Vec<(u8, u8, f64, NodeRow, ResolvedRoute)> = Vec::new();
+        for node in nodes {
             if !node.enabled || node.status == "offline" || node.status == "disabled" {
                 continue;
             }
             let total_ports = (node.rtp_port_max - node.rtp_port_min + 1).max(1);
-            if node.rtp_ports_used >= total_ports {
+            let local = local_counts.get(&node.id).copied().unwrap_or(0) as i64;
+            let sources = node.active_streams.max(local);
+            if sources >= node.max_streams || node.rtp_ports_used >= total_ports {
                 continue;
             }
             let routes = load_routes(db, &node.id).await;
@@ -545,24 +575,17 @@ impl MediaPool {
                 _ => 2,
             };
             let zone_rank = if has_zone { 0 } else { 1 };
-            let local_load = local_counts.get(&node.id).copied().unwrap_or(0) as f64;
-            let eff_streams = (node.active_streams.max(0) as f64).max(local_load);
-            let cap = ((node.max_streams.max(1) as f64) * (node.weight.max(1) as f64) / 100.0)
-                .max(1.0);
-            let load_ratio = eff_streams / cap;
-            let tie = (idx + rr_seed) % 1024;
-            candidates.push((health_rank, zone_rank, load_ratio, tie, node, resolved));
+            // Schedule the next source, keeping the physical limit independent of weight.
+            let load = (sources as f64 + 1.0)
+                / (node.max_streams as f64 * node.weight.max(1) as f64);
+            candidates.push((health_rank, zone_rank, load, node, resolved));
         }
-        candidates.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.total_cmp(&b.2))
-                .then(a.3.cmp(&b.3))
-        });
-        candidates
-            .into_iter()
-            .next()
-            .map(|(_, _, _, _, node, resolved)| (node, resolved))
+        let best = candidates.iter().map(|c| (c.0, c.1, c.2))
+            .min_by(|a, b| a.partial_cmp(b).unwrap())?;
+        candidates.retain(|c| (c.0, c.1, c.2) == best);
+        let idx = rr_seed % candidates.len();
+        let (_, _, _, node, route) = candidates.swap_remove(idx);
+        Some((node, route))
     }
 
     pub async fn select_media(
@@ -576,7 +599,7 @@ impl MediaPool {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_nodes")
             .fetch_one(db)
             .await
-            .unwrap_or(0);
+            .ok()?;
         if count == 0 {
             return Media::load()
                 .await

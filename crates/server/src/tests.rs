@@ -3459,6 +3459,34 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     assert_eq!(res_gk["sdp_ip"], "192.168.99.11");
     assert_eq!(res_gk["cascade_ip"], "192.168.99.11");
 
+    // A restarted controller must keep an orphan until its specific ZLM is reachable.
+    sqlx::query("INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node,updated)
+        VALUES('late-close','ch','dev','code','wvp_late','123',30002,'','','','','udp',2,0,'missing',datetime('now','-60 seconds'))")
+        .execute(&a.db).await.unwrap();
+    assert_eq!(a.live.recover(a.db.clone(), a.presence.clone(), Some(zlm::Media::local(addr_a))).await, 0);
+    let moved = sqlx::query("UPDATE active_dialogs SET zlm_node='node-b' WHERE call_id='late-close'")
+        .execute(&a.db).await.unwrap();
+    assert_eq!(moved.rows_affected(), 1);
+    a.media.probe_all(&a.db, &a.presence, &a.live).await;
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM active_dialogs WHERE call_id='late-close'")
+        .fetch_one(&a.db).await.unwrap();
+    assert_eq!(remaining, 0);
+
+    // Equal candidates rotate on every call, including after other scheduling requests.
+    sqlx::query("UPDATE media_nodes SET active_streams=1").execute(&a.db).await.unwrap();
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let selected = a.media.select_media(&a.db, &a.live, "lan", None, None).await.unwrap();
+        order.push(selected.node_id().to_owned());
+    }
+    assert!(order.windows(2).all(|w| w[0] != w[1]));
+    sqlx::query("UPDATE media_nodes SET weight=200 WHERE id='node-b'").execute(&a.db).await.unwrap();
+    let selected = a.media.select_media(&a.db, &a.live, "lan", None, None).await.unwrap();
+    assert_eq!(selected.node_id(), "node-b");
+    sqlx::query("UPDATE media_nodes SET max_streams=1").execute(&a.db).await.unwrap();
+    assert!(a.media.select_media(&a.db, &a.live, "lan", None, None).await.is_none());
+    sqlx::query("UPDATE media_nodes SET max_streams=100,weight=100").execute(&a.db).await.unwrap();
+
     // Seed an active live session bound to node-b, then shut down node-b -> probe must detect offline,
     // evict node-b sessions, and subsequent scheduling MUST fail over to node-a!
     let media_b = zlm::Media::local(addr_b).with_network_endpoints(

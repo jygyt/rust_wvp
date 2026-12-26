@@ -117,7 +117,7 @@ export function SipSettings({
       say(
         result.restart
           ? "已保存（监听地址或平台参数变更，重启 Rust 服务后生效）。"
-          : "已保存并即时生效，SIP 5060 正在监听。",
+          : `已保存并即时生效，SIP 正在监听 ${data.get("listen")}。`,
       );
       set(await request<Config>());
       reload();
@@ -181,7 +181,7 @@ export function SipSettings({
               <p className="m-0!">
                 {config.running
                   ? "监听中 · 密码保存即时生效，仅改监听端口/平台参数需重启"
-                  : "尚未监听 · 设置全局默认密码或设备密码保存后立即启动 5060"}
+                  : "尚未监听 · 设置接入密码，保存后按所填地址启动监听"}
               </p>
               <Button
                 type="button"
@@ -300,7 +300,7 @@ export function SipSettings({
               className="w-full mt-5"
               disabled={busy}
             >
-              {busy ? "正在保存…" : config.running ? "保存配置" : "保存并启动 5060 监听"}
+              {busy ? "正在保存…" : config.running ? "保存配置" : "保存并启动监听"}
             </Button>
           </form>
         ) : (

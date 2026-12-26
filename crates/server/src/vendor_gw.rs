@@ -139,10 +139,7 @@ impl VendorPool {
                 return Some(m);
             }
         }
-        if let Some(m) = a.media.select_media(&a.db, &a.live, "lan", None, None).await {
-            return Some(m);
-        }
-        Media::load().await
+        a.media.select_media(&a.db, &a.live, "lan", None, None).await
     }
 
     async fn start_runtime(
@@ -314,20 +311,6 @@ impl VendorPool {
             return Err(Code::BAD_GATEWAY);
         }
         Ok((stream_id, media))
-    }
-
-    pub async fn stop_channel_live(&self, a: &App, channel_id: &str) {
-        let stream_id: Option<String> =
-            sqlx::query_scalar("SELECT stream_id FROM vendor_channels WHERE channel_id=?")
-                .bind(channel_id)
-                .fetch_optional(&a.db)
-                .await
-                .ok()
-                .flatten();
-        if let (Some(st), Some(media)) = (stream_id, self.resolve_media(a).await) {
-            let key = format!("__defaultVhost__/rtp/{st}");
-            let _ = media.del_stream_proxy(&key).await;
-        }
     }
 }
 
@@ -508,7 +491,6 @@ pub async fn delete_gateway(
     .await
     .map_err(internal)?;
     for ch in &ch_ids {
-        a.vendor.stop_channel_live(&a, ch).await;
         a.live.revoke_channel(ch).await;
     }
     let mut tx = a.db.begin().await.map_err(internal)?;
