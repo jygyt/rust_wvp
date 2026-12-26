@@ -31,6 +31,7 @@ const AuditLogs = lazy(() =>
 const PublicShare = lazy(() =>
   import("./public-share").then((m) => ({ default: m.PublicShare })),
 );
+const VideoDiagnostic = lazy(() => import("./video-diagnostic"));
 const Live = lazy(() => import("./live").then((m) => ({ default: m.Live })));
 const Records = lazy(() =>
   import("./records").then((m) => ({ default: m.Records })),
@@ -505,6 +506,7 @@ function Devices({
     [onvifOpen, setOnvifOpen] = useState(false),
     [aiOpen, setAiOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
+    [testId, setTestId] = useState<string | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
       cmdkOpen ||
@@ -735,6 +737,7 @@ function Devices({
     return d.status === statusFilter;
   });
 
+  const testDevice = testId && rows?.find(d => d.id === testId);
   const diagDevice =
     (diagDeviceId && rows?.find((d) => d.id === diagDeviceId)) || null;
 
@@ -744,6 +747,7 @@ function Devices({
         tab !== "devices" ||
         deviceProto !== "gb28181" ||
         modal.current?.open ||
+        testId ||
         diagDeviceId ||
         shareOpen ||
         cmdkOpen
@@ -772,7 +776,7 @@ function Devices({
     }
     window.addEventListener("keydown", nav);
     return () => window.removeEventListener("keydown", nav);
-  }, [tab, deviceProto, results, selectedDeviceIdx, diagDeviceId, shareOpen, cmdkOpen]);
+  }, [tab, deviceProto, results, selectedDeviceIdx, testId, diagDeviceId, shareOpen, cmdkOpen]);
 
   async function copyDeviceId(id: string) {
     try {
@@ -1300,6 +1304,13 @@ function Devices({
                   view("devices");
                 }}
                 onOpenSipLogs={(d) => setDiagDeviceId(d.id)}
+                onDiagnoseDevice={(id) => setTestId(id)}
+                onDiagnoseFirst={() => {
+                  const target =
+                    rows?.find((d) => d.status === "online") ?? rows?.[0];
+                  if (target) setTestId(target.id);
+                  else view("devices");
+                }}
                 onOpenAudit={() => view("audit")}
                 onOpenLive={() => {
                   choose(null);
@@ -1738,6 +1749,19 @@ function Devices({
                                       >
                                         同步目录
                                       </Button>
+                                      {canPlay && (
+                                        <Button
+                                          variant="outline"
+                                          size="sm"
+                                          aria-label={`视频诊断 ${d.name}`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setTestId(d.id);
+                                          }}
+                                        >
+                                          视频诊断
+                                        </Button>
+                                      )}
                                       <Button
                                         variant="outline"
                                         size="sm"
@@ -1830,6 +1854,19 @@ function Devices({
               )}
             </Suspense>
 
+            {testDevice && canPlay && (
+              <Suspense fallback={<span role="status">正在加载视频诊断…</span>}>
+                <VideoDiagnostic
+                  key={testDevice.id}
+                  device={testDevice}
+                  close={() => setTestId(null)}
+                  logs={() => {
+                    setTestId(null);
+                    setDiagDeviceId(testDevice.id);
+                  }}
+                />
+              </Suspense>
+            )}
             <SipLogsDrawer
               device={diagDevice}
               canAdd={canAdd}

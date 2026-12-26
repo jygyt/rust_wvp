@@ -83,6 +83,8 @@ export function Overview({
   canSip,
   onDrillDevices,
   onOpenSipLogs,
+  onDiagnoseDevice,
+  onDiagnoseFirst,
   onOpenAudit,
   onOpenLive,
   onAddDevice,
@@ -95,6 +97,8 @@ export function Overview({
   canSip: boolean;
   onDrillDevices: (filter: string) => void;
   onOpenSipLogs: (device: { id: string; name: string }) => void;
+  onDiagnoseDevice?: (deviceId: string) => void;
+  onDiagnoseFirst?: () => void;
   onOpenAudit: () => void;
   onOpenLive: () => void;
   onAddDevice: () => void;
@@ -105,7 +109,26 @@ export function Overview({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [updated, setUpdated] = useState("");
+  const [firstFrameAt, setFirstFrameAt] = useState<string>(() => {
+    try {
+      return localStorage.getItem("wvp.onboarding.firstFrame") ?? "";
+    } catch {
+      return "";
+    }
+  });
   const seqRef = useRef(0);
+
+  useEffect(() => {
+    const syncFirstFrame = () => {
+      try {
+        setFirstFrameAt(localStorage.getItem("wvp.onboarding.firstFrame") ?? "");
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("wvp:first-frame", syncFirstFrame);
+    return () => window.removeEventListener("wvp:first-frame", syncFirstFrame);
+  }, []);
 
   const load = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -169,95 +192,110 @@ export function Overview({
         </Banner>
       )}
 
-      {data && data.channels.total === 0 && (
-        <section className="panel ov-panel onboarding-card" aria-label="快速接入引导">
-          <div className="ov-head">
-            <div>
-              <h2>快速接入引导（4 步完成首台国标设备上线）</h2>
-              <small>按顺序完成以下检查项即可在实时监控中预览 H.264 / H.265 视频流</small>
+      {(() => {
+        if (!data) return null;
+        const step1 = (data.media_nodes?.online ?? 0) > 0;
+        const step2 = (dev?.total ?? 0) > 0;
+        const step3 = data.sip.running;
+        const step4 = (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0;
+        const step5 = Boolean(firstFrameAt) || (live?.sources ?? 0) > 0;
+        const doneCount = [step1, step2, step3, step4, step5].filter(Boolean).length;
+        if (doneCount === 5) return null;
+        return (
+          <section className="panel ov-panel onboarding-card" aria-label="快速接入引导">
+            <div className="ov-head">
+              <div>
+                <h2>快速接入引导（5 步闭环跟踪至首帧出图）</h2>
+                <small>依次完成媒体节点、设备接入、SIP 监听、目录同步与首帧视频诊断</small>
+              </div>
+              <span className="mono text-xs text-muted-foreground">
+                已完成 {doneCount} / 5
+              </span>
             </div>
-            <span className="mono text-xs text-muted-foreground">
-              已完成{" "}
+            <div className="onboarding-steps">
               {[
-                (data.media_nodes?.online ?? 0) > 0,
-                (dev?.total ?? 0) > 0,
-                data.sip.running,
-                (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0,
-              ].filter(Boolean).length}{" "}
-              / 4
-            </span>
-          </div>
-          <div className="onboarding-steps">
-            {[
-              {
-                done: (data.media_nodes?.online ?? 0) > 0,
-                title: "1. 媒体节点（ZLMediaKit）在线",
-                desc:
-                  (data.media_nodes?.online ?? 0) > 0
+                {
+                  done: step1,
+                  title: "1. 媒体节点（ZLMediaKit）在线",
+                  desc: step1
                     ? `已有 ${data.media_nodes?.online} 台媒体节点在线就绪`
                     : "需至少配置 1 台可达的 ZLMediaKit 媒体节点",
-                actionLabel: "查看媒体节点",
-                onAction: onOpenMedia,
-                showAction: true,
-              },
-              {
-                done: (dev?.total ?? 0) > 0,
-                title: "2. 登记首台 GB/T 28181 设备",
-                desc:
-                  (dev?.total ?? 0) > 0
+                  actionLabel: "查看媒体节点",
+                  onAction: onOpenMedia,
+                  showAction: true,
+                },
+                {
+                  done: step2,
+                  title: "2. 登记或自动发现首台国标设备",
+                  desc: step2
                     ? `已登记 ${dev?.total} 台设备档案`
-                    : "录入 20 位国标设备编号与名称",
-                actionLabel: "登记设备",
-                onAction: onAddDevice,
-                showAction: canAdd,
-              },
-              {
-                done: data.sip.running,
-                title: "3. 配置 SIP 监听与设备接入密码",
-                desc: data.sip.running
-                  ? `SIP 正在监听 ${data.sip.listen ?? "5060"}`
-                  : "在 SIP 设置中填写监听地址和设备密码",
-                actionLabel: "打开 SIP 设置",
-                onAction: onOpenSip,
-                showAction: canSip,
-              },
-              {
-                done: (dev?.online ?? 0) > 0 && (ch?.total ?? 0) > 0,
-                title: "4. 摄像机注册上线并预览画面",
-                desc: data.devices.online > 0
-                  ? "设备已上线，尚未收到通道。请检查目录同步结果。"
-                  : "将 SIP 参数填入摄像机，注册成功后等待目录同步。",
-                actionLabel: data.devices.online > 0 ? "检查目录" : "检查注册",
-                onAction: () => onDrillDevices("all"),
-                showAction: data.devices.total > 0,
-              },
-            ].map((step) => (
-              <div
-                key={step.title}
-                className={"onboarding-step" + (step.done ? " done" : "")}
-              >
-                <span className="onboarding-dot" aria-hidden="true">
-                  {step.done ? <CircleCheck size={16} /> : <span />}
-                </span>
-                <div className="onboarding-copy">
-                  <strong>{step.title}</strong>
-                  <small>{step.desc}</small>
+                    : "录入 20 位国标设备编号，或配置全局默认 SIP 密码自动入库",
+                  actionLabel: "登记设备",
+                  onAction: onAddDevice,
+                  showAction: canAdd,
+                },
+                {
+                  done: step3,
+                  title: "3. 配置 SIP 监听与接入密码",
+                  desc: step3
+                    ? `SIP 正在监听 ${data.sip.listen ?? "5060"}`
+                    : "在 SIP 设置中填写监听地址和全局默认/单设备密码",
+                  actionLabel: "打开 SIP 设置",
+                  onAction: onOpenSip,
+                  showAction: canSip,
+                },
+                {
+                  done: step4,
+                  title: "4. 摄像机上线并同步通道目录",
+                  desc: step4
+                    ? `已有 ${dev?.online} 台设备在线、${ch?.total} 路通道就绪`
+                    : data.devices.online > 0
+                      ? "设备已上线，尚未收到通道。请检查目录同步结果。"
+                      : "将 SIP 参数填入摄像机，注册成功后等待自动同步目录。",
+                  actionLabel: data.devices.online > 0 ? "检查目录" : "检查注册",
+                  onAction: () => onDrillDevices("all"),
+                  showAction: data.devices.total > 0,
+                },
+                {
+                  done: step5,
+                  title: "5. 通道首帧出图验收",
+                  desc: step5
+                    ? "已完成首帧视频解码验收"
+                    : step4
+                      ? "点击一键视频诊断串联检测注册、目录、INVITE、收流与浏览器首帧"
+                      : "待设备上线并同步通道后，执行一键视频诊断或前往实时监控验证首帧",
+                  actionLabel: onDiagnoseFirst && step4 ? "一键视频诊断" : "前往实时监控",
+                  onAction: onDiagnoseFirst && step4 ? onDiagnoseFirst : onOpenLive,
+                  showAction: canPlay,
+                },
+              ].map((step) => (
+                <div
+                  key={step.title}
+                  className={"onboarding-step" + (step.done ? " done" : "")}
+                >
+                  <span className="onboarding-dot" aria-hidden="true">
+                    {step.done ? <CircleCheck size={16} /> : <span />}
+                  </span>
+                  <div className="onboarding-copy">
+                    <strong>{step.title}</strong>
+                    <small>{step.desc}</small>
+                  </div>
+                  {step.showAction && !step.done && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={step.onAction}
+                    >
+                      {step.actionLabel}
+                    </Button>
+                  )}
                 </div>
-                {step.showAction && !step.done && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={step.onAction}
-                  >
-                    {step.actionLabel}
-                  </Button>
-                )}
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       <section className="panel ov-panel" aria-labelledby="ov-issues-title">
         <div className="ov-head">
@@ -359,6 +397,15 @@ export function Overview({
                     </td>
                     <td>
                       <div className="ov-row-actions justify-end">
+                        {canPlay && onDiagnoseDevice && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => onDiagnoseDevice(item.id)}
+                          >
+                            视频诊断
+                          </Button>
+                        )}
                         <Button
                           variant="outline"
                           size="sm"

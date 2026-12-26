@@ -471,6 +471,14 @@ async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
         .map(|c| c["id"].as_str().unwrap())
         .collect();
     assert_eq!(visible_ids, ["ch-a", "ch-b"]);
+    let own_device = ch_list[0]["device"].as_str().unwrap();
+    for (id, expected) in [(own_device, 2), ("unrelated", 0)] {
+        let res = call(&a, &format!("channels?device_id={id}"), &op_cookie, None).await;
+        let filtered: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 8192).await.unwrap(),
+        ).unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), expected);
+    }
 
     let dev_res = call(&a, "devices", &op_cookie, None).await;
     assert_eq!(dev_res.status(), 200);

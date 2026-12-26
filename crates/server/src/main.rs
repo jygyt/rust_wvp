@@ -203,6 +203,7 @@ async fn logout(
 }
 #[derive(Deserialize, Default)]
 struct ListPageQuery {
+    device_id: Option<String>,
     #[serde(default)]
     page: Option<usize>,
     #[serde(default)]
@@ -451,8 +452,10 @@ async fn channels(
     use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = sqlx::query(
-        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
+        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c WHERE (? IS NULL OR c.device_id=?) AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
     )
+    .bind(pq.device_id.as_deref())
+    .bind(pq.device_id.as_deref())
     .bind(&user)
     .fetch_all(&a.db)
     .await

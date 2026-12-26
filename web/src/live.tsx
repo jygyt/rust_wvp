@@ -33,6 +33,7 @@ type View = { channel: Channel; key: number };
 type Session = { lease: string };
 type Stream = {
   state: string;
+  progress?: string;
   profile?: StreamProfile;
   url: string | null;
   ts_url?: string | null;
@@ -69,8 +70,8 @@ async function post<T>(path: string, data: unknown): Promise<T> {
     keepalive: path.endsWith("/stop"),
     signal: AbortSignal.timeout(10000),
   });
-  if (!res.ok)
-    throw Error(
+  if (!res.ok) {
+    const error = Error(
       (
         {
           401: "登录已失效，请重新登录",
@@ -81,10 +82,13 @@ async function post<T>(path: string, data: unknown): Promise<T> {
         } as Record<number, string>
       )[res.status] ?? "点播请求失败",
     );
+    error.name = "HTTP" + res.status;
+    throw error;
+  }
   return res.status === 204 ? (undefined as T) : await res.json();
 }
 
-function Player({
+export function Player({
   channel,
   profile,
   muted,
@@ -93,6 +97,7 @@ function Player({
   onSwitchProto,
   onSwitchSub,
   report,
+  diagnose,
 }: {
   channel: Channel;
   profile: StreamProfile;
@@ -102,6 +107,7 @@ function Player({
   onSwitchProto: (p: PlayProtocol) => void;
   onSwitchSub: () => void;
   report: (lease: string) => void;
+  diagnose?: (stage: string, failure?: string) => void;
 }) {
   const caps = useMemo(() => detectBrowserCodecs(), []);
   const [protocol, label] = useState("");
@@ -130,6 +136,8 @@ function Player({
       firstFrame = 0,
       reconnectTimer = 0;
     let hlsAttached = false;
+    let stage = "request";
+    let frame: number | undefined;
     let tsRetried = false;
     let player:
       | ReturnType<typeof import("mpegts.js").default.createPlayer>
@@ -169,6 +177,9 @@ function Player({
     }
     function stop() {
       active = false;
+      if (frame !== undefined && typeof el.cancelVideoFrameCallback === "function") {
+        el.cancelVideoFrameCallback(frame);
+      }
       window.clearTimeout(timer);
       window.clearTimeout(firstFrame);
       window.clearTimeout(reconnectTimer);
@@ -178,8 +189,13 @@ function Player({
       closeHls();
       closeMpeg();
     }
-    function fail(message: string) {
+    function fail(message: string, code = "browser") {
       if (active) {
+        if (diagnose) {
+          diagnose(stage, code);
+          stop();
+          return;
+        }
         if (hadPlayingRef.current && reconnectAttempt < 3) {
           const nextTry = reconnectAttempt + 1;
           const waitSec = 2 ** reconnectAttempt * 2;
@@ -202,8 +218,31 @@ function Player({
         stop();
       }
     }
+    const markFirstFrame = () => {
+      try {
+        localStorage.setItem("wvp.onboarding.firstFrame", new Date().toISOString());
+        window.dispatchEvent(new Event("wvp:first-frame"));
+      } catch {
+        // ignore storage quota errors
+      }
+    };
     const playing = () => {
       if (active) {
+        if (diagnose && frame === undefined) {
+          if (typeof el.requestVideoFrameCallback === "function") {
+            frame = el.requestVideoFrameCallback(() => {
+              if (active) {
+                markFirstFrame();
+                diagnose("frame");
+              }
+            });
+          } else if (el.videoWidth > 0 && el.readyState >= 2) {
+            markFirstFrame();
+            diagnose("frame");
+          }
+        } else if (!diagnose && el.videoWidth > 0 && el.readyState >= 2) {
+          markFirstFrame();
+        }
         hadPlayingRef.current = true;
         window.clearTimeout(firstFrame);
         report(lease);
@@ -307,6 +346,8 @@ function Player({
           lease,
         });
         if (!active) return;
+        stage = result.state === "ready" ? "decode" : result.progress || "allocate";
+        diagnose?.(stage);
         const streamCodec = normalizeCodec(result.video_codec);
         if (streamCodec) setCodec(streamCodec);
         if (result.width && result.height) {
@@ -420,7 +461,7 @@ function Player({
             }
           }
         } else if (result.state !== "starting")
-          return fail(errors[result.state] ?? "点播失败");
+          return fail(errors[result.state] ?? "点播失败", result.state);
 
         if (active)
           timer = window.setTimeout(
@@ -428,7 +469,7 @@ function Player({
             player || peer || hlsAttached ? 8000 : 800,
           );
       } catch (e) {
-        fail((e as Error).message);
+        fail((e as Error).message, (e as Error).name);
       }
     }
 
@@ -443,7 +484,7 @@ function Player({
         set("等待设备发送视频…");
         void poll();
       })
-      .catch((e) => fail(e.message));
+      .catch((e) => fail(e.message, e.name));
 
     window.addEventListener("pagehide", stop);
     return () => {

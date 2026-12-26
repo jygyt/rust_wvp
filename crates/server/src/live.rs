@@ -103,6 +103,7 @@ struct Source {
     stream: String,
     ssrc: String,
     phase: &'static str,
+    progress: &'static str,
     url: Option<String>,
     viewers: HashMap<String, Viewer>,
     pinned: HashSet<String>,
@@ -718,6 +719,7 @@ impl Pool {
                     stream,
                     ssrc,
                     phase: "starting",
+                    progress: "allocate",
                     url: None,
                     viewers: HashMap::new(),
                     pinned: HashSet::new(),
@@ -745,6 +747,13 @@ impl Pool {
         );
         src.empty_since = None;
         Ok((lease, launch))
+    }
+    async fn progress(&self, key: &SourceKey, stream: &str, stage: &'static str) {
+        if let Some(src) = self.0.lock().await.get_mut(key)
+            && src.stream == stream && src.phase == "starting"
+        {
+            src.progress = stage;
+        }
     }
     async fn phase(&self, key: &SourceKey, phase: &'static str, url: Option<String>) {
         if let Some(s) = self.0.lock().await.get_mut(key) {
@@ -900,6 +909,7 @@ impl Pool {
                 )
                 .await;
             }
+            self.progress(&key, &stream, "invite").await;
             let outcome = dialog
                 .invite(media.ip, port, &ssrc, media.rtp_mode, profile == Profile::Sub)
                 .await;
@@ -909,6 +919,7 @@ impl Pool {
                     mark_established(db, &dialog.snapshot(true)).await;
                 }
                 if media.rtp_mode == RtpMode::TcpActive {
+                    self.progress(&key, &stream, "connect").await;
                     if let Some((dst_ip, dst_port)) = outcome.remote_rtp {
                         if media.connect_rtp(&stream, &dst_ip, dst_port).await {
                             media_ready_to_poll = true;
@@ -926,6 +937,7 @@ impl Pool {
             }
         }
         if media_ready_to_poll {
+            self.progress(&key, &stream, "media").await;
             let start = Instant::now();
             let mut next = start;
             let mut ready = false;
@@ -1288,6 +1300,7 @@ impl Pool {
                     stream: stream.clone(),
                     ssrc: String::new(),
                     phase: "starting",
+                    progress: "media",
                     url: None,
                     viewers,
                     pinned: HashSet::new(),
@@ -1381,6 +1394,7 @@ impl Pool {
                     stream: stream.clone(),
                     ssrc: String::new(),
                     phase: "starting",
+                    progress: "media",
                     url: None,
                     viewers,
                     pinned: HashSet::new(),
@@ -1568,6 +1582,7 @@ impl Pool {
         };
         Ok(json!({
             "state": src.phase,
+            "progress": src.progress,
             "profile": profile_name,
             "url": url,
             "ts_url": ts_url,
@@ -1795,6 +1810,7 @@ pub async fn renew(
             };
             Ok(json!({
                 "state": src.phase,
+                "progress": src.progress,
                 "profile": profile_name,
                 "url": url,
                 "ts_url": ts_url,
@@ -1946,6 +1962,11 @@ mod tests {
             }
         });
         let invite = receive(&ipc, "INVITE ").await;
+        let pending = pool.renew_for_owner("channel", &a, "alice").await.unwrap();
+        assert_eq!(pending["progress"], "invite");
+        assert_eq!(pending["state"], "starting");
+        assert!(pending["url"].is_null());
+        assert!(pool.renew_for_owner("channel", &a, "bob").await.is_err());
         assert!(invite.contains("m=video 30010 RTP/AVP 96"));
         assert!(invite.contains(&format!("y={ssrc}\r\n")));
         let (method, form) = rx.recv().await.unwrap();
@@ -1959,6 +1980,8 @@ mod tests {
         assert_eq!(receive(&ipc, "ACK ").await, ack);
         assert_eq!(rx.recv().await.unwrap().0, "isMediaOnline");
         assert_eq!(rx.recv().await.unwrap().0, "getMediaInfo");
+        let ready = pool.renew_for_owner("channel", &b, "bob").await.unwrap();
+        assert_eq!(ready["progress"], "media");
         pool.logout("alice").await;
         {
             let all = pool.0.lock().await;
