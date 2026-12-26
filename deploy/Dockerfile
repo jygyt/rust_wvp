@@ -13,20 +13,29 @@ COPY web/ ./
 RUN pnpm run build
 
 FROM rust:bookworm AS rust-builder
-ARG CARGO_MIRROR=rsproxy
+ARG CARGO_MIRROR=tuna
 WORKDIR /app
-RUN if [ "${CARGO_MIRROR}" = "rsproxy" ]; then \
-      mkdir -p /usr/local/cargo && \
-      printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml; \
-    fi
+RUN mkdir -p /usr/local/cargo && case "${CARGO_MIRROR}" in \
+      tuna) printf '[source.crates-io]\nreplace-with = "tuna"\n[source.tuna]\nregistry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml ;; \
+      ustc) printf '[source.crates-io]\nreplace-with = "ustc"\n[source.ustc]\nregistry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"\n[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml ;; \
+      rsproxy) printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml ;; \
+    esac
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-RUN cargo build --release --locked \
-    --bin wvp-server \
-    --bin wvp-vendor-worker \
-    --bin wvp-stress \
-    --bin wvp-migrate \
-    --bin wvp-parity
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked \
+      --bin wvp-server \
+      --bin wvp-vendor-worker \
+      --bin wvp-stress \
+      --bin wvp-migrate \
+      --bin wvp-parity \
+    && mkdir -p /out \
+    && cp /app/target/release/wvp-server \
+          /app/target/release/wvp-vendor-worker \
+          /app/target/release/wvp-stress \
+          /app/target/release/wvp-migrate \
+          /app/target/release/wvp-parity /out/
 
 FROM debian:bookworm-slim AS runtime
 ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
@@ -37,11 +46,11 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=rust-builder /app/target/release/wvp-server /usr/local/bin/wvp-server
-COPY --from=rust-builder /app/target/release/wvp-vendor-worker /usr/local/bin/wvp-vendor-worker
-COPY --from=rust-builder /app/target/release/wvp-stress /usr/local/bin/wvp-stress
-COPY --from=rust-builder /app/target/release/wvp-migrate /usr/local/bin/wvp-migrate
-COPY --from=rust-builder /app/target/release/wvp-parity /usr/local/bin/wvp-parity
+COPY --from=rust-builder /out/wvp-server /usr/local/bin/wvp-server
+COPY --from=rust-builder /out/wvp-vendor-worker /usr/local/bin/wvp-vendor-worker
+COPY --from=rust-builder /out/wvp-stress /usr/local/bin/wvp-stress
+COPY --from=rust-builder /out/wvp-migrate /usr/local/bin/wvp-migrate
+COPY --from=rust-builder /out/wvp-parity /usr/local/bin/wvp-parity
 COPY --from=web-builder /app/web/dist /app/web/dist
 RUN mkdir -p /app/data
 ENV WVP_HTTP_LISTEN=0.0.0.0:18080 \
