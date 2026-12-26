@@ -7,8 +7,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
-pub use wvp_storage::{audit_recent as recent, audit_record as record};
+pub use wvp_storage::{audit_recent_db as recent, audit_record_db as record};
 
 #[derive(Deserialize)]
 pub struct Filter {
@@ -37,7 +36,7 @@ pub async fn list(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT id,actor,action,target,detail,created FROM audit_logs WHERE (?1 IS NULL OR actor=?1) AND (?2 IS NULL OR action=?2) ORDER BY id DESC LIMIT ?3",
     )
     .bind(actor)

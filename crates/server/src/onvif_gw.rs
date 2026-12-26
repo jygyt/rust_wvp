@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -88,7 +88,7 @@ impl OnvifPool {
         a: &App,
         channel_id: &str,
     ) -> Result<(String, Media), Code> {
-        let row: Option<(String, String, String, String)> = sqlx::query_as(
+        let row: Option<(String, String, String, String)> = wvp_storage::db::query_as(
             "SELECT p.stream_id,p.rtsp_uri,d.username,d.password FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
         )
         .bind(channel_id)
@@ -157,8 +157,8 @@ pub async fn discover_route(
 pub async fn list_devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT id,name,xaddr,username,manufacturer,model,firmware,serial_number,gb_device_id,status,last_seen,created FROM onvif_devices ORDER BY created DESC, rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT id,name,xaddr,username,manufacturer,model,firmware,serial_number,gb_device_id,status,last_seen,created FROM onvif_devices ORDER BY created DESC, id DESC",
     )
     .fetch_all(&a.db)
     .await
@@ -166,8 +166,8 @@ pub async fn list_devices(State(a): State<App>, h: HeaderMap) -> Result<Json<Val
     let mut out = Vec::new();
     for r in rows {
         let id: String = r.get("id");
-        let prof_rows = sqlx::query(
-            "SELECT id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding FROM onvif_profiles WHERE onvif_device_id=? ORDER BY rowid ASC",
+        let prof_rows = wvp_storage::db::query(
+            "SELECT id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding FROM onvif_profiles WHERE onvif_device_id=? ORDER BY id ASC",
         )
         .bind(&id)
         .fetch_all(&a.db)
@@ -281,7 +281,7 @@ pub async fn enroll_device(
     let now = now_epoch();
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    let ins = sqlx::query(
+    let ins = wvp_storage::db::query(
         "INSERT INTO onvif_devices(id,name,xaddr,username,password,manufacturer,model,firmware,serial_number,media_xaddr,ptz_xaddr,imaging_xaddr,recording_xaddr,replay_xaddr,gb_device_id,status,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'online',?) ON CONFLICT(xaddr) DO NOTHING",
     )
     .bind(&id)
@@ -300,13 +300,13 @@ pub async fn enroll_device(
     .bind(&caps.replay_xaddr)
     .bind(&gb_dev_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     if ins.rows_affected() == 0 {
         return Err(Code::CONFLICT);
     }
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO devices(id,name,manufacturer,model,firmware,max_channels,source_type,network_zone) VALUES(?,?,?,?,?,?,'onvif','lan')",
     )
     .bind(&gb_dev_id)
@@ -315,7 +315,7 @@ pub async fn enroll_device(
     .bind(&info.model)
     .bind(&info.firmware)
     .bind(profiles.len() as i64)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
 
@@ -326,7 +326,7 @@ pub async fn enroll_device(
         let code = virtual_gb_channel_code(&gb_dev_id, idx);
         let stream_id = format!("wvp_onvif_{pid}");
         let ch_name = format!("{display_name}-{}", pr.name);
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,'','','onvif','ON',1)",
         )
         .bind(&ch_id)
@@ -334,10 +334,10 @@ pub async fn enroll_device(
         .bind(&code)
         .bind(&ch_name)
         .bind(&gb_dev_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO onvif_profiles(id,onvif_device_id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&pid)
@@ -351,7 +351,7 @@ pub async fn enroll_device(
         .bind(i64::from(pr.width))
         .bind(i64::from(pr.height))
         .bind(&pr.encoding)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
         created_profiles.push(json!({
@@ -395,7 +395,7 @@ pub async fn delete_device(
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
     let gb_dev_id: Option<String> =
-        sqlx::query_scalar("SELECT gb_device_id FROM onvif_devices WHERE id=?")
+        wvp_storage::db::query_scalar("SELECT gb_device_id FROM onvif_devices WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -404,7 +404,7 @@ pub async fn delete_device(
         return Err(Code::NOT_FOUND);
     };
     let ch_ids: Vec<String> =
-        sqlx::query_scalar("SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?")
+        wvp_storage::db::query_scalar("SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?")
             .bind(&id)
             .fetch_all(&a.db)
             .await
@@ -413,19 +413,19 @@ pub async fn delete_device(
         a.live.revoke_channel(ch).await;
     }
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("DELETE FROM onvif_devices WHERE id=?")
+    wvp_storage::db::query("DELETE FROM onvif_devices WHERE id=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM channels WHERE device_id=?")
+    wvp_storage::db::query("DELETE FROM channels WHERE device_id=?")
         .bind(&gb_dev_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM devices WHERE id=?")
+    wvp_storage::db::query("DELETE FROM devices WHERE id=?")
         .bind(&gb_dev_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -433,9 +433,9 @@ pub async fn delete_device(
     Ok(Code::NO_CONTENT)
 }
 
-async fn load_device_client(db: &SqlitePool, id: &str) -> Result<OnvifClient, Code> {
+async fn load_device_client(db: &DbPool, id: &str) -> Result<OnvifClient, Code> {
     let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT xaddr,username,password FROM onvif_devices WHERE id=?")
+        wvp_storage::db::query_as("SELECT xaddr,username,password FROM onvif_devices WHERE id=?")
             .bind(id)
             .fetch_optional(db)
             .await
@@ -529,7 +529,7 @@ pub async fn ptz_control(
     Json(p): Json<PtzInput>,
 ) -> Result<Json<Value>, Code> {
     let actor = auth::authorize(&a, &h, "ptz:control", &channel_id).await?;
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT d.xaddr,d.username,d.password,d.ptz_xaddr,p.profile_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
     )
     .bind(&channel_id)
@@ -587,7 +587,7 @@ pub async fn ptz_control(
 }
 
 pub async fn ai_ptz_move(a: &App, channel_id: &str, dir: &str) -> Result<(), String> {
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT d.xaddr,d.username,d.password,d.ptz_xaddr,p.profile_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
     )
     .bind(channel_id)
@@ -616,7 +616,7 @@ pub async fn ai_ptz_move(a: &App, channel_id: &str, dir: &str) -> Result<(), Str
 }
 
 pub async fn ai_preset_goto(a: &App, channel_id: &str, preset: u8) -> Result<(), String> {
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT d.xaddr,d.username,d.password,d.ptz_xaddr,p.profile_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
     )
     .bind(channel_id)
@@ -644,7 +644,7 @@ pub async fn imaging_control(
     Json(p): Json<ImagingInput>,
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "ptz:control", &channel_id).await?;
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT d.xaddr,d.username,d.password,d.imaging_xaddr,p.video_source_token FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
     )
     .bind(&channel_id)
@@ -680,7 +680,7 @@ pub async fn list_replay(
     Path(channel_id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", &channel_id).await?;
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT d.xaddr,d.username,d.password,d.recording_xaddr,d.replay_xaddr FROM onvif_profiles p JOIN onvif_devices d ON d.id=p.onvif_device_id WHERE p.channel_id=?",
     )
     .bind(&channel_id)

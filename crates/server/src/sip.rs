@@ -12,7 +12,7 @@ pub use dialog::{Dialog, Snapshot as DialogSnapshot};
 mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
 use serde::Deserialize;
-use sqlx::SqlitePool;
+use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddrV4,
@@ -356,7 +356,7 @@ impl Presence {
     }
 }
 pub type Shared = Arc<RwLock<Presence>>;
-pub async fn start(db: SqlitePool, presence: Shared) -> std::io::Result<()> {
+pub async fn start(db: DbPool, presence: Shared) -> std::io::Result<()> {
     let bytes = match std::fs::read("data/sip.json") {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -406,7 +406,7 @@ struct Cached {
 }
 struct Registrar {
     cfg: Config,
-    db: SqlitePool,
+    db: DbPool,
     presence: Shared,
     outbox: tokio::sync::mpsc::Receiver<(Peer, String)>,
     catalogs: HashMap<String, catalog::Batch>,
@@ -414,7 +414,7 @@ struct Registrar {
     replies: HashMap<String, Cached>,
 }
 impl Registrar {
-    async fn new(cfg: Config, db: SqlitePool, presence: Shared) -> Self {
+    async fn new(cfg: Config, db: DbPool, presence: Shared) -> Self {
         let (sender, outbox) = tokio::sync::mpsc::channel(512);
         {
             let mut state = presence.write().await;
@@ -592,7 +592,7 @@ impl Registrar {
             )
         };
         let dev_flags: Option<(i64,)> =
-            match sqlx::query_as("SELECT gb35114_enabled FROM devices WHERE id=?")
+            match wvp_storage::db::query_as("SELECT gb35114_enabled FROM devices WHERE id=?")
                 .bind(id)
                 .fetch_optional(&self.db)
                 .await
@@ -696,7 +696,7 @@ impl Registrar {
             self.challenges.remove(id);
             if allow_auto_enroll {
                 let auto_name = format!("国标设备-{}", &id[id.len().saturating_sub(6)..]);
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,?,'gb28181')",
                 )
                 .bind(id)
@@ -759,7 +759,7 @@ impl Registrar {
                 wvp_sip::gb2022::GbVersion::V2022,
                 peer_ver,
             );
-            let _ = sqlx::query("UPDATE devices SET gb_version=? WHERE id=?")
+            let _ = wvp_storage::db::query("UPDATE devices SET gb_version=? WHERE id=?")
                 .bind(neg_ver.as_str())
                 .bind(id)
                 .execute(&self.db)
@@ -984,7 +984,7 @@ fn parse_capability_params(auth_raw: &str) -> Option<HashMap<String, String>> {
 }
 
 async fn verify_gb35114_register_auth(
-    db: &SqlitePool,
+    db: &DbPool,
     platform_id: &str,
     device_id: &str,
     auth_raw: &str,
@@ -1003,28 +1003,28 @@ async fn verify_gb35114_register_auth(
     let sign1 = params.get("sign1")?.clone();
     let serial = params.get("serial").cloned().unwrap_or_default();
 
-    let (ca_json,): (String,) = sqlx::query_as(
-        "SELECT cert_json FROM gm_certificates WHERE role='root_ca' AND status='active' ORDER BY rowid DESC LIMIT 1",
+    let (ca_json,): (String,) = wvp_storage::db::query_as(
+        "SELECT cert_json FROM gm_certificates WHERE role='root_ca' AND status='active' ORDER BY created DESC, id DESC LIMIT 1",
     )
     .fetch_optional(db)
     .await
     .ok()??;
-    let (srv_json, srv_priv): (String, String) = sqlx::query_as(
-        "SELECT cert_json,priv_hex FROM gm_certificates WHERE role='platform' AND status='active' ORDER BY rowid DESC LIMIT 1",
+    let (srv_json, srv_priv): (String, String) = wvp_storage::db::query_as(
+        "SELECT cert_json,priv_hex FROM gm_certificates WHERE role='platform' AND status='active' ORDER BY created DESC, id DESC LIMIT 1",
     )
     .fetch_optional(db)
     .await
     .ok()??;
     let (dev_json,): (String,) = if serial.is_empty() {
-        sqlx::query_as(
-            "SELECT cert_json FROM gm_certificates WHERE role='device' AND device_id=? AND status='active' ORDER BY rowid DESC LIMIT 1",
+        wvp_storage::db::query_as(
+            "SELECT cert_json FROM gm_certificates WHERE role='device' AND device_id=? AND status='active' ORDER BY created DESC, id DESC LIMIT 1",
         )
         .bind(device_id)
         .fetch_optional(db)
         .await
         .ok()??
     } else {
-        sqlx::query_as(
+        wvp_storage::db::query_as(
             "SELECT cert_json FROM gm_certificates WHERE role='device' AND device_id=? AND serial=? AND status='active' LIMIT 1",
         )
         .bind(device_id)

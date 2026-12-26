@@ -156,23 +156,23 @@ impl Batch {
             "MESSAGE sip:{id}@{remote} SIP/2.0\r\nVia: SIP/2.0/{protocol} {local};branch=z9hG4bK{tag};rport\r\nMax-Forwards: 70\r\nFrom: <sip:{from}@{realm}>;tag={tag}\r\nTo: <sip:{id}@{realm}>\r\nCall-ID: {tag}@{local}\r\nCSeq: {sn} MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {len}\r\n\r\n{body}"
         )
     }
-    async fn commit(&self, db: &SqlitePool, id: &str, complete: bool) -> Result<(), sqlx::Error> {
+    async fn commit(&self, db: &DbPool, id: &str, complete: bool) -> Result<(), sqlx::Error> {
         let mut tx = db.begin().await?;
         if complete {
-            sqlx::query("UPDATE channels SET revision=0 WHERE device_id=?")
+            wvp_storage::db::query("UPDATE channels SET revision=0 WHERE device_id=?")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
         }
         for (code, item) in &self.items {
-            sqlx::query("INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,ptz_type,resolution,ext_2022_json,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?,?,?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=excluded.civil_code,business_group=excluded.business_group,source_type='gb28181',ptz_type=excluded.ptz_type,resolution=excluded.resolution,ext_2022_json=excluded.ext_2022_json,status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP")
-                .bind(id).bind(code).bind(&item.name).bind(&item.parent).bind(&item.civil_code).bind(&item.business_group).bind(item.ptz_type).bind(&item.resolution).bind(&item.ext_2022_json).bind(&item.status).bind(self.sn).execute(&mut *tx).await?;
+            wvp_storage::db::query("INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,ptz_type,resolution,ext_2022_json,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?,?,?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=excluded.civil_code,business_group=excluded.business_group,source_type='gb28181',ptz_type=excluded.ptz_type,resolution=excluded.resolution,ext_2022_json=excluded.ext_2022_json,status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP")
+                .bind(id).bind(code).bind(&item.name).bind(&item.parent).bind(&item.civil_code).bind(&item.business_group).bind(item.ptz_type).bind(&item.resolution).bind(&item.ext_2022_json).bind(&item.status).bind(self.sn).execute(&mut tx).await?;
         }
         if complete {
-            sqlx::query("DELETE FROM channels WHERE device_id=? AND revision<>?")
+            wvp_storage::db::query("DELETE FROM channels WHERE device_id=? AND revision<>?")
                 .bind(id)
                 .bind(self.sn)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
         }
         tx.commit().await
@@ -263,10 +263,10 @@ impl Registrar {
                 .unwrap_or("UPDATE")
                 .to_ascii_uppercase();
             if event == "DEL" {
-                if sqlx::query("DELETE FROM channels WHERE device_id=? AND code=?")
+                if wvp_storage::db::query("DELETE FROM channels WHERE device_id=? AND code=?")
                     .bind(id)
                     .bind(code)
-                    .execute(&mut *tx)
+                    .execute(&mut tx)
                     .await
                     .is_err()
                 {
@@ -276,13 +276,13 @@ impl Registrar {
             }
             if matches!(event.as_str(), "ON" | "OFF" | "VLOST" | "DEFECT") {
                 let status = if event == "ON" { "ON" } else { "OFF" };
-                let updated = sqlx::query(
+                let updated = wvp_storage::db::query(
                     "UPDATE channels SET status=?,updated=CURRENT_TIMESTAMP WHERE device_id=? AND code=?",
                 )
                 .bind(status)
                 .bind(id)
                 .bind(code)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await;
                 let Ok(res) = updated else {
                     return Some("500 Server Internal Error");
@@ -316,7 +316,7 @@ impl Registrar {
                 ("OFF" | "VLOST" | "DEFECT", _) | (_, Some("OFF")) => "OFF",
                 _ => "UNKNOWN",
             };
-            if sqlx::query(
+            if wvp_storage::db::query(
                 "INSERT INTO channels(device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,?,'gb28181',?,?) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,parent=excluded.parent,civil_code=CASE WHEN excluded.civil_code='' THEN channels.civil_code ELSE excluded.civil_code END,business_group=CASE WHEN excluded.business_group='' THEN channels.business_group ELSE excluded.business_group END,status=excluded.status,revision=excluded.revision,updated=CURRENT_TIMESTAMP",
             )
             .bind(id)
@@ -327,7 +327,7 @@ impl Registrar {
             .bind(business_group)
             .bind(status)
             .bind(sn)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .is_err()
             {

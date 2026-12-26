@@ -12,7 +12,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 const SECRET_KEYS: &[&str] = &[
     "password",
@@ -147,8 +146,8 @@ struct AiSettings {
     enabled: bool,
 }
 
-async fn load_settings(db: &sqlx::SqlitePool) -> AiSettings {
-    let row = sqlx::query(
+async fn load_settings(db: &wvp_storage::DbPool) -> AiSettings {
+    let row = wvp_storage::db::query(
         "SELECT provider,base_url,model,api_key,enabled FROM ai_settings WHERE id=1",
     )
     .fetch_optional(db)
@@ -223,7 +222,7 @@ pub async fn set_config(
         p.api_key
     };
     let enabled = p.enabled.unwrap_or(existing.enabled);
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO ai_settings(id,provider,base_url,model,api_key,enabled) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,base_url=excluded.base_url,model=excluded.model,api_key=excluded.api_key,enabled=excluded.enabled,updated=CURRENT_TIMESTAMP",
     )
     .bind(provider)
@@ -501,7 +500,7 @@ pub async fn chat(
                 return Err(Code::FORBIDDEN);
             }
             let pid = format!("aip-{:016x}", rand::random::<u64>());
-            let ch_name: String = sqlx::query_scalar("SELECT name FROM channels WHERE channel_id=?")
+            let ch_name: String = wvp_storage::db::query_scalar("SELECT name FROM channels WHERE channel_id=?")
                 .bind(ch_id)
                 .fetch_optional(&a.db)
                 .await
@@ -510,7 +509,7 @@ pub async fn chat(
                 .unwrap_or_else(|| ch_id.to_owned());
             let summary = format!("{title}：{ch_name}");
             let params_json = serde_json::to_string(&t.args).unwrap_or_else(|_| "{}".into());
-            sqlx::query(
+            wvp_storage::db::query(
                 "INSERT INTO ai_proposals(id,username,tool_name,target_channel_id,params_json,summary,impact,status) VALUES(?,?,?,?,?,?,?,'pending')",
             )
             .bind(&pid)
@@ -548,7 +547,7 @@ pub async fn chat(
             "query_devices" => {
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-                let rows = sqlx::query("SELECT id,name,source_type FROM devices ORDER BY rowid DESC LIMIT 50")
+                let rows = wvp_storage::db::query("SELECT id,name,source_type FROM devices ORDER BY created DESC, id DESC LIMIT 50")
                     .fetch_all(&a.db)
                     .await
                     .map_err(internal)?;
@@ -557,7 +556,7 @@ pub async fn chat(
                 for r in rows {
                     let did: String = r.get("id");
                     if !all_ch && !allowed.contains(&did) {
-                        let has_ch: i64 = sqlx::query_scalar(
+                        let has_ch: i64 = wvp_storage::db::query_scalar(
                             "SELECT COUNT(*) FROM channels WHERE device_id=?",
                         )
                         .bind(&did)
@@ -567,7 +566,7 @@ pub async fn chat(
                         if has_ch == 0 {
                             continue;
                         }
-                        let ch_ids: Vec<String> = sqlx::query_scalar(
+                        let ch_ids: Vec<String> = wvp_storage::db::query_scalar(
                             "SELECT channel_id FROM channels WHERE device_id=?",
                         )
                         .bind(&did)
@@ -591,7 +590,7 @@ pub async fn chat(
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
                 let kw = t.args["keyword"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-                let rows = sqlx::query(
+                let rows = wvp_storage::db::query(
                     "SELECT channel_id,device_id,code,name,status,source_type FROM channels ORDER BY device_id,code LIMIT 100",
                 )
                 .fetch_all(&a.db)
@@ -621,8 +620,8 @@ pub async fn chat(
             "query_alarms" => {
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-                let rows = sqlx::query(
-                    "SELECT id,device_id,channel_id,alarm_type,alarm_priority,description,alarm_time,status FROM alarms ORDER BY rowid DESC LIMIT 30",
+                let rows = wvp_storage::db::query(
+                    "SELECT id,device_id,channel_id,alarm_type,alarm_priority,description,alarm_time,status FROM alarms ORDER BY created DESC, id DESC LIMIT 30",
                 )
                 .fetch_all(&a.db)
                 .await
@@ -655,8 +654,8 @@ pub async fn chat(
                 }
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
-                let rows = sqlx::query(
-                    "SELECT id,channel_id,file_name,start_time,duration,file_size,storage_kind,archive_status FROM cloud_records ORDER BY rowid DESC LIMIT 30",
+                let rows = wvp_storage::db::query(
+                    "SELECT id,channel_id,file_name,start_time,duration,file_size,storage_kind,archive_status FROM cloud_records ORDER BY created DESC, id DESC LIMIT 30",
                 )
                 .fetch_all(&a.db)
                 .await
@@ -693,8 +692,8 @@ pub async fn chat(
                 if target_id.is_empty() {
                     let (all_ch, allowed) =
                         auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-                    let ids: Vec<String> = sqlx::query_scalar(
-                        "SELECT id FROM devices WHERE source_type='gb28181' ORDER BY rowid DESC LIMIT 50",
+                    let ids: Vec<String> = wvp_storage::db::query_scalar(
+                        "SELECT id FROM devices WHERE source_type='gb28181' ORDER BY created DESC, id DESC LIMIT 50",
                     )
                     .fetch_all(&a.db)
                     .await
@@ -729,7 +728,7 @@ pub async fn chat(
                     .await;
                     return Err(Code::FORBIDDEN);
                 }
-                let dev_row = sqlx::query(
+                let dev_row = wvp_storage::db::query(
                     "SELECT name,rtp_mode,network_zone,gb_version,gb35114_enabled FROM devices WHERE id=?",
                 )
                 .bind(&target_id)
@@ -754,19 +753,19 @@ pub async fn chat(
                     )
                 };
                 let ch_total: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+                    wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
                         .bind(&target_id)
                         .fetch_one(&a.db)
                         .await
                         .unwrap_or(0);
-                let ch_on: i64 = sqlx::query_scalar(
+                let ch_on: i64 = wvp_storage::db::query_scalar(
                     "SELECT COUNT(*) FROM channels WHERE device_id=? AND status='ON'",
                 )
                 .bind(&target_id)
                 .fetch_one(&a.db)
                 .await
                 .unwrap_or(0);
-                let pending_alarms: i64 = sqlx::query_scalar(
+                let pending_alarms: i64 = wvp_storage::db::query_scalar(
                     "SELECT COUNT(*) FROM alarms WHERE device_id=? AND status='pending'",
                 )
                 .bind(&target_id)
@@ -843,15 +842,15 @@ pub async fn list_proposals(State(a): State<App>, h: HeaderMap) -> Result<Json<V
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let is_admin = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
     let rows = if is_admin {
-        sqlx::query(
-            "SELECT id,username,tool_name,target_channel_id,params_json,summary,impact,status,result_json,created,decided_at FROM ai_proposals ORDER BY rowid DESC LIMIT 50",
+        wvp_storage::db::query(
+            "SELECT id,username,tool_name,target_channel_id,params_json,summary,impact,status,result_json,created,decided_at FROM ai_proposals ORDER BY created DESC, id DESC LIMIT 50",
         )
         .fetch_all(&a.db)
         .await
         .map_err(internal)?
     } else {
-        sqlx::query(
-            "SELECT id,username,tool_name,target_channel_id,params_json,summary,impact,status,result_json,created,decided_at FROM ai_proposals WHERE username=? ORDER BY rowid DESC LIMIT 50",
+        wvp_storage::db::query(
+            "SELECT id,username,tool_name,target_channel_id,params_json,summary,impact,status,result_json,created,decided_at FROM ai_proposals WHERE username=? ORDER BY created DESC, id DESC LIMIT 50",
         )
         .bind(&user)
         .fetch_all(&a.db)
@@ -888,7 +887,7 @@ pub async fn confirm_proposal(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT username,tool_name,target_channel_id,params_json,status FROM ai_proposals WHERE id=?",
     )
     .bind(&id)
@@ -929,7 +928,7 @@ pub async fn confirm_proposal(
             .map_err(|c| format!("live start status {}", c.as_u16())),
         "ptz_move" => {
             let dir = params["direction"].as_str().unwrap_or("left").to_owned();
-            let dev_info: Option<(String, String, String)> = sqlx::query_as(
+            let dev_info: Option<(String, String, String)> = wvp_storage::db::query_as(
                 "SELECT device_id,code,source_type FROM channels WHERE channel_id=?",
             )
             .bind(&ch_id)
@@ -961,7 +960,7 @@ pub async fn confirm_proposal(
         }
         "ptz_preset_goto" => {
             let preset = params["preset"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
-            let dev_info: Option<(String, String, String)> = sqlx::query_as(
+            let dev_info: Option<(String, String, String)> = wvp_storage::db::query_as(
                 "SELECT device_id,code,source_type FROM channels WHERE channel_id=?",
             )
             .bind(&ch_id)
@@ -993,7 +992,7 @@ pub async fn confirm_proposal(
         Err(e) => ("failed", json!({"error": e})),
     };
     let res_json = serde_json::to_string(&result_val).unwrap_or_else(|_| "{}".into());
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE ai_proposals SET status=?,result_json=?,decided_at=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(next_status)
@@ -1031,7 +1030,7 @@ pub async fn reject_proposal(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT username,target_channel_id,status FROM ai_proposals WHERE id=?")
+        wvp_storage::db::query_as("SELECT username,target_channel_id,status FROM ai_proposals WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -1046,7 +1045,7 @@ pub async fn reject_proposal(
     if status != "pending" {
         return Err(Code::CONFLICT);
     }
-    sqlx::query("UPDATE ai_proposals SET status='rejected',decided_at=CURRENT_TIMESTAMP WHERE id=?")
+    wvp_storage::db::query("UPDATE ai_proposals SET status='rejected',decided_at=CURRENT_TIMESTAMP WHERE id=?")
         .bind(&id)
         .execute(&a.db)
         .await

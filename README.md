@@ -29,11 +29,13 @@ cargo run --locked
 
 多台 ZLM 的容量与权重设置、跨网段摄像机发现及代理启动命令见[多节点调度与跨网段 ONVIF 接入](docs/media-and-discovery.md)。
 
-## 主服务存储配置
+## 主服务存储配置与备份演练
 
-`wvp-server` 当前只支持 SQLite 业务库。指定其他数据库会中止启动。此前使用 PostgreSQL 地址的部署，升级前请先备份并核对实际使用的 `data/wvp.db`。如需继续使用该文件，请显式设置 `WVP_DATABASE_URL=sqlite://data/wvp.db?mode=rwc`。下文的 PostgreSQL 一致性测试仅覆盖存储层。
+`wvp-server` 基于 `wvp_storage::DbPool` 原生支持 **SQLite**（`sqlite://...`）与 **PostgreSQL**（`postgres://...` / `postgresql://...`）作为主业务数据库，启动前严格校验连通性与表结构（失败时返回脱敏错误并中止启动，**绝不静默回退**至其他库；指定未实现运行时的其他数据库协议亦会中止启动）。`/healthz` 返回当前生效的 `database` 与 `session_backend`。
 
-Sa-Token 会话默认使用业务库。设置 `WVP_SESSION_BACKEND=redis` 后，服务读取 `WVP_REDIS_URL`，缺省地址为 `redis://127.0.0.1:6379/0`。当前客户端只支持 `redis://`。启动检查会按配置进行认证、选择数据库并执行 PING，失败或超过 5 秒即中止启动。请在可信网络内使用 Redis。
+Sa-Token 会话支持随主库持久化（SQLite `Store` 或 PostgreSQL `PgStore`）或独立部署 Redis（`WVP_SESSION_BACKEND=redis` + `WVP_REDIS_URL`，缺省 `redis://127.0.0.1:6379/0`）。Redis 启动检查会按配置执行认证、选库与 PING，失败或超过 5 秒即中止启动。
+
+- **在线备份与隔离恢复演练**：管理员（`user:manage` + `*`）可在「任务中心 → 存储与备份」或通过 `GET /api/v1/system/storage`、`POST /api/v1/system/backup`、`POST /api/v1/system/backup/verify` 创建在线一致快照（SQLite 使用 WAL 安全 `VACUUM INTO`、PostgreSQL 生成结构化逻辑快照）并执行 SHA-256、`PRAGMA integrity_check`、`foreign_key_check` 与独立临时库建表回放校验（篡改快照将被拒绝恢复）；命令行支持 `wvp-server --backup <path>`、`--verify-backup <path>`、`--restore <backup> <target>`（恢复前自动校验、保留 `.pre-restore-*.bak` 并清理旧 `-wal`/`-shm`）及 `wvp-server --check-pg <postgres_url>`。
 
 ## SIP UDP 与 TCP 联调
 
@@ -76,7 +78,7 @@ Sa-Token 会话默认使用业务库。设置 `WVP_SESSION_BACKEND=redis` 后，
 
 - 管理端「访问权限」页支持创建自定义角色与平台用户：按角色并列配置动作权限与设备/通道范围，保存前展示权限增减与受影响账户。
 - 严格执行**同角色动作 + 通道范围联检**：同一用户拥有多个角色时，必须在**同一个角色**内同时具备请求动作和目标通道/设备范围才会放行，防止跨角色权限交叉放大（例如甲角色可控通道 A、乙角色仅可看通道 B，控制通道 B 会返回 403）。
-- 角色缩减范围、移除 `live:play`、禁用账户或点击「踢下线」（POST /api/v1/users/{username}/kick）时，服务端立即更新 Sa-Token 权限/会话，并对该账户越权或全部活跃观看租约调用 ZLM `kick_session` 实时断流，同流其他合法观看者不受影响。
+- 角色缩减范围、移除 `live:play`/`ptz:control`、禁用账户或点击「踢下线」（POST /api/v1/users/{username}/kick）时，服务端立即同步更新 Sa-Token 权限/会话（兼容 SQLite / PostgreSQL / Redis 全会话后端及 Cookie/兼容层多会话），即时调用 ZLM `kick_session` 断开越权或全部活跃实时预览、录像回放与语音对讲会话，并实时刷新或通过 `auth_revoked` 终止已建立的 `/api/v1/events` SSE 长连接，同流其他合法观看者不受影响。
 - **审计日志、运行概览、首帧向导与一键视频诊断**：所有敏感操作（登录/退出、角色与用户变更、踢下线、设备登记、SIP 配置、云台控制、会话断开与分享创建/撤销）均落库至 `audit_logs`，拥有 `user:manage` 权限的管理员可在「审计日志」页按账户与动作检索；「运行概览」（GET /api/v1/overview）内置 5 步首帧接入向导（跟踪媒体节点、设备登记、SIP 监听、目录同步直至浏览器首帧解码），优先列出待处置的离线设备与目录同步异常并支持一键发起 7 阶段全链路「视频诊断」（串联注册 → 目录 → 调度 → RTP 分配 → SIP INVITE → 媒体收流 → 浏览器首帧并支持导出含脱敏 SIP 摘要的诊断报告）；设备列表每行提供「视频诊断」弹窗与「信令日志」右侧抽屉（GET /api/v1/devices/{id}/sip-logs），支持方向筛选、自动刷新与复制最近 64 条经脱敏（隐藏 Authorization/Cookie/nonce 及 XML 密码/密钥/令牌）的 SIP 收发报文。
 - **可撤销免登录通道分享**：拥有通道 `live:play` 权限的用户可在顶部「分享管理」弹窗（或通道目录行「分享」）创建带有效期的独立分享链接（`POST /api/v1/shares`，完整链接仅生成时展示一次）。访客打开 `/?share=<token>` 无需登录即可通过 `/api/v1/public/share/*` 观看 WebRTC / WS-FLV（计入源流引用、走单次 `play_token` 与 ZLM `on_play` 校验，完全隔离后台接口与云台权限）；撤销分享（`POST /api/v1/shares/{id}/revoke`）立即调用 ZLM `kick_session` 踢断该链接的全部活跃连接且原链接不可复用。
 

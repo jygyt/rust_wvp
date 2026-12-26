@@ -2,11 +2,13 @@
 //! schema migrations, `SaStorage` implementations, abstract `Repository`, and startup guard.
 pub mod cluster;
 pub mod conformance;
+pub mod db;
 pub mod dialects;
 pub mod pg;
 pub mod redis;
 pub mod repo;
 
+pub use db::{DbPool, DbQueryResult, DbRow, DbTx};
 pub use pg::{PgStore, SCHEMA_PG_SQL, init_postgres_schema};
 pub use repo::{
     AuditEntry, ChannelRecord, DeviceRecord, PgRepo, Repository, RunMode, SessionBackend,
@@ -96,6 +98,45 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ensure_column(db, table, col, def).await?;
     }
     Ok(())
+}
+
+pub async fn audit_record_db(db: &DbPool, actor: &str, action: &str, target: &str, detail: &str) {
+    let clean_detail: String = detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    let _ = db::query("INSERT INTO audit_logs(actor,action,target,detail) VALUES(?,?,?,?)")
+        .bind(actor)
+        .bind(action)
+        .bind(target)
+        .bind(clean_detail)
+        .execute(db)
+        .await;
+}
+
+pub async fn audit_recent_db(db: &DbPool, limit: i64) -> Vec<Value> {
+    let Ok(rows) = db::query(
+        "SELECT id,actor,action,target,detail,created FROM audit_logs ORDER BY id DESC LIMIT ?",
+    )
+    .bind(limit.clamp(1, 50))
+    .fetch_all(db)
+    .await
+    else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "actor": r.get::<String, _>("actor"),
+                "action": r.get::<String, _>("action"),
+                "target": r.get::<String, _>("target"),
+                "detail": r.get::<String, _>("detail"),
+                "created": r.get::<String, _>("created"),
+            })
+        })
+        .collect()
 }
 
 pub async fn audit_record(db: &SqlitePool, actor: &str, action: &str, target: &str, detail: &str) {

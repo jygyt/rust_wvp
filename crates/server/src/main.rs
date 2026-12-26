@@ -2,6 +2,7 @@ mod ai_assistant;
 mod alarm;
 mod audit;
 mod auth;
+mod backup;
 mod cascade;
 mod cloud_record;
 mod cluster;
@@ -37,12 +38,14 @@ use axum::{
 use sa_token_plugin_axum::{SaTokenState, TokenStyle, TokenValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use wvp_storage::DbPool;
 use std::sync::Arc;
 
 #[derive(Clone)]
 struct App {
-    db: SqlitePool,
+    db: DbPool,
+    db_kind: &'static str,
+    session_kind: &'static str,
     auth: SaTokenState,
     presence: sip::Shared,
     live: live::Pool,
@@ -66,6 +69,7 @@ struct App {
     hook: Option<(String, String)>,
     ffmpeg: transcode::FfmpegTranscodeWorker,
     transcoder: Arc<dyn transcode::TranscodeWorker>,
+    backup_dir: std::path::PathBuf,
     started_at: std::time::Instant,
 }
 fn internal(e: impl std::fmt::Display) -> Code {
@@ -77,15 +81,37 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
     init_with_storage(url, None).await
 }
 
-async fn runtime_storage(
-    cfg: &store::StorageConfig,
-) -> Result<Option<store::redis::RedisStore>, &'static str> {
-    if !cfg.database_url.starts_with("sqlite:") {
-        return Err("wvp-server requires a SQLite WVP_DATABASE_URL. No fallback database was opened.");
+struct RuntimeStorage {
+    pg_pool: Option<DbPool>,
+    redis: Option<store::redis::RedisStore>,
+}
+
+impl RuntimeStorage {
+    #[cfg(test)]
+    fn is_redis(&self) -> bool {
+        self.redis.is_some()
     }
-    match &cfg.session_backend {
-        store::SessionBackend::Database => Ok(None),
-        store::SessionBackend::Memory => Err("In-memory sessions are unsupported by wvp-server"),
+
+    #[cfg(test)]
+    fn is_postgres(&self) -> bool {
+        self.pg_pool.is_some()
+    }
+}
+
+async fn runtime_storage(cfg: &store::StorageConfig) -> Result<RuntimeStorage, &'static str> {
+    let lower_db = cfg.database_url.trim().to_ascii_lowercase();
+    let is_sqlite = lower_db.starts_with("sqlite:");
+    let is_postgres = lower_db.starts_with("postgres://") || lower_db.starts_with("postgresql://");
+    if !is_sqlite && !is_postgres {
+        return Err(
+            "wvp-server runtime supports SQLite and PostgreSQL WVP_DATABASE_URL. No fallback database was opened.",
+        );
+    }
+    let redis = match &cfg.session_backend {
+        store::SessionBackend::Database => None,
+        store::SessionBackend::Memory => {
+            return Err("In-memory sessions are unsupported by wvp-server");
+        }
         store::SessionBackend::Redis(url) => {
             let config = store::redis::RedisConfig::parse_url(url)
                 .map_err(|_| "Invalid Redis session URL. Expected redis://host:port/db")?;
@@ -93,34 +119,54 @@ async fn runtime_storage(
             tokio::time::timeout(std::time::Duration::from_secs(5), redis.ping())
                 .await
                 .map_err(|_| "Redis session startup check timed out")?
-                .map_err(|_| "Redis session startup check failed. Check address, credentials and database")?;
-            Ok(Some(redis))
+                .map_err(|_| {
+                    "Redis session startup check failed. Check address, credentials and database"
+                })?;
+            Some(redis)
         }
-    }
+    };
+    let pg_pool = if is_postgres {
+        let pool = DbPool::connect_postgres(
+            &cfg.database_url,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .map_err(|_| {
+            "PostgreSQL startup check failed. Check host, credentials and database. No fallback database was opened."
+        })?;
+        Some(pool)
+    } else {
+        None
+    };
+    Ok(RuntimeStorage { pg_pool, redis })
 }
 
-async fn init_with_storage(
-    url: &str,
+async fn init_with_db(
+    db: DbPool,
     redis: Option<store::redis::RedisStore>,
 ) -> Result<App, sqlx::Error> {
-    let db = SqlitePool::connect(url).await?;
-    wvp_storage::init_sqlite_schema(&db).await?;
-    sqlx::query(
+    db.init_schema().await?;
+    wvp_storage::db::query(
         "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,'拉流代理','proxy')",
     )
     .bind(stream::VIRTUAL_PROXY_DEVICE)
     .execute(&db)
     .await?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,'推流通道','push')",
     )
     .bind(stream::VIRTUAL_PUSH_DEVICE)
     .execute(&db)
     .await?;
-    let storage: Arc<dyn sa_token_adapter::storage::SaStorage> = match redis {
-        Some(redis) => Arc::new(redis),
-        None => Arc::new(store::Store(db.clone())),
-    };
+    let db_kind = db.dialect_name();
+    let (storage, session_kind): (Arc<dyn sa_token_adapter::storage::SaStorage>, &'static str) =
+        match redis {
+            Some(redis) => (Arc::new(redis), "redis"),
+            None => match &db {
+                DbPool::Sqlite(p) => (Arc::new(store::Store(p.clone())), "sqlite"),
+                DbPool::Postgres(p) => (Arc::new(store::PgStore(p.clone())), "postgres"),
+            },
+        };
     let auth = SaTokenState::builder()
         .storage(storage)
         .timeout(86400)
@@ -147,8 +193,16 @@ async fn init_with_storage(
     }
     let ffmpeg = transcode::FfmpegTranscodeWorker::from_env();
     let transcoder: Arc<dyn transcode::TranscodeWorker> = Arc::new(ffmpeg.clone());
+    let backup_dir = std::env::var("WVP_BACKUP_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("data/backups"));
     let app = App {
         db,
+        db_kind,
+        session_kind,
         auth,
         presence,
         settings: Arc::new(sip::settings::Settings::new("data/sip.json".into())),
@@ -172,10 +226,19 @@ async fn init_with_storage(
         hook,
         ffmpeg,
         transcoder,
+        backup_dir,
         started_at: std::time::Instant::now(),
     };
     auth::sync_all_permissions(&app).await?;
     Ok(app)
+}
+
+async fn init_with_storage(
+    url: &str,
+    redis: Option<store::redis::RedisStore>,
+) -> Result<App, sqlx::Error> {
+    let db = DbPool::connect(url).await?;
+    init_with_db(db, redis).await
 }
 fn token(h: &HeaderMap) -> Result<TokenValue, Code> {
     h.get(header::COOKIE)
@@ -191,9 +254,11 @@ async fn logout(
     let actor = account(&a, &h).await.ok();
     let tok = token(&h)?;
     a.live.logout(tok.as_str()).await;
+    a.record.logout(tok.as_str()).await;
     a.talk.logout(&a.presence, tok.as_str()).await;
     a.auth.manager.logout(&tok).await.map_err(internal)?;
     if let Some(u) = actor {
+        a.events.notify_auth_changed(&u);
         audit::record(&a.db, &u, "auth.logout", &u, "").await;
     }
     Ok([(
@@ -228,10 +293,9 @@ async fn devices(
     h: HeaderMap,
     axum::extract::Query(pq): axum::extract::Query<ListPageQuery>,
 ) -> Result<Json<Value>, Code> {
-    use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.gb_version,d.gb35114_enabled,d.sgcc_b_enabled,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.gb_version,d.gb35114_enabled,d.sgcc_b_enabled,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.created DESC, d.id DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -377,10 +441,10 @@ async fn batch_device_config(
     let mut updated_ids = std::collections::HashSet::<&str>::new();
     for did in &p.device_ids {
         if let Some(ref z) = p.network_zone {
-            let r = sqlx::query("UPDATE devices SET network_zone=? WHERE id=?")
+            let r = wvp_storage::db::query("UPDATE devices SET network_zone=? WHERE id=?")
                 .bind(z)
                 .bind(did)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(internal)?;
             if r.rows_affected() > 0 {
@@ -388,10 +452,10 @@ async fn batch_device_config(
             }
         }
         if let Some(ref m) = p.rtp_mode {
-            let r = sqlx::query("UPDATE devices SET rtp_mode=? WHERE id=?")
+            let r = wvp_storage::db::query("UPDATE devices SET rtp_mode=? WHERE id=?")
                 .bind(m)
                 .bind(did)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(internal)?;
             if r.rows_affected() > 0 {
@@ -399,10 +463,10 @@ async fn batch_device_config(
             }
         }
         if let Some(gb) = p.gb35114_enabled {
-            let r = sqlx::query("UPDATE devices SET gb35114_enabled=? WHERE id=?")
+            let r = wvp_storage::db::query("UPDATE devices SET gb35114_enabled=? WHERE id=?")
                 .bind(i64::from(gb))
                 .bind(did)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(internal)?;
             if r.rows_affected() > 0 {
@@ -410,10 +474,10 @@ async fn batch_device_config(
             }
         }
         if let Some(sg) = p.sgcc_b_enabled {
-            let r = sqlx::query("UPDATE devices SET sgcc_b_enabled=? WHERE id=?")
+            let r = wvp_storage::db::query("UPDATE devices SET sgcc_b_enabled=? WHERE id=?")
                 .bind(i64::from(sg))
                 .bind(did)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(internal)?;
             if r.rows_affected() > 0 {
@@ -469,10 +533,9 @@ async fn export_devices_csv(
     State(a): State<App>,
     h: HeaderMap,
 ) -> Result<axum::response::Response, Code> {
-    use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT d.id,d.name,d.manufacturer,d.model,d.network_zone,d.rtp_mode,d.gb_version,d.gb35114_enabled,d.created FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT d.id,d.name,d.manufacturer,d.model,d.network_zone,d.rtp_mode,d.gb_version,d.gb35114_enabled,d.created FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.created DESC, d.id DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -517,9 +580,8 @@ async fn channels(
     h: HeaderMap,
     axum::extract::Query(pq): axum::extract::Query<ListPageQuery>,
 ) -> Result<Json<Value>, Code> {
-    use sqlx::Row;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c WHERE (? IS NULL OR c.device_id=?) AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
     )
     .bind(pq.device_id.as_deref())
@@ -593,14 +655,14 @@ async fn channels(
 async fn sync_state(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     use sha2::{Digest, Sha256};
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let devs: Vec<(String, String)> = sqlx::query_as(
+    let devs: Vec<(String, String)> = wvp_storage::db::query_as(
         "SELECT d.id,d.name FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.id ASC",
     )
     .bind(&user)
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
-    let chs: Vec<(String, String, String)> = sqlx::query_as(
+    let chs: Vec<(String, String, String)> = wvp_storage::db::query_as(
         "SELECT c.channel_id,c.status,c.name FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.channel_id ASC",
     )
     .bind(&user)
@@ -644,15 +706,14 @@ async fn channels_tree(
     h: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<TreeQuery>,
 ) -> Result<Json<Value>, Code> {
-    use sqlx::Row;
     use std::collections::BTreeMap;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let dev_rows: Vec<(String, String)> = sqlx::query_as("SELECT id,name FROM devices")
+    let dev_rows: Vec<(String, String)> = wvp_storage::db::query_as("SELECT id,name FROM devices")
         .fetch_all(&a.db)
         .await
         .map_err(internal)?;
     let dev_names: std::collections::HashMap<String, String> = dev_rows.into_iter().collect();
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
     )
     .bind(&user)
@@ -848,7 +909,7 @@ async fn add_channel(
     {
         return Err(Code::BAD_REQUEST);
     }
-    let dev_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+    let dev_exists: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
         .bind(&p.device_id)
         .fetch_one(&a.db)
         .await
@@ -867,7 +928,7 @@ async fn add_channel(
         p.parent.trim()
     };
     let channel_id = format!("{:032x}", rand::random::<u128>());
-    let res = sqlx::query(
+    let res = wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,?,?,'manual',?,0) ON CONFLICT(device_id,code) DO NOTHING",
     )
     .bind(&channel_id)
@@ -963,7 +1024,7 @@ async fn update_device_config(
 ) -> Result<Code, Code> {
     let actor = authorize(&a, &h, "device:add", &id).await?;
     let current: Option<(String, String, Option<i64>, String)> =
-        sqlx::query_as("SELECT name,rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
+        wvp_storage::db::query_as("SELECT name,rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -1005,7 +1066,7 @@ async fn update_device_config(
         }
         None => cur_zone,
     };
-    sqlx::query("UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=?,network_zone=? WHERE id=?")
+    wvp_storage::db::query("UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=?,network_zone=? WHERE id=?")
         .bind(&next_name)
         .bind(&next_mode)
         .bind(next_ssrc)
@@ -1063,7 +1124,7 @@ async fn add(State(a): State<App>, h: HeaderMap, Json(d): Json<Device>) -> Resul
         return Err(Code::BAD_REQUEST);
     }
     let name = d.name.trim().to_owned();
-    let r = sqlx::query("INSERT INTO devices(id,name) VALUES(?,?) ON CONFLICT DO NOTHING")
+    let r = wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?) ON CONFLICT DO NOTHING")
         .bind(&d.id)
         .bind(&name)
         .execute(&a.db)
@@ -1088,7 +1149,7 @@ async fn delete_device(
     if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Code::BAD_REQUEST);
     }
-    let existing: Option<String> = sqlx::query_scalar(
+    let existing: Option<String> = wvp_storage::db::query_scalar(
         "SELECT name FROM devices WHERE id=? AND source_type='gb28181'",
     )
     .bind(&id)
@@ -1098,7 +1159,7 @@ async fn delete_device(
     let Some(name) = existing else {
         return Err(Code::NOT_FOUND);
     };
-    let ch_ids: Vec<String> = sqlx::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
+    let ch_ids: Vec<String> = wvp_storage::db::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
         .bind(&id)
         .fetch_all(&a.db)
         .await
@@ -1108,17 +1169,17 @@ async fn delete_device(
     }
     let settings_guard = a.settings.revoke_device(&id, &a.presence).await?;
     let mut tx = a.db.begin().await.map_err(internal)?;
-    let _ = sqlx::query("DELETE FROM active_dialogs WHERE device_id=?")
+    let _ = wvp_storage::db::query("DELETE FROM active_dialogs WHERE device_id=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
-    let _ = sqlx::query("DELETE FROM channels WHERE device_id=?")
+    let _ = wvp_storage::db::query("DELETE FROM channels WHERE device_id=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
-    sqlx::query("DELETE FROM devices WHERE id=? AND source_type='gb28181'")
+    wvp_storage::db::query("DELETE FROM devices WHERE id=? AND source_type='gb28181'")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -1140,14 +1201,14 @@ async fn sip_logs(
 }
 async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let devices: Vec<(String, String)> = sqlx::query_as(
-        "SELECT d.id,d.name FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+    let devices: Vec<(String, String)> = wvp_storage::db::query_as(
+        "SELECT d.id,d.name FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.created DESC, d.id DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
-    let channels: Vec<(String, String)> = sqlx::query_as(
+    let channels: Vec<(String, String)> = wvp_storage::db::query_as(
         "SELECT c.channel_id,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id))",
     )
     .bind(&user)
@@ -1246,13 +1307,15 @@ async fn check_zlm(State(a): State<App>, h: HeaderMap) -> Result<Json<zlm::Healt
     Ok(Json(zlm::check().await))
 }
 async fn healthz(State(a): State<App>) -> Result<Json<Value>, Code> {
-    let ok: i64 = sqlx::query_scalar("SELECT 1")
+    let ok: i64 = wvp_storage::db::query_scalar("SELECT 1")
         .fetch_one(&a.db)
         .await
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({
         "status": if ok == 1 { "ok" } else { "degraded" },
         "version": env!("CARGO_PKG_VERSION"),
+        "database": a.db_kind,
+        "session_backend": a.session_kind,
         "uptime_secs": a.started_at.elapsed().as_secs(),
     })))
 }
@@ -1285,7 +1348,7 @@ async fn prometheus_metrics(
         }
     }
     let dev_ids: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM devices WHERE source_type='gb28181'")
+        wvp_storage::db::query_scalar("SELECT id FROM devices WHERE source_type='gb28181'")
             .fetch_all(&a.db)
             .await
             .unwrap_or_default();
@@ -1510,6 +1573,12 @@ fn router(a: App) -> Router {
         )
         .route("/api/v1/tasks", get(ops_tasks::list_tasks))
         .route("/api/v1/tasks/batch-ops", post(ops_tasks::run_batch_ops))
+        .route("/api/v1/system/storage", get(backup::storage_status))
+        .route("/api/v1/system/backup", post(backup::trigger_backup))
+        .route(
+            "/api/v1/system/backup/verify",
+            post(backup::verify_backup_route),
+        )
         .route(
             "/api/v1/cloud-records/s3/config",
             get(s3_archive::get_config).post(s3_archive::save_config),
@@ -1863,13 +1932,93 @@ fn router(a: App) -> Router {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     wvp_core::obs::install_redacting_tracing();
-    if std::env::args().nth(1).as_deref() == Some("--check-zlm") {
-        let health = zlm::check().await;
-        println!("{}", serde_json::to_string(&health)?);
-        if health.status != "online" {
-            return Err("ZLM check did not pass".into());
+    let cli_args: Vec<String> = std::env::args().collect();
+    if let Some(cmd) = cli_args.get(1).map(String::as_str) {
+        match cmd {
+            "--check-zlm" => {
+                let health = zlm::check().await;
+                println!("{}", serde_json::to_string(&health)?);
+                if health.status != "online" {
+                    return Err("ZLM check did not pass".into());
+                }
+                return Ok(());
+            }
+            "--backup" => {
+                let out = cli_args
+                    .get(2)
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| std::io::Error::other("usage: wvp-server --backup <output_path>"))?;
+                let db_url = std::env::var("WVP_DATABASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "sqlite://data/wvp.db?mode=rwc".into());
+                let db = DbPool::connect(&db_url).await?;
+                db.init_schema().await?;
+                let manifest = if db.is_postgres() {
+                    backup::create_pg_logical_backup(&db, &out)
+                        .await
+                        .map_err(std::io::Error::other)?
+                } else {
+                    backup::create_sqlite_backup(&db, &out)
+                        .await
+                        .map_err(std::io::Error::other)?
+                };
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+                return Ok(());
+            }
+            "--verify-backup" => {
+                let path = cli_args
+                    .get(2)
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| std::io::Error::other("usage: wvp-server --verify-backup <backup_path>"))?;
+                let report = backup::verify_and_drill_restore(&path)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !report.ok {
+                    return Err(std::io::Error::other(report.error).into());
+                }
+                return Ok(());
+            }
+            "--restore" => {
+                let src = cli_args
+                    .get(2)
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| {
+                        std::io::Error::other("usage: wvp-server --restore <backup_db> <target_db>")
+                    })?;
+                let dst = cli_args
+                    .get(3)
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| {
+                        std::io::Error::other("usage: wvp-server --restore <backup_db> <target_db>")
+                    })?;
+                let report = backup::restore_sqlite_backup(&src, &dst)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            "--check-pg" => {
+                let pg_url = cli_args
+                    .get(2)
+                    .cloned()
+                    .or_else(|| std::env::var("WVP_DATABASE_URL").ok())
+                    .filter(|s| {
+                        let l = s.trim().to_ascii_lowercase();
+                        l.starts_with("postgres://") || l.starts_with("postgresql://")
+                    })
+                    .ok_or_else(|| {
+                        std::io::Error::other("usage: wvp-server --check-pg <postgres_url>")
+                    })?;
+                let report = backup::check_postgres_ready(&pg_url)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            _ => {}
         }
-        return Ok(());
     }
     let storage_cfg = wvp_storage::parse_storage_config(
         std::env::var("WVP_ENV").ok().as_deref(),
@@ -1877,11 +2026,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("WVP_SESSION_BACKEND").ok().as_deref(),
     )
     .map_err(std::io::Error::other)?;
-    let redis = runtime_storage(&storage_cfg).await.map_err(std::io::Error::other)?;
-    let session_backend = if redis.is_some() { "redis" } else { "sqlite" };
+    let runtime = runtime_storage(&storage_cfg)
+        .await
+        .map_err(std::io::Error::other)?;
     std::fs::create_dir_all("data")?;
-    let app = init_with_storage(&storage_cfg.database_url, redis).await?;
-    tracing::info!(database = "sqlite", session_backend, "storage initialized");
+    let app = match runtime.pg_pool {
+        Some(pg) => init_with_db(pg, runtime.redis).await?,
+        None => init_with_storage(&storage_cfg.database_url, runtime.redis).await?,
+    };
+    tracing::info!(
+        database = app.db_kind,
+        session_backend = app.session_kind,
+        "storage initialized"
+    );
     let _ = app
         .media
         .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))

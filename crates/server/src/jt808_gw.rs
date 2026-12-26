@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -168,14 +168,14 @@ impl Jt808Pool {
         is_sub: bool,
     ) -> Result<(String, Media), Code> {
         let (device_id, ch_code): (String, String) =
-            sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=? AND source_type='jt808'")
+            wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=? AND source_type='jt808'")
                 .bind(channel_id)
                 .fetch_optional(&a.db)
                 .await
                 .map_err(internal)?
                 .ok_or(Code::NOT_FOUND)?;
         let phone: String =
-            sqlx::query_scalar("SELECT phone FROM jt808_terminals WHERE gb_device_id=?")
+            wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE gb_device_id=?")
                 .bind(&device_id)
                 .fetch_optional(&a.db)
                 .await
@@ -227,8 +227,8 @@ impl Jt808Pool {
         Ok((stream_id, media))
     }
 
-    pub async fn stop_channel_live(&self, db: &SqlitePool, channel_id: &str) {
-        let row: Option<(String, String)> = sqlx::query_as(
+    pub async fn stop_channel_live(&self, db: &DbPool, channel_id: &str) {
+        let row: Option<(String, String)> = wvp_storage::db::query_as(
             "SELECT t.phone,c.code FROM channels c JOIN jt808_terminals t ON t.gb_device_id=c.device_id WHERE c.channel_id=?",
         )
         .bind(channel_id)
@@ -251,13 +251,13 @@ impl Jt808Pool {
 }
 
 async fn ensure_terminal_and_channels(
-    db: &SqlitePool,
+    db: &DbPool,
     phone_norm: &str,
     plate_no: &str,
     plate_color: u8,
     version_2019: bool,
 ) -> Result<(String, String, String), sqlx::Error> {
-    let existing: Option<(String, String, String, i64)> = sqlx::query_as(
+    let existing: Option<(String, String, String, i64)> = wvp_storage::db::query_as(
         "SELECT id,gb_device_id,auth_code,channel_count FROM jt808_terminals WHERE phone=?",
     )
     .bind(phone_norm)
@@ -266,7 +266,7 @@ async fn ensure_terminal_and_channels(
 
     let (id, gb_dev, auth_code, ch_cnt) = if let Some((id, gb, ac, cnt)) = existing {
         let auth = if ac.is_empty() { rand_hex16() } else { ac };
-        sqlx::query(
+        wvp_storage::db::query(
             "UPDATE jt808_terminals SET plate_no=CASE WHEN ?='' THEN plate_no ELSE ? END,plate_color=?,protocol_version=?,auth_code=?,updated=CURRENT_TIMESTAMP WHERE id=?",
         )
         .bind(plate_no)
@@ -287,7 +287,7 @@ async fn ensure_terminal_and_channels(
         } else {
             plate_no.to_owned()
         };
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO jt808_terminals(id,phone,name,plate_no,plate_color,protocol_version,auth_code,channel_count,gb_device_id,status) VALUES(?,?,?,?,?,?,?,4,?,'offline')",
         )
         .bind(&id)
@@ -314,12 +314,12 @@ async fn ensure_terminal_and_channels(
 }
 
 async fn sync_virtual_gb_channels(
-    db: &SqlitePool,
+    db: &DbPool,
     gb_dev: &str,
     dev_name: &str,
     ch_count: u8,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO devices(id,name,source_type) VALUES(?,?,'jt808') ON CONFLICT(id) DO UPDATE SET name=excluded.name",
     )
     .bind(gb_dev)
@@ -330,7 +330,7 @@ async fn sync_virtual_gb_channels(
         let code = derive_gb_channel_code(gb_dev, n);
         let ch_name = format!("{dev_name}-CH{n}");
         let ch_id = format!("jtch-{gb_dev}-{n:02}");
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,'','','jt808','ON',1) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,status='ON',updated=CURRENT_TIMESTAMP",
         )
         .bind(&ch_id)
@@ -411,7 +411,7 @@ async fn handle_808_conn(a: App, stream: TcpStream) {
                 }
                 jt::MSG_AUTH => {
                     let supplied = String::from_utf8_lossy(&pkt.body).trim().to_owned();
-                    let expected: Option<String> = sqlx::query_scalar(
+                    let expected: Option<String> = wvp_storage::db::query_scalar(
                         "SELECT auth_code FROM jt808_terminals WHERE phone=?",
                     )
                     .bind(&norm)
@@ -421,7 +421,7 @@ async fn handle_808_conn(a: App, stream: TcpStream) {
                     .flatten();
                     let ok = expected.is_some_and(|e| !e.is_empty() && e == supplied);
                     if ok {
-                        let _ = sqlx::query(
+                        let _ = wvp_storage::db::query(
                             "UPDATE jt808_terminals SET status='online',last_seen=?,updated=CURRENT_TIMESTAMP WHERE phone=?",
                         )
                         .bind(now_epoch())
@@ -439,7 +439,7 @@ async fn handle_808_conn(a: App, stream: TcpStream) {
                     let _ = tx.send(wire).await;
                 }
                 jt::MSG_HEARTBEAT => {
-                    let _ = sqlx::query(
+                    let _ = wvp_storage::db::query(
                         "UPDATE jt808_terminals SET status='online',last_seen=?,updated=CURRENT_TIMESTAMP WHERE phone=?",
                     )
                     .bind(now_epoch())
@@ -458,7 +458,7 @@ async fn handle_808_conn(a: App, stream: TcpStream) {
                 jt::MSG_LOCATION => {
                     if let Ok(loc) = jt::decode_location(&pkt.body) {
                         let now = now_epoch();
-                        let _ = sqlx::query(
+                        let _ = wvp_storage::db::query(
                             "UPDATE jt808_terminals SET status='online',last_seen=?,last_lng=?,last_lat=?,updated=CURRENT_TIMESTAMP WHERE phone=?",
                         )
                         .bind(now)
@@ -467,7 +467,7 @@ async fn handle_808_conn(a: App, stream: TcpStream) {
                         .bind(&norm)
                         .execute(&a.db)
                         .await;
-                        if let Ok(Some(gb_dev)) = sqlx::query_scalar::<_, String>(
+                        if let Ok(Some(gb_dev)) = wvp_storage::db::query_scalar::<String>(
                             "SELECT gb_device_id FROM jt808_terminals WHERE phone=?",
                         )
                         .bind(&norm)
@@ -555,7 +555,7 @@ async fn handle_808_conn(a: App, stream: TcpStream) {
 
     if let Some(norm) = bound_phone {
         a.jt808.inner.lock().await.conns.remove(&norm);
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE jt808_terminals SET status='offline',updated=CURRENT_TIMESTAMP WHERE phone=?",
         )
         .bind(&norm)
@@ -617,7 +617,7 @@ pub async fn status(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, C
 
 pub async fn list_terminals(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query("SELECT * FROM jt808_terminals ORDER BY created DESC, rowid DESC")
+    let rows = wvp_storage::db::query("SELECT * FROM jt808_terminals ORDER BY created DESC, id DESC")
         .fetch_all(&a.db)
         .await
         .map_err(internal)?;
@@ -697,7 +697,7 @@ pub async fn create_terminal(
     };
     let id = format!("jt-{}", &rand_hex16()[..10]);
     let auth_code = rand_hex16();
-    let res = sqlx::query(
+    let res = wvp_storage::db::query(
         "INSERT INTO jt808_terminals(id,phone,name,plate_no,plate_color,protocol_version,auth_code,channel_count,gb_device_id,status) VALUES(?,?,?,?,?,?,?,?,?,'offline') ON CONFLICT DO NOTHING",
     )
     .bind(&id)
@@ -744,7 +744,7 @@ pub async fn update_terminal(
     Json(p): Json<UpdateTermInput>,
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
-    let row = sqlx::query("SELECT name,plate_no,channel_count,protocol_version,gb_device_id FROM jt808_terminals WHERE id=?")
+    let row = wvp_storage::db::query("SELECT name,plate_no,channel_count,protocol_version,gb_device_id FROM jt808_terminals WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -755,32 +755,32 @@ pub async fn update_terminal(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| row.get("name"))
-        .to_owned();
+        .map(str::to_owned)
+        .unwrap_or_else(|| row.get::<String, _>("name"));
     let plate_no = p
         .plate_no
         .as_deref()
         .map(str::trim)
-        .unwrap_or_else(|| row.get("plate_no"))
-        .to_owned();
+        .map(str::to_owned)
+        .unwrap_or_else(|| row.get::<String, _>("plate_no"));
     let ch_cnt = p.channel_count.unwrap_or(row.get("channel_count"));
     if !(1..=16).contains(&ch_cnt) || !(1..=80).contains(&name.chars().count()) {
         return Err(Code::BAD_REQUEST);
     }
     let ver = match p.protocol_version.as_deref() {
-        Some("2013") => "2013",
-        Some("2019") => "2019",
-        None => row.get("protocol_version"),
+        Some("2013") => "2013".to_owned(),
+        Some("2019") => "2019".to_owned(),
+        None => row.get::<String, _>("protocol_version"),
         _ => return Err(Code::BAD_REQUEST),
     };
     let gb_dev: String = row.get("gb_device_id");
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE jt808_terminals SET name=?,plate_no=?,channel_count=?,protocol_version=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&name)
     .bind(&plate_no)
     .bind(ch_cnt)
-    .bind(ver)
+    .bind(&ver)
     .bind(&id)
     .execute(&a.db)
     .await
@@ -799,7 +799,7 @@ pub async fn delete_terminal(
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
     let gb_dev: Option<String> =
-        sqlx::query_scalar("SELECT gb_device_id FROM jt808_terminals WHERE id=?")
+        wvp_storage::db::query_scalar("SELECT gb_device_id FROM jt808_terminals WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -807,17 +807,17 @@ pub async fn delete_terminal(
     let Some(gb_dev) = gb_dev else {
         return Err(Code::NOT_FOUND);
     };
-    sqlx::query("DELETE FROM jt808_terminals WHERE id=?")
+    wvp_storage::db::query("DELETE FROM jt808_terminals WHERE id=?")
         .bind(&id)
         .execute(&a.db)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM channels WHERE device_id=?")
+    wvp_storage::db::query("DELETE FROM channels WHERE device_id=?")
         .bind(&gb_dev)
         .execute(&a.db)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM devices WHERE id=?")
+    wvp_storage::db::query("DELETE FROM devices WHERE id=?")
         .bind(&gb_dev)
         .execute(&a.db)
         .await
@@ -844,7 +844,7 @@ pub async fn query_records(
     Json(p): Json<QueryRecsInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = sqlx::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -899,7 +899,7 @@ pub async fn playback_start(
     Json(p): Json<PlaybackInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = sqlx::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -952,7 +952,7 @@ pub async fn playback_control(
     Json(p): Json<PlaybackCtrlInput>,
 ) -> Result<Code, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = sqlx::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -990,7 +990,7 @@ pub async fn file_upload(
     Json(p): Json<UploadInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = sqlx::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await

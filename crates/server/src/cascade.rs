@@ -18,7 +18,7 @@ use axum::{
 use digest_auth::{AuthContext, HttpMethod, WwwAuthenticateHeader};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
@@ -78,7 +78,7 @@ struct PlatformCfg {
 }
 
 impl PlatformCfg {
-    fn from_row(r: &sqlx::sqlite::SqliteRow) -> Self {
+    fn from_row(r: &wvp_storage::DbRow) -> Self {
         Self {
             id: r.get("id"),
             name: r.get("name"),
@@ -166,7 +166,7 @@ pub struct CascadePool(Arc<Mutex<Inner>>);
 
 #[derive(Clone)]
 struct WorkerCtx {
-    db: SqlitePool,
+    db: DbPool,
     presence: sip::Shared,
     live: LivePool,
     media_pool: MediaPool,
@@ -196,7 +196,7 @@ impl CascadePool {
     }
 
     pub async fn start_all(&self, a: &App) {
-        let Ok(rows) = sqlx::query("SELECT * FROM cascade_platforms WHERE enabled=1")
+        let Ok(rows) = wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE enabled=1")
             .fetch_all(&a.db)
             .await
         else {
@@ -488,14 +488,14 @@ fn xml_field<'a>(root: roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
 }
 
 async fn update_platform_status(
-    db: &SqlitePool,
+    db: &DbPool,
     id: &str,
     status: &str,
     err: &str,
     reg_ts: Option<i64>,
     ka_ts: Option<i64>,
 ) {
-    let _ = sqlx::query(
+    let _ = wvp_storage::db::query(
         "UPDATE cascade_platforms SET status=?,last_error=?,last_register=COALESCE(?,last_register),last_keepalive=COALESCE(?,last_keepalive),updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(status)
@@ -507,8 +507,8 @@ async fn update_platform_status(
     .await;
 }
 
-async fn build_catalog_xml(db: &SqlitePool, cfg: &PlatformCfg, sn: &str) -> String {
-    let rows = sqlx::query(
+async fn build_catalog_xml(db: &DbPool, cfg: &PlatformCfg, sn: &str) -> String {
+    let rows = wvp_storage::db::query(
         "SELECT cc.mapped_code,cc.mapped_name,cc.parent_group,cc.civil_code,c.name AS ch_name,c.status FROM cascade_channels cc JOIN channels c ON c.channel_id=cc.channel_id WHERE cc.platform_id=? ORDER BY cc.mapped_code",
     )
     .bind(&cfg.id)
@@ -735,7 +735,7 @@ async fn run_platform_worker(
                                         let _ = transport.send(&pkt).await;
                                     }
                                     "DeviceInfo" => {
-                                        let ch_cnt: i64 = sqlx::query_scalar(
+                                        let ch_cnt: i64 = wvp_storage::db::query_scalar(
                                             "SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?",
                                         )
                                         .bind(&cfg.id)
@@ -834,11 +834,11 @@ async fn run_platform_worker(
 }
 
 async fn resolve_mapped_channel(
-    db: &SqlitePool,
+    db: &DbPool,
     platform_id: &str,
     mapped_code: &str,
 ) -> Option<(String, String, String, String)> {
-    sqlx::query_as(
+    wvp_storage::db::query_as(
         "SELECT c.channel_id,c.device_id,c.code,c.source_type FROM cascade_channels cc JOIN channels c ON c.channel_id=cc.channel_id WHERE cc.platform_id=? AND cc.mapped_code=?",
     )
     .bind(platform_id)
@@ -927,7 +927,7 @@ async fn build_record_info_reply(
         if count == 0 {
             let s_ep = sip::record::iso_to_epoch(start_s);
             let e_ep = sip::record::iso_to_epoch(end_s);
-            if let Ok(rows) = sqlx::query(
+            if let Ok(rows) = wvp_storage::db::query(
                 "SELECT file_name,file_path,start_time,duration FROM cloud_records WHERE channel_id=?1 AND (?2 IS NULL OR start_time>=?2) AND (?3 IS NULL OR start_time<=?3) ORDER BY start_time ASC LIMIT 200",
             )
             .bind(&ch_id)
@@ -1167,7 +1167,7 @@ async fn handle_parent_invite(
 
 pub async fn list_platforms(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query("SELECT * FROM cascade_platforms ORDER BY created DESC, rowid DESC")
+    let rows = wvp_storage::db::query("SELECT * FROM cascade_platforms ORDER BY created DESC, id DESC")
         .fetch_all(&a.db)
         .await
         .map_err(internal)?;
@@ -1176,7 +1176,7 @@ pub async fn list_platforms(State(a): State<App>, h: HeaderMap) -> Result<Json<V
     for r in rows {
         let id: String = r.get("id");
         let ch_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
+            wvp_storage::db::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
                 .bind(&id)
                 .fetch_one(&a.db)
                 .await
@@ -1315,7 +1315,7 @@ pub async fn create_platform(
         return Err(Code::BAD_REQUEST);
     }
 
-    let ins = sqlx::query(
+    let ins = wvp_storage::db::query(
         "INSERT INTO cascade_platforms(id,name,server_id,server_domain,server_ip,server_port,local_id,local_domain,username,password,transport,expires,keepalive_interval,charset,enabled,gatekeeper_mode,gatekeeper_ip,gatekeeper_port_min,gatekeeper_port_max,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'offline') ON CONFLICT DO NOTHING",
     )
     .bind(&id)
@@ -1344,7 +1344,7 @@ pub async fn create_platform(
         return Err(Code::CONFLICT);
     }
 
-    if let Ok(Some(row)) = sqlx::query("SELECT * FROM cascade_platforms WHERE id=?")
+    if let Ok(Some(row)) = wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -1407,7 +1407,7 @@ pub async fn update_platform(
     Json(p): Json<UpdatePlatformInput>,
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
-    let row = sqlx::query("SELECT * FROM cascade_platforms WHERE id=?")
+    let row = wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -1470,7 +1470,7 @@ pub async fn update_platform(
         return Err(Code::BAD_REQUEST);
     }
 
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE cascade_platforms SET name=?,server_id=?,server_domain=?,server_ip=?,server_port=?,local_id=?,local_domain=?,username=?,password=?,transport=?,expires=?,keepalive_interval=?,enabled=?,gatekeeper_mode=?,gatekeeper_ip=?,gatekeeper_port_min=?,gatekeeper_port_max=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&name)
@@ -1496,7 +1496,7 @@ pub async fn update_platform(
     .map_err(internal)?;
 
     if enabled {
-        if let Ok(Some(updated_row)) = sqlx::query("SELECT * FROM cascade_platforms WHERE id=?")
+        if let Ok(Some(updated_row)) = wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -1527,7 +1527,7 @@ pub async fn delete_platform(
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
     a.cascade.stop_worker(&id).await;
     a.cascade.cleanup_platform_sessions(&a.live, &id).await;
-    let res = sqlx::query("DELETE FROM cascade_platforms WHERE id=?")
+    let res = wvp_storage::db::query("DELETE FROM cascade_platforms WHERE id=?")
         .bind(&id)
         .execute(&a.db)
         .await
@@ -1549,7 +1549,7 @@ pub async fn reconnect_platform(
     if let Some(tx) = tx {
         let _ = tx.send(WorkerCmd::Reconnect).await;
     } else {
-        let row = sqlx::query("SELECT * FROM cascade_platforms WHERE id=?")
+        let row = wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -1582,7 +1582,7 @@ pub async fn list_platform_channels(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT cc.id,cc.channel_id,cc.mapped_code,cc.mapped_name,cc.parent_group,cc.civil_code,c.name AS channel_name,c.code AS local_code,c.source_type,c.status FROM cascade_channels cc JOIN channels c ON c.channel_id=cc.channel_id WHERE cc.platform_id=? ORDER BY cc.mapped_code",
     )
     .bind(&id)
@@ -1634,7 +1634,7 @@ pub async fn save_platform_channels(
 ) -> Result<(Code, Json<Value>), Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cascade_platforms WHERE id=?)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM cascade_platforms WHERE id=?)")
             .bind(&id)
             .fetch_one(&a.db)
             .await
@@ -1662,22 +1662,22 @@ pub async fn save_platform_channels(
     }
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("DELETE FROM cascade_channels WHERE platform_id=?")
+    wvp_storage::db::query("DELETE FROM cascade_channels WHERE platform_id=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     for item in &p.items {
         let ch_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
                 .bind(item.channel_id.trim())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut tx)
                 .await
                 .map_err(internal)?;
         if !ch_exists {
             return Err(Code::BAD_REQUEST);
         }
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO cascade_channels(id,platform_id,channel_id,mapped_code,mapped_name,parent_group,civil_code) VALUES(?,?,?,?,?,?,?)",
         )
         .bind(rand_hex16())
@@ -1687,7 +1687,7 @@ pub async fn save_platform_channels(
         .bind(item.mapped_name.trim())
         .bind(item.parent_group.trim())
         .bind(item.civil_code.trim())
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     }
@@ -1712,7 +1712,7 @@ pub async fn delete_platform_channel(
     a.cascade
         .cleanup_channel_on_platform(&a.live, &id, &channel_id)
         .await;
-    let res = sqlx::query("DELETE FROM cascade_channels WHERE platform_id=? AND channel_id=?")
+    let res = wvp_storage::db::query("DELETE FROM cascade_channels WHERE platform_id=? AND channel_id=?")
         .bind(&id)
         .bind(&channel_id)
         .execute(&a.db)

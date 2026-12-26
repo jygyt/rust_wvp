@@ -182,6 +182,42 @@ impl TalkPool {
             teardown_session(presence, s).await;
         }
     }
+
+    pub async fn reconcile_account(
+        &self,
+        presence: &sip::Shared,
+        account: &str,
+        allow_all_play: bool,
+        allowed_play: &HashSet<String>,
+        allow_all_ptz: bool,
+        allowed_ptz: &HashSet<String>,
+    ) {
+        if allow_all_play && allow_all_ptz {
+            return;
+        }
+        let removed: Vec<TalkSession> = {
+            let mut inner = self.0.lock().await;
+            let keys: Vec<String> = inner
+                .sessions
+                .iter()
+                .filter(|(ch, s)| {
+                    if s.account != account {
+                        return false;
+                    }
+                    let play_ok = allow_all_play || allowed_play.contains(*ch);
+                    let ptz_ok = allow_all_ptz || allowed_ptz.contains(*ch);
+                    !(play_ok && ptz_ok)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| inner.sessions.remove(&k))
+                .collect()
+        };
+        for s in removed {
+            teardown_session(presence, s).await;
+        }
+    }
 }
 
 pub async fn status(
@@ -232,7 +268,7 @@ pub async fn start(
     a.talk.sweep_expired(&a.presence).await;
 
     let (device_id, channel_code): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+        wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
             .bind(&channel_id)
             .fetch_optional(&a.db)
             .await

@@ -379,7 +379,7 @@ impl Repository for PgRepo {
 
     async fn upsert_channel(&self, ch: &ChannelRecord) -> Result<(), String> {
         sqlx::query(
-            "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1) ON CONFLICT(device_id,code) DO UPDATE SET name=EXCLUDED.name,parent=EXCLUDED.parent,civil_code=EXCLUDED.civil_code,business_group=EXCLUDED.business_group,status=EXCLUDED.status,updated=NOW()",
+            "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1) ON CONFLICT(device_id,code) DO UPDATE SET name=EXCLUDED.name,parent=EXCLUDED.parent,civil_code=EXCLUDED.civil_code,business_group=EXCLUDED.business_group,status=EXCLUDED.status,updated=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
         )
         .bind(&ch.channel_id)
         .bind(&ch.device_id)

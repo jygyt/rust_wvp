@@ -67,6 +67,10 @@ fn convert_pg_column_line(line: &str, dialect: SqlDialect) -> String {
                 rest = rest.replacen("DOUBLE PRECISION", "DOUBLE", 1);
             }
             rest = rest
+                .replace(
+                    "TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+                    "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                )
                 .replace("TIMESTAMPTZ NOT NULL DEFAULT NOW()", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP")
                 .replace("TIMESTAMPTZ", "TIMESTAMP");
         }
@@ -90,6 +94,10 @@ fn convert_pg_column_line(line: &str, dialect: SqlDialect) -> String {
                 rest = rest.replacen("DOUBLE PRECISION", "DOUBLE", 1);
             }
             rest = rest
+                .replace(
+                    "TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+                    "TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL",
+                )
                 .replace("TIMESTAMPTZ NOT NULL DEFAULT NOW()", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL")
                 .replace("TIMESTAMPTZ", "TIMESTAMP");
         }

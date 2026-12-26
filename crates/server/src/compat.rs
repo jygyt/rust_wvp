@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use axum::Router;
 use sa_token_plugin_axum::TokenValue;
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::sync::Arc;
 use wvp_compat_wvp::{
     ChannelFilter, CompatBackend, CompatError, DeviceFilter, LoginSession, ResolvedChannel,
@@ -40,6 +39,7 @@ impl CompatBackend for AppCompat {
             .await
             .map_err(CompatError::from_status)?;
         self.0.live.logout(token).await;
+        self.0.record.logout(token).await;
         self.0.talk.logout(&self.0.presence, token).await;
         self.0
             .auth
@@ -47,6 +47,7 @@ impl CompatBackend for AppCompat {
             .logout(&t)
             .await
             .map_err(|_| CompatError::from_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR))?;
+        self.0.events.notify_auth_changed(&actor);
         audit::record(&self.0.db, &actor, "auth.logout", &actor, "compat-token").await;
         Ok(())
     }
@@ -60,8 +61,8 @@ impl CompatBackend for AppCompat {
         let user = auth::has_any_role_with_action_with_token(&self.0, &t, "device:list")
             .await
             .map_err(CompatError::from_status)?;
-        let rows = sqlx::query(
-            "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.rtp_mode,d.network_zone FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.rowid DESC",
+        let rows = wvp_storage::db::query(
+            "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.rtp_mode,d.network_zone FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.created DESC, d.id DESC",
         )
         .bind(&user)
         .fetch_all(&self.0.db)
@@ -88,7 +89,7 @@ impl CompatBackend for AppCompat {
                 continue;
             }
             let ch_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+                wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
                     .bind(&id)
                     .fetch_one(&self.0.db)
                     .await
@@ -120,7 +121,7 @@ impl CompatBackend for AppCompat {
         let user = auth::has_any_role_with_action_with_token(&self.0, &t, "device:list")
             .await
             .map_err(CompatError::from_status)?;
-        let rows = sqlx::query(
+        let rows = wvp_storage::db::query(
             "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status FROM channels c WHERE c.device_id=?1 AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=?2 AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.code",
         )
         .bind(device_id)
@@ -176,7 +177,7 @@ impl CompatBackend for AppCompat {
         auth::account_with_token(&self.0, &t)
             .await
             .map_err(CompatError::from_status)?;
-        let row: Option<(String, String, String)> = sqlx::query_as(
+        let row: Option<(String, String, String)> = wvp_storage::db::query_as(
             "SELECT channel_id,device_id,code FROM channels WHERE device_id=? AND (code=? OR channel_id=?) LIMIT 1",
         )
         .bind(device_id)
@@ -282,7 +283,7 @@ impl CompatBackend for AppCompat {
         let command =
             wvp_sip::ptz::encode(direction, speed).ok_or_else(|| CompatError::from_status(axum::http::StatusCode::BAD_REQUEST))?;
         let (device, channel): (String, String) =
-            sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+            wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(&self.0.db)
                 .await
@@ -320,7 +321,7 @@ impl CompatBackend for AppCompat {
             .await
             .map_err(CompatError::from_status)?;
         let (code, name): (String, String) =
-            sqlx::query_as("SELECT code,name FROM channels WHERE channel_id=?")
+            wvp_storage::db::query_as("SELECT code,name FROM channels WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(&self.0.db)
                 .await
@@ -423,8 +424,8 @@ impl CompatBackend for AppCompat {
         let (all_ch, allowed) = auth::allowed_channels_for_action(&self.0.db, &user, "device:list")
             .await
             .map_err(CompatError::from_status)?;
-        let rows = sqlx::query(
-            "SELECT id,channel_id,name,stream_id,url,rtp_type,enabled,gb_code,status FROM stream_proxies ORDER BY created DESC, rowid DESC",
+        let rows = wvp_storage::db::query(
+            "SELECT id,channel_id,name,stream_id,url,rtp_type,enabled,gb_code,status FROM stream_proxies ORDER BY created DESC, id DESC",
         )
         .fetch_all(&self.0.db)
         .await
@@ -474,8 +475,8 @@ impl CompatBackend for AppCompat {
         let (all_ch, allowed) = auth::allowed_channels_for_action(&self.0.db, &user, "device:list")
             .await
             .map_err(CompatError::from_status)?;
-        let rows = sqlx::query(
-            "SELECT id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online FROM push_streams ORDER BY created DESC, rowid DESC",
+        let rows = wvp_storage::db::query(
+            "SELECT id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online FROM push_streams ORDER BY created DESC, id DESC",
         )
         .fetch_all(&self.0.db)
         .await
@@ -518,8 +519,8 @@ impl CompatBackend for AppCompat {
         auth::has_any_role_with_action_with_token(&self.0, &t, "device:list")
             .await
             .map_err(CompatError::from_status)?;
-        let rows = sqlx::query(
-            "SELECT id,name,server_id,server_domain,server_ip,server_port,local_id,transport,expires,keepalive_interval,charset,enabled,status FROM cascade_platforms ORDER BY created DESC, rowid DESC",
+        let rows = wvp_storage::db::query(
+            "SELECT id,name,server_id,server_domain,server_ip,server_port,local_id,transport,expires,keepalive_interval,charset,enabled,status FROM cascade_platforms ORDER BY created DESC, id DESC",
         )
         .fetch_all(&self.0.db)
         .await
@@ -528,7 +529,7 @@ impl CompatBackend for AppCompat {
         for r in rows {
             let id: String = r.get("id");
             let ch_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
+                wvp_storage::db::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
                     .bind(&id)
                     .fetch_one(&self.0.db)
                     .await

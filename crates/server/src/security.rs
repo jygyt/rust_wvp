@@ -9,7 +9,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -47,11 +46,11 @@ fn rand_id(prefix: &str) -> String {
 }
 
 async fn load_cert_with_priv(
-    db: &sqlx::SqlitePool,
+    db: &wvp_storage::DbPool,
     role: &str,
 ) -> Result<Option<(GmCert, String)>, Code> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT cert_json,priv_hex FROM gm_certificates WHERE role=? AND status='active' ORDER BY rowid DESC LIMIT 1",
+    let row: Option<(String, String)> = wvp_storage::db::query_as(
+        "SELECT cert_json,priv_hex FROM gm_certificates WHERE role=? AND status='active' ORDER BY created DESC, id DESC LIMIT 1",
     )
     .bind(role)
     .fetch_optional(db)
@@ -66,8 +65,8 @@ async fn load_cert_with_priv(
 
 pub async fn status(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT id,role,device_id,subject,issuer,serial,pub_hex,is_ca,not_before,not_after,status,created FROM gm_certificates ORDER BY rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT id,role,device_id,subject,issuer,serial,pub_hex,is_ca,not_before,not_after,status,created FROM gm_certificates ORDER BY created DESC, id DESC",
     )
     .fetch_all(&a.db)
     .await
@@ -103,11 +102,11 @@ pub async fn status(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, C
             _ => {}
         }
     }
-    let vkek_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gm_vkek_keys")
+    let vkek_count: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM gm_vkek_keys")
         .fetch_one(&a.db)
         .await
         .unwrap_or(0);
-    let sgcc_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sgcc_b_resources")
+    let sgcc_count: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM sgcc_b_resources")
         .fetch_one(&a.db)
         .await
         .unwrap_or(0);
@@ -161,11 +160,11 @@ pub async fn init_ca(
     let srv_json = serde_json::to_string(&srv).map_err(internal)?;
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("UPDATE gm_certificates SET status='revoked' WHERE role IN ('root_ca','platform') AND status='active'")
-        .execute(&mut *tx)
+    wvp_storage::db::query("UPDATE gm_certificates SET status='revoked' WHERE role IN ('root_ca','platform') AND status='active'")
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO gm_certificates(id,role,device_id,subject,issuer,serial,pub_hex,priv_hex,cert_json,is_ca,not_before,not_after,status) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,'active')",
     )
     .bind(rand_id("ca"))
@@ -179,10 +178,10 @@ pub async fn init_ca(
     .bind(&ca_json)
     .bind(ca.not_before)
     .bind(ca.not_after)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO gm_certificates(id,role,device_id,subject,issuer,serial,pub_hex,priv_hex,cert_json,is_ca,not_before,not_after,status) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,'active')",
     )
     .bind(rand_id("plat"))
@@ -196,7 +195,7 @@ pub async fn init_ca(
     .bind(&srv_json)
     .bind(srv.not_before)
     .bind(srv.not_after)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -246,7 +245,7 @@ pub async fn issue_cert(
         .map_err(internal)?;
     let cert_json = serde_json::to_string(&cert).map_err(internal)?;
     let id = rand_id("dcert");
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO gm_certificates(id,role,device_id,subject,issuer,serial,pub_hex,priv_hex,cert_json,is_ca,not_before,not_after,status) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,'active')",
     )
     .bind(&id)
@@ -291,7 +290,7 @@ pub async fn update_device_security(
 ) -> Result<Json<Value>, Code> {
     let actor = auth::authorize(&a, &h, "device:add", &id).await?;
     let row: Option<(i64, i64)> =
-        sqlx::query_as("SELECT gb35114_enabled,sgcc_b_enabled FROM devices WHERE id=?")
+        wvp_storage::db::query_as("SELECT gb35114_enabled,sgcc_b_enabled FROM devices WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -301,7 +300,7 @@ pub async fn update_device_security(
     };
     let gb = p.gb35114_enabled.map(i64::from).unwrap_or(cur_gb);
     let sg = p.sgcc_b_enabled.map(i64::from).unwrap_or(cur_sg);
-    sqlx::query("UPDATE devices SET gb35114_enabled=?,sgcc_b_enabled=? WHERE id=?")
+    wvp_storage::db::query("UPDATE devices SET gb35114_enabled=?,sgcc_b_enabled=? WHERE id=?")
         .bind(gb)
         .bind(sg)
         .bind(&id)
@@ -428,7 +427,7 @@ pub async fn negotiate_vkek(
             .try_into()
             .map_err(|_| Code::BAD_REQUEST)?
     };
-    let prev_ver: i64 = sqlx::query_scalar(
+    let prev_ver: i64 = wvp_storage::db::query_scalar(
         "SELECT COALESCE(MAX(key_version), 0) FROM gm_vkek_keys WHERE device_id=? AND channel_id=?",
     )
     .bind(p.device_id.trim())
@@ -448,7 +447,7 @@ pub async fn negotiate_vkek(
     )
     .map_err(internal)?;
     let id = rand_id("vkek");
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO gm_vkek_keys(id,device_id,channel_id,key_version,iv_hex,wrapped_hex,sig_hex,expires_at) VALUES(?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
@@ -492,7 +491,7 @@ pub async fn sgcc_b_sync(
     let items = parse_resource_push_xml(&p.xml).map_err(|_| Code::BAD_REQUEST)?;
     for it in &items {
         let id = rand_id("sgcc");
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO sgcc_b_resources(id,res_code,parent_code,res_name,res_type,status,device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(res_code) DO UPDATE SET parent_code=excluded.parent_code,res_name=excluded.res_name,res_type=excluded.res_type,status=excluded.status,device_id=excluded.device_id,updated=CURRENT_TIMESTAMP",
         )
         .bind(&id)
@@ -523,7 +522,7 @@ pub async fn sgcc_b_sync(
 
 pub async fn sgcc_b_resources(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT id,res_code,parent_code,res_name,res_type,status,device_id,updated FROM sgcc_b_resources ORDER BY res_code ASC",
     )
     .fetch_all(&a.db)

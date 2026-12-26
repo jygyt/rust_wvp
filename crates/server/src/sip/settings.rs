@@ -139,7 +139,7 @@ pub async fn save_config(
         if !digits(&id, 20) || password.trim().is_empty() || password.len() > 256 {
             return Err(Code::BAD_REQUEST);
         }
-        let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+        let known: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
             .bind(&id)
             .fetch_one(&a.db)
             .await

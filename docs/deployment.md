@@ -683,10 +683,19 @@ $COMPOSE logs -f --tail 100 zlmediakit
 # 代码更新后重建并滚动替换 wvp-server
 $COMPOSE up -d --build --no-deps wvp-server
 
-# 备份核心配置与 SQLite 数据库（使用 sqlite3 .backup 确保事务一致性）
-mkdir -p /home/rust_wvp/backups
-sqlite3 /home/rust_wvp/data/wvp.db ".backup '/home/rust_wvp/backups/wvp-$(date +%F-%H%M).db'"
-cp /home/rust_wvp/deploy/.env /home/rust_wvp/data/{zlm.json,sip.json,zlm.config.ini} /home/rust_wvp/backups/
+# 在线事务一致备份、隔离恢复演练与恢复（WAL 模式安全）
+docker exec rust_wvp-wvp-server-1 wvp-server --backup /app/data/backups/wvp-$(date +%F-%H%M).db
+docker exec rust_wvp-wvp-server-1 wvp-server --verify-backup /app/data/backups/wvp-<ts>.db
+# 灾备恢复（自动先校验 SHA-256 与完整性、保留 .pre-restore-*.bak 并清理旧 -wal/-shm）
+# 停止 wvp-server 后执行：
+# docker run --rm -v /home/rust_wvp/data:/app/data rust_wvp-wvp-server wvp-server --restore /app/data/backups/wvp-<ts>.db /app/data/wvp.db
+cp /home/rust_wvp/deploy/.env /home/rust_wvp/data/{zlm.json,sip.json,zlm.config.ini} /home/rust_wvp/data/backups/
+
+# PostgreSQL 主服务连通性与建表自检（不留测试脏数据）
+docker exec rust_wvp-wvp-server-1 wvp-server --check-pg "postgres://wvp:<POSTGRES_PASSWORD>@127.0.0.1:5432/wvp"
+# 若切换主库至 PostgreSQL，在 deploy/.env 中配置：
+# WVP_DATABASE_URL=postgres://wvp:<POSTGRES_PASSWORD>@127.0.0.1:5432/wvp
+# WVP_SESSION_BACKEND=postgres   # 或 redis（绝不静默回退 SQLite）
 ```
 
 ### 常见问题排查

@@ -54,15 +54,8 @@ async fn exchange(sock: &UdpSocket, raw: &str, code: u16) -> String {
 }
 #[tokio::test]
 async fn udp_registration() {
-    let db = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
-        .execute(&db)
-        .await
-        .unwrap();
+    let db = DbPool::connect_sqlite_memory().await.unwrap();
+    db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
     let state = Shared::default();
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
@@ -82,7 +75,7 @@ async fn udp_registration() {
     let service = Registrar::new(config, db.clone(), state.clone()).await;
     let task = tokio::spawn(service.run(server, None));
     exchange(&client, &register(1, 3600, ""), 403).await;
-    sqlx::query("INSERT INTO devices(id,name) VALUES(?,'IPC')")
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,'IPC')")
         .bind(ID)
         .execute(&db)
         .await
@@ -157,17 +150,10 @@ fn catalog(sn: u32, total: usize, code: &str, name: &str) -> String {
         &body,
     )
 }
-async fn fixture() -> (Registrar, SqlitePool, Shared) {
-    let db = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
-        .execute(&db)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO devices(id,name) VALUES(?,'NVR')")
+async fn fixture() -> (Registrar, DbPool, Shared) {
+    let db = DbPool::connect_sqlite_memory().await.unwrap();
+    db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,'NVR')")
         .bind(ID)
         .execute(&db)
         .await
@@ -255,7 +241,7 @@ async fn tcp_roundtrip() {
                 .starts_with("SIP/2.0 200")
         )
     }
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM channels ORDER BY code")
+    let names: Vec<String> = wvp_storage::db::query_scalar("SELECT name FROM channels ORDER BY code")
         .fetch_all(&db)
         .await
         .unwrap();
@@ -298,7 +284,7 @@ async fn partial_preserves_old_channels() {
         );
     }
     let key =
-        || sqlx::query_scalar::<_, String>("SELECT channel_id FROM channels WHERE code=?").bind(A);
+        || wvp_storage::db::query_scalar::<String>("SELECT channel_id FROM channels WHERE code=?").bind(A);
     let orig = key().fetch_one(&db).await.unwrap();
     assert!(state.write().await.request_sync(ID));
     let sn = query_sn(&service.poll_catalogs().await[0].1);
@@ -319,7 +305,7 @@ async fn partial_preserves_old_channels() {
     tokio::time::resume();
     service.poll_catalogs().await;
     assert_eq!(state.read().await.sync_status(ID), "partial");
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM channels ORDER BY code")
+    let names: Vec<String> = wvp_storage::db::query_scalar("SELECT name FROM channels ORDER BY code")
         .fetch_all(&db)
         .await
         .unwrap();
@@ -332,7 +318,7 @@ async fn partial_preserves_old_channels() {
         .unwrap();
     assert_eq!(key().fetch_one(&db).await.unwrap(), orig);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channels")
+        wvp_storage::db::query_scalar::<i64>("SELECT COUNT(*) FROM channels")
             .fetch_one(&db)
             .await
             .unwrap(),
@@ -341,9 +327,9 @@ async fn partial_preserves_old_channels() {
 }
 
 pub(crate) async fn camera_on_db(
-    db: SqlitePool,
+    db: DbPool,
 ) -> (Shared, UdpSocket, tokio::task::JoinHandle<()>) {
-    sqlx::query("INSERT OR IGNORE INTO devices(id,name) VALUES(?,'NVR')")
+    wvp_storage::db::query("INSERT OR IGNORE INTO devices(id,name) VALUES(?,'NVR')")
         .bind(ID)
         .execute(&db)
         .await
@@ -465,7 +451,7 @@ async fn t02_register_date_info_status_and_catalog_notify() {
             .starts_with("SIP/2.0 200")
     );
     let (mfr, model, fw, max_ch, dev_st, dev_reason): (String, String, String, i64, String, String) =
-        sqlx::query_as(
+        wvp_storage::db::query_as(
             "SELECT manufacturer,model,firmware,max_channels,device_status,device_reason FROM devices WHERE id=?",
         )
         .bind(ID)
@@ -506,7 +492,7 @@ async fn t02_register_date_info_status_and_catalog_notify() {
             .unwrap()
             .starts_with("SIP/2.0 200")
     );
-    let (name_a, civil_a, bg_a, st_a): (String, String, String, String) = sqlx::query_as(
+    let (name_a, civil_a, bg_a, st_a): (String, String, String, String) = wvp_storage::db::query_as(
         "SELECT name,civil_code,business_group,status FROM channels WHERE device_id=? AND code=?",
     )
     .bind(ID)
@@ -558,7 +544,7 @@ async fn t02_register_date_info_status_and_catalog_notify() {
             .unwrap()
             .starts_with("SIP/2.0 200")
     );
-    let (name_a2, civil_a2, st_a2): (String, String, String) = sqlx::query_as(
+    let (name_a2, civil_a2, st_a2): (String, String, String) = wvp_storage::db::query_as(
         "SELECT name,civil_code,status FROM channels WHERE device_id=? AND code=?",
     )
     .bind(ID)
@@ -590,7 +576,7 @@ async fn t02_register_date_info_status_and_catalog_notify() {
             .unwrap()
             .starts_with("SIP/2.0 200")
     );
-    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+    let remaining: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
         .bind(ID)
         .fetch_one(&db)
         .await
@@ -734,14 +720,11 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
 #[tokio::test]
 async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
-    let db = SqlitePool::connect(&format!("sqlite://{}/t09_sip.db?mode=rwc", dir.path().display()))
+    let db = DbPool::connect(&format!("sqlite://{}/t09_sip.db?mode=rwc", dir.path().display()))
         .await
         .unwrap();
-    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
-        .execute(&db)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO devices(id,name) VALUES(?,?)")
+    db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?)")
         .bind(ID)
         .bind("车载球机")
         .execute(&db)
@@ -804,7 +787,7 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
             .unwrap();
         assert!(res.starts_with("SIP/2.0 200"), "{res}");
     }
-    let alarm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alarms WHERE device_id=?")
+    let alarm_count: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM alarms WHERE device_id=?")
         .bind(ID)
         .fetch_one(&db)
         .await
@@ -821,7 +804,7 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
         .unwrap();
     assert!(pos_res.starts_with("SIP/2.0 200"), "{pos_res}");
     let pos_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM mobile_positions WHERE device_id=?")
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM mobile_positions WHERE device_id=?")
             .bind(ID)
             .fetch_one(&db)
             .await
@@ -831,16 +814,9 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
 
 #[tokio::test]
 async fn sip_digest_qop_auth_registration() {
-    let db = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
-        .execute(&db)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO devices(id,name) VALUES(?,'QOP-IPC')")
+    let db = DbPool::connect_sqlite_memory().await.unwrap();
+    db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,'QOP-IPC')")
         .bind(ID)
         .execute(&db)
         .await
@@ -909,16 +885,9 @@ async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
     use wvp_adapter_gb35114::gb35114::{
         build_device_auth_proof, issue_device_cert, issue_root_ca,
     };
-    let db = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
-        .execute(&db)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO devices(id,name,gb35114_enabled) VALUES(?,'GM-IPC',1)")
+    let db = DbPool::connect_sqlite_memory().await.unwrap();
+    db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
+    wvp_storage::db::query("INSERT INTO devices(id,name,gb35114_enabled) VALUES(?,'GM-IPC',1)")
         .bind(ID)
         .execute(&db)
         .await
@@ -955,7 +924,7 @@ async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
         ("c2", "platform", "34020000002000000001", &srv, &srv_kp.priv_hex, 0i64),
         ("c3", "device", ID, &dev, &dev_kp.priv_hex, 0i64),
     ] {
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO gm_certificates(id,role,device_id,subject,issuer,serial,pub_hex,priv_hex,cert_json,is_ca,not_before,not_after,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(id)
@@ -1115,8 +1084,8 @@ async fn udp_dialog_retransmits_bye_on_packet_loss() {
 async fn hikvision_register_compat_and_default_password_auto_enroll() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}/hik.db?mode=rwc", dir.path().display());
-    let db = SqlitePool::connect(&url).await.unwrap();
-    wvp_storage::init_sqlite_schema(&db).await.unwrap();
+    let db = DbPool::connect(&url).await.unwrap();
+    db.init_schema().await.unwrap();
     let presence = Shared::default();
     let cfg = Config {
         listen: "127.0.0.1:5060".parse().unwrap(),
@@ -1192,7 +1161,7 @@ async fn hikvision_register_compat_and_default_password_auto_enroll() {
 
     // 3. Auto-enrolled into SQLite devices table cleanly
     let saved: Option<(String, String)> =
-        sqlx::query_as("SELECT id,source_type FROM devices WHERE id=?")
+        wvp_storage::db::query_as("SELECT id,source_type FROM devices WHERE id=?")
             .bind(hik_id)
             .fetch_optional(&db)
             .await
@@ -1202,9 +1171,9 @@ async fn hikvision_register_compat_and_default_password_auto_enroll() {
 
 #[tokio::test]
 async fn cleared_credentials_do_not_fall_back_to_registrar_startup_values() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    wvp_storage::init_sqlite_schema(&db).await.unwrap();
-    sqlx::query("INSERT INTO devices(id,name) VALUES(?, 'test')")
+    let db = DbPool::connect("sqlite::memory:").await.unwrap();
+    db.init_schema().await.unwrap();
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?, 'test')")
         .bind(ID)
         .execute(&db)
         .await

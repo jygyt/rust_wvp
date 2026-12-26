@@ -11,7 +11,7 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     path::{Path as FsPath, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -165,8 +165,8 @@ impl Default for S3Config {
     }
 }
 
-async fn load_config(db: &SqlitePool) -> S3Config {
-    let Ok(Some(r)) = sqlx::query(
+async fn load_config(db: &DbPool) -> S3Config {
+    let Ok(Some(r)) = wvp_storage::db::query(
         "SELECT enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days FROM s3_config WHERE id=1",
     )
     .fetch_optional(db)
@@ -361,7 +361,7 @@ fn mask_secret(s: &str) -> String {
 }
 
 pub async fn enqueue_record(
-    db: &SqlitePool,
+    db: &DbPool,
     record_id: &str,
     channel_id: &str,
     file_name: &str,
@@ -380,14 +380,14 @@ pub async fn enqueue_record(
     } else {
         format!("{clean_prefix}/{channel_id}/{record_id}_{safe_name}")
     };
-    let _ = sqlx::query(
+    let _ = wvp_storage::db::query(
         "INSERT INTO s3_upload_jobs(record_id,object_key,status,attempts,next_retry_at,last_error) VALUES(?,?,'pending',0,0,'') ON CONFLICT(record_id) DO NOTHING",
     )
     .bind(record_id)
     .bind(&key)
     .execute(db)
     .await;
-    let _ = sqlx::query(
+    let _ = wvp_storage::db::query(
         "UPDATE cloud_records SET object_key=?,archive_status='pending' WHERE id=?",
     )
     .bind(&key)
@@ -397,7 +397,7 @@ pub async fn enqueue_record(
 }
 
 pub async fn sync_queue_and_cleanup(
-    db: &SqlitePool,
+    db: &DbPool,
     record_root: &FsPath,
     force_now: bool,
 ) -> Value {
@@ -410,7 +410,7 @@ pub async fn sync_queue_and_cleanup(
     };
 
     let now = now_epoch();
-    let jobs = sqlx::query(
+    let jobs = wvp_storage::db::query(
         "SELECT j.record_id,j.object_key,j.attempts,r.file_path FROM s3_upload_jobs j JOIN cloud_records r ON r.id=j.record_id WHERE j.status IN ('pending','failed') AND j.attempts < 5 AND (?1=1 OR j.next_retry_at <= ?2) ORDER BY j.updated ASC LIMIT 50",
     )
     .bind(i64::from(force_now))
@@ -443,14 +443,14 @@ pub async fn sync_queue_and_cleanup(
         match result {
             Ok(()) => {
                 uploaded += 1;
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE s3_upload_jobs SET status='completed',attempts=?,last_error='',updated=CURRENT_TIMESTAMP WHERE record_id=?",
                 )
                 .bind(attempts + 1)
                 .bind(&record_id)
                 .execute(db)
                 .await;
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE cloud_records SET storage_kind='s3',object_key=?,archive_status='archived' WHERE id=?",
                 )
                 .bind(&object_key)
@@ -467,7 +467,7 @@ pub async fn sync_queue_and_cleanup(
                 failed += 1;
                 let next_attempts = attempts + 1;
                 let backoff_secs = 5i64 * (1i64 << next_attempts.min(6));
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE s3_upload_jobs SET status='failed',attempts=?,next_retry_at=?,last_error=?,updated=CURRENT_TIMESTAMP WHERE record_id=?",
                 )
                 .bind(next_attempts)
@@ -476,7 +476,7 @@ pub async fn sync_queue_and_cleanup(
                 .bind(&record_id)
                 .execute(db)
                 .await;
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE cloud_records SET archive_status='failed' WHERE id=?",
                 )
                 .bind(&record_id)
@@ -490,7 +490,7 @@ pub async fn sync_queue_and_cleanup(
     let mut remote_deleted = 0u64;
     if cfg.remote_retention_days > 0 {
         let cutoff = now.saturating_sub(cfg.remote_retention_days * 86_400);
-        let expired = sqlx::query(
+        let expired = wvp_storage::db::query(
             "SELECT id,object_key FROM cloud_records WHERE storage_kind='s3' AND object_key<>'' AND (start_time + duration) < ? LIMIT 100",
         )
         .bind(cutoff)
@@ -501,7 +501,7 @@ pub async fn sync_queue_and_cleanup(
             let id: String = r.get("id");
             let key: String = r.get("object_key");
             if client.delete_object(&key).await.is_ok()
-                && sqlx::query("DELETE FROM cloud_records WHERE id=?")
+                && wvp_storage::db::query("DELETE FROM cloud_records WHERE id=?")
                     .bind(&id)
                     .execute(db)
                     .await
@@ -531,7 +531,7 @@ pub async fn sync_queue_and_cleanup(
 }
 
 pub async fn proxy_get_object(
-    db: &SqlitePool,
+    db: &DbPool,
     object_key: &str,
     range: Option<&str>,
 ) -> Result<(u16, Option<String>, Vec<u8>), Code> {
@@ -638,7 +638,7 @@ pub async fn save_config(
             return Err(Code::BAD_REQUEST);
         }
     }
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO s3_config(id,enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) VALUES(1,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,endpoint=excluded.endpoint,region=excluded.region,bucket=excluded.bucket,access_key=excluded.access_key,secret_key=excluded.secret_key,prefix=excluded.prefix,path_style=excluded.path_style,allow_plain_http=excluded.allow_plain_http,delete_local_after_upload=excluded.delete_local_after_upload,remote_retention_days=excluded.remote_retention_days,updated=CURRENT_TIMESTAMP",
     )
     .bind(i64::from(p.enabled))
@@ -668,7 +668,7 @@ pub async fn save_config(
 
 pub async fn list_jobs(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT j.record_id,j.object_key,j.status,j.attempts,j.next_retry_at,j.last_error,j.updated,r.file_name,r.file_size FROM s3_upload_jobs j LEFT JOIN cloud_records r ON r.id=j.record_id ORDER BY j.updated DESC LIMIT 100",
     )
     .fetch_all(&a.db)

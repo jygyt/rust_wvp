@@ -10,7 +10,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use wvp_sip::gb2022::{
     self, DeviceAlarmConfig, DeviceRecordConfig, DeviceUpgradeRequest, MaskConfig, OsdConfig,
     SmartTrackConfig, SnapShotConfig, VideoEncodeProfile,
@@ -20,8 +19,8 @@ fn next_sn() -> u32 {
     rand::random::<u32>() % 999_999 + 1
 }
 
-async fn resolve_channel(db: &sqlx::SqlitePool, channel_id: &str) -> Result<(String, String), Code> {
-    sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+async fn resolve_channel(db: &wvp_storage::DbPool, channel_id: &str) -> Result<(String, String), Code> {
+    wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
         .bind(channel_id)
         .fetch_optional(db)
         .await
@@ -29,8 +28,8 @@ async fn resolve_channel(db: &sqlx::SqlitePool, channel_id: &str) -> Result<(Str
         .ok_or(Code::NOT_FOUND)
 }
 
-async fn ensure_cfg_row(db: &sqlx::SqlitePool, channel_id: &str) -> Result<(), Code> {
-    sqlx::query("INSERT OR IGNORE INTO channel_gb2022_configs(channel_id) VALUES(?)")
+async fn ensure_cfg_row(db: &wvp_storage::DbPool, channel_id: &str) -> Result<(), Code> {
+    wvp_storage::db::query("INSERT OR IGNORE INTO channel_gb2022_configs(channel_id) VALUES(?)")
         .bind(channel_id)
         .execute(db)
         .await
@@ -44,7 +43,7 @@ pub async fn get_config(
     Path(channel_id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "device:list", &channel_id).await?;
-    let ch_row = sqlx::query(
+    let ch_row = wvp_storage::db::query(
         "SELECT c.channel_id,c.device_id,c.code,c.name,c.ptz_type,c.resolution,c.ext_2022_json,d.gb_version FROM channels c JOIN devices d ON d.id=c.device_id WHERE c.channel_id=?",
     )
     .bind(&channel_id)
@@ -52,7 +51,7 @@ pub async fn get_config(
     .await
     .map_err(internal)?
     .ok_or(Code::NOT_FOUND)?;
-    let cfg_row = sqlx::query(
+    let cfg_row = wvp_storage::db::query(
         "SELECT encode_json,osd_json,mask_json,flip_mode,ptz_pan,ptz_tilt,ptz_zoom,last_snapshot_url,last_snapshot_at,updated FROM channel_gb2022_configs WHERE channel_id=?",
     )
     .bind(&channel_id)
@@ -227,7 +226,7 @@ pub async fn snapshot(
     let xml = gb2022::build_snapshot_xml(&code, sn, &p).ok_or(Code::BAD_REQUEST)?;
     sip::gb2022::send_xml(&a.presence, &dev, &code, sn, &xml).await?;
     ensure_cfg_row(&a.db, &channel_id).await?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE channel_gb2022_configs SET last_snapshot_url=?,last_snapshot_at=CURRENT_TIMESTAMP,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
     )
     .bind(p.upload_url.trim())
@@ -259,7 +258,7 @@ pub async fn save_encode(
     sip::gb2022::send_xml(&a.presence, &dev, &code, sn, &xml).await?;
     ensure_cfg_row(&a.db, &channel_id).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE channel_gb2022_configs SET encode_json=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
     )
     .bind(raw)
@@ -291,7 +290,7 @@ pub async fn save_osd(
     sip::gb2022::send_xml(&a.presence, &dev, &code, sn, &xml).await?;
     ensure_cfg_row(&a.db, &channel_id).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE channel_gb2022_configs SET osd_json=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
     )
     .bind(raw)
@@ -323,7 +322,7 @@ pub async fn save_mask(
     sip::gb2022::send_xml(&a.presence, &dev, &code, sn, &xml).await?;
     ensure_cfg_row(&a.db, &channel_id).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE channel_gb2022_configs SET mask_json=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
     )
     .bind(raw)
@@ -360,7 +359,7 @@ pub async fn save_flip(
     sip::gb2022::send_xml(&a.presence, &dev, &code, sn, &xml).await?;
     ensure_cfg_row(&a.db, &channel_id).await?;
     let norm = p.mode.trim().to_ascii_lowercase();
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE channel_gb2022_configs SET flip_mode=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
     )
     .bind(&norm)
@@ -372,8 +371,8 @@ pub async fn save_flip(
     Ok(Code::ACCEPTED)
 }
 
-async fn ensure_ops_row(db: &sqlx::SqlitePool, device_id: &str) -> Result<(), Code> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+async fn ensure_ops_row(db: &wvp_storage::DbPool, device_id: &str) -> Result<(), Code> {
+    let exists: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
         .bind(device_id)
         .fetch_one(db)
         .await
@@ -381,7 +380,7 @@ async fn ensure_ops_row(db: &sqlx::SqlitePool, device_id: &str) -> Result<(), Co
     if !exists {
         return Err(Code::NOT_FOUND);
     }
-    sqlx::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
+    wvp_storage::db::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
         .bind(device_id)
         .execute(db)
         .await
@@ -396,7 +395,7 @@ pub async fn get_ops(
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "device:list", &device_id).await?;
     ensure_ops_row(&a.db, &device_id).await?;
-    let r = sqlx::query(
+    let r = wvp_storage::db::query(
         "SELECT smart_track_json,sd_cards_json,upgrade_status,upgrade_version,upgrade_progress,upgrade_message,device_record_json,device_alarm_json,updated FROM device_gb2022_ops WHERE device_id=?",
     )
     .bind(&device_id)
@@ -463,7 +462,7 @@ pub async fn smart_track(
     let xml = gb2022::build_smart_track_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
     sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE device_gb2022_ops SET smart_track_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
     )
     .bind(raw)
@@ -515,7 +514,7 @@ pub async fn device_upgrade(
     let sn = next_sn();
     let xml = gb2022::build_device_upgrade_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
     sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE device_gb2022_ops SET upgrade_status='queued',upgrade_version=?,upgrade_progress=0,upgrade_message='已下发升级信令',updated=CURRENT_TIMESTAMP WHERE device_id=?",
     )
     .bind(p.firmware_version.trim())
@@ -547,7 +546,7 @@ pub async fn save_device_record(
         gb2022::build_device_record_config_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
     sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE device_gb2022_ops SET device_record_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
     )
     .bind(raw)
@@ -579,7 +578,7 @@ pub async fn save_device_alarm(
         gb2022::build_device_alarm_config_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
     sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE device_gb2022_ops SET device_alarm_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
     )
     .bind(raw)

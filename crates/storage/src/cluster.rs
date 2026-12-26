@@ -1,8 +1,8 @@
 //! Multi-instance signaling cluster leases with monotonic Fencing Tokens (`lease_epoch`)
 //! and stream generation guards (`stream_gen`) to prevent split-brain writes and stale cleanup.
 
+use crate::{DbPool, db};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLease {
@@ -33,7 +33,7 @@ pub fn parse_stream_generation(stream_id: &str) -> Option<(&str, i64)> {
 /// Monotonically increments `lease_epoch` and `stream_gen` whenever ownership transfers.
 /// Returns `Ok(None)` if a different live instance currently holds the lease.
 pub async fn acquire_device_lease(
-    db: &SqlitePool,
+    db: &DbPool,
     device_id: &str,
     owner_instance: &str,
     owner_addr: &str,
@@ -42,27 +42,27 @@ pub async fn acquire_device_lease(
 ) -> Result<Option<DeviceLease>, sqlx::Error> {
     let expires_at = now_epoch.saturating_add(ttl_secs.max(1));
     let mut tx = db.begin().await?;
-    let cur = sqlx::query(
+    let cur = db::query(
         "SELECT owner_instance,lease_epoch,stream_gen,expires_at FROM device_leases WHERE device_id=?",
     )
     .bind(device_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await?;
 
     let lease = match cur {
         None => {
-            sqlx::query(
+            db::query(
                 "INSERT INTO device_leases(device_id,owner_instance,owner_addr,lease_epoch,stream_gen,expires_at,updated) VALUES(?,?,?,1,1,?,CURRENT_TIMESTAMP)",
             )
             .bind(device_id)
             .bind(owner_instance)
             .bind(owner_addr)
             .bind(expires_at)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
-            sqlx::query("UPDATE devices SET lease_epoch=1 WHERE id=? AND lease_epoch<1")
+            db::query("UPDATE devices SET lease_epoch=1 WHERE id=? AND lease_epoch<1")
                 .bind(device_id)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
             DeviceLease {
                 device_id: device_id.to_owned(),
@@ -79,7 +79,7 @@ pub async fn acquire_device_lease(
             let cur_gen: i64 = row.get("stream_gen");
             let cur_exp: i64 = row.get("expires_at");
             if cur_owner == owner_instance {
-                sqlx::query(
+                db::query(
                     "UPDATE device_leases SET owner_addr=?,expires_at=?,updated=CURRENT_TIMESTAMP WHERE device_id=? AND owner_instance=? AND lease_epoch=?",
                 )
                 .bind(owner_addr)
@@ -87,7 +87,7 @@ pub async fn acquire_device_lease(
                 .bind(device_id)
                 .bind(owner_instance)
                 .bind(cur_epoch)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
                 DeviceLease {
                     device_id: device_id.to_owned(),
@@ -100,7 +100,7 @@ pub async fn acquire_device_lease(
             } else if cur_exp <= now_epoch {
                 let next_epoch = cur_epoch + 1;
                 let next_gen = cur_gen + 1;
-                sqlx::query(
+                db::query(
                     "UPDATE device_leases SET owner_instance=?,owner_addr=?,lease_epoch=?,stream_gen=?,expires_at=?,updated=CURRENT_TIMESTAMP WHERE device_id=? AND lease_epoch=?",
                 )
                 .bind(owner_instance)
@@ -110,13 +110,13 @@ pub async fn acquire_device_lease(
                 .bind(expires_at)
                 .bind(device_id)
                 .bind(cur_epoch)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
-                sqlx::query("UPDATE devices SET lease_epoch=? WHERE id=? AND lease_epoch<?")
+                db::query("UPDATE devices SET lease_epoch=? WHERE id=? AND lease_epoch<?")
                     .bind(next_epoch)
                     .bind(device_id)
                     .bind(next_epoch)
-                    .execute(&mut *tx)
+                    .execute(&mut tx)
                     .await?;
                 DeviceLease {
                     device_id: device_id.to_owned(),
@@ -138,7 +138,7 @@ pub async fn acquire_device_lease(
 /// Transfer ownership immediately (e.g., detected node failure or device reconnect on another node)
 /// while strictly incrementing `lease_epoch` and `stream_gen` to fence out the prior owner.
 pub async fn force_takeover_device_lease(
-    db: &SqlitePool,
+    db: &DbPool,
     device_id: &str,
     new_owner: &str,
     new_addr: &str,
@@ -148,15 +148,15 @@ pub async fn force_takeover_device_lease(
     let expires_at = now_epoch.saturating_add(ttl_secs.max(1));
     let mut tx = db.begin().await?;
     let cur: Option<(i64, i64)> =
-        sqlx::query_as("SELECT lease_epoch,stream_gen FROM device_leases WHERE device_id=?")
+        db::query_as("SELECT lease_epoch,stream_gen FROM device_leases WHERE device_id=?")
             .bind(device_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut tx)
             .await?;
     let (next_epoch, next_gen) = match cur {
         Some((e, g)) => (e + 1, g + 1),
         None => (1, 1),
     };
-    sqlx::query(
+    db::query(
         "INSERT INTO device_leases(device_id,owner_instance,owner_addr,lease_epoch,stream_gen,expires_at,updated) VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(device_id) DO UPDATE SET owner_instance=excluded.owner_instance,owner_addr=excluded.owner_addr,lease_epoch=excluded.lease_epoch,stream_gen=excluded.stream_gen,expires_at=excluded.expires_at,updated=CURRENT_TIMESTAMP",
     )
     .bind(device_id)
@@ -165,13 +165,13 @@ pub async fn force_takeover_device_lease(
     .bind(next_epoch)
     .bind(next_gen)
     .bind(expires_at)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?;
-    sqlx::query("UPDATE devices SET lease_epoch=? WHERE id=? AND lease_epoch<?")
+    db::query("UPDATE devices SET lease_epoch=? WHERE id=? AND lease_epoch<?")
         .bind(next_epoch)
         .bind(device_id)
         .bind(next_epoch)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
     tx.commit().await?;
     Ok(DeviceLease {
@@ -185,11 +185,11 @@ pub async fn force_takeover_device_lease(
 }
 
 pub async fn resolve_device_owner(
-    db: &SqlitePool,
+    db: &DbPool,
     device_id: &str,
     now_epoch: i64,
 ) -> Result<Option<DeviceLease>, sqlx::Error> {
-    let row = sqlx::query(
+    let row = db::query(
         "SELECT device_id,owner_instance,owner_addr,lease_epoch,stream_gen,expires_at FROM device_leases WHERE device_id=? AND expires_at>?",
     )
     .bind(device_id)
@@ -207,10 +207,10 @@ pub async fn resolve_device_owner(
 }
 
 pub async fn list_active_leases(
-    db: &SqlitePool,
+    db: &DbPool,
     now_epoch: i64,
 ) -> Result<Vec<DeviceLease>, sqlx::Error> {
-    let rows = sqlx::query(
+    let rows = db::query(
         "SELECT device_id,owner_instance,owner_addr,lease_epoch,stream_gen,expires_at FROM device_leases WHERE expires_at>? ORDER BY device_id",
     )
     .bind(now_epoch)
@@ -231,13 +231,13 @@ pub async fn list_active_leases(
 
 /// Fenced write: only updates device status when `WHERE id=? AND lease_epoch=?` matches the active epoch.
 pub async fn fenced_update_device_status(
-    db: &SqlitePool,
+    db: &DbPool,
     device_id: &str,
     epoch: i64,
     status: &str,
     reason: &str,
 ) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
+    let res = db::query(
         "UPDATE devices SET device_status=?,device_reason=?,status_updated=CURRENT_TIMESTAMP WHERE id=? AND lease_epoch=?",
     )
     .bind(status)
@@ -251,7 +251,7 @@ pub async fn fenced_update_device_status(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn fenced_upsert_dialog(
-    db: &SqlitePool,
+    db: &DbPool,
     call_id: &str,
     channel_id: &str,
     device_id: &str,
@@ -264,14 +264,14 @@ pub async fn fenced_upsert_dialog(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
     let current_epoch: Option<i64> =
-        sqlx::query_scalar("SELECT lease_epoch FROM device_leases WHERE device_id=?")
+        db::query_scalar("SELECT lease_epoch FROM device_leases WHERE device_id=?")
             .bind(device_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut tx)
             .await?;
     if current_epoch != Some(epoch) {
         return Ok(false);
     }
-    let res = sqlx::query(
+    let res = db::query(
         "INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,lease_epoch,stream_gen,updated) VALUES(?,?,?,?,?,?,?,'','','','','UDP',1,1,?,?,CURRENT_TIMESTAMP) ON CONFLICT(call_id) DO UPDATE SET stream_id=excluded.stream_id,ssrc=excluded.ssrc,rtp_port=excluded.rtp_port,lease_epoch=excluded.lease_epoch,stream_gen=excluded.stream_gen,updated=CURRENT_TIMESTAMP WHERE active_dialogs.lease_epoch<=excluded.lease_epoch AND active_dialogs.stream_gen<=excluded.stream_gen",
     )
     .bind(call_id)
@@ -283,7 +283,7 @@ pub async fn fenced_upsert_dialog(
     .bind(rtp_port)
     .bind(epoch)
     .bind(stream_gen)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await?;
     tx.commit().await?;
     Ok(res.rows_affected() == 1)
@@ -291,12 +291,12 @@ pub async fn fenced_upsert_dialog(
 
 /// Fenced delete: prevents a stale instance's in-flight teardown from removing a newer epoch/generation dialog.
 pub async fn fenced_cleanup_dialog(
-    db: &SqlitePool,
+    db: &DbPool,
     call_id: &str,
     epoch: i64,
     stream_gen: i64,
 ) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
+    let res = db::query(
         "DELETE FROM active_dialogs WHERE call_id=? AND lease_epoch=? AND stream_gen=?",
     )
     .bind(call_id)
@@ -313,13 +313,9 @@ mod tests {
 
     #[tokio::test]
     async fn fencing_token_prevents_split_brain_and_stale_cleanup() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::init_sqlite_schema(&pool).await.unwrap();
-        sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','Cam1')")
+        let pool = DbPool::connect_sqlite_memory().await.unwrap();
+        pool.init_schema().await.unwrap();
+        db::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','Cam1')")
             .execute(&pool)
             .await
             .unwrap();

@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     collections::HashMap,
     path::{Path as FsPath, PathBuf},
@@ -224,7 +224,7 @@ impl CloudRecordPool {
         inner.media_override = Some(media);
     }
 
-    async fn resolve_media(&self, db: &SqlitePool) -> Option<Media> {
+    async fn resolve_media(&self, db: &DbPool) -> Option<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
@@ -239,7 +239,7 @@ impl CloudRecordPool {
 
     pub async fn ingest_mp4(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         live: &crate::live::Pool,
         file: Mp4File<'_>,
     ) -> bool {
@@ -253,7 +253,7 @@ impl CloudRecordPool {
                 .map(|(ch, _)| ch.clone());
         }
         if channel_id.is_none() {
-            channel_id = sqlx::query_scalar::<_, String>(
+            channel_id = wvp_storage::db::query_scalar::<String>(
                 "SELECT channel_id FROM active_dialogs WHERE stream_id=? LIMIT 1",
             )
             .bind(file.stream)
@@ -266,7 +266,7 @@ impl CloudRecordPool {
             return false;
         };
         let id = format!("{:016x}", rand::random::<u64>());
-        let ok = sqlx::query(
+        let ok = wvp_storage::db::query(
             "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,?,'local') ON CONFLICT(stream_id,file_name) DO UPDATE SET file_path=excluded.file_path,file_size=excluded.file_size,duration=excluded.duration",
         )
         .bind(&id)
@@ -281,7 +281,7 @@ impl CloudRecordPool {
         .await
         .is_ok();
         if ok {
-            let actual_id: String = sqlx::query_scalar(
+            let actual_id: String = wvp_storage::db::query_scalar(
                 "SELECT id FROM cloud_records WHERE stream_id=? AND file_name=? LIMIT 1",
             )
             .bind(file.stream)
@@ -296,13 +296,13 @@ impl CloudRecordPool {
         ok
     }
 
-    pub async fn storage_summary(&self, db: &SqlitePool) -> Value {
+    pub async fn storage_summary(&self, db: &DbPool) -> Value {
         let (watermark, last_cleanup) = {
             let inner = self.0.lock().await;
             (inner.watermark_bytes, inner.last_cleanup)
         };
-        let row = sqlx::query(
-            "SELECT COALESCE(SUM(file_size),0) AS total, COUNT(*) AS cnt FROM cloud_records WHERE storage_kind='local'",
+        let row = wvp_storage::db::query(
+            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) AS total, COUNT(*) AS cnt FROM cloud_records WHERE storage_kind='local'",
         )
         .fetch_one(db)
         .await;
@@ -331,7 +331,7 @@ impl CloudRecordPool {
 
     pub async fn reconcile_and_cleanup(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         live: &crate::live::Pool,
     ) -> Value {
         let (tz_offset_min, zlm_prefix) = {
@@ -342,7 +342,7 @@ impl CloudRecordPool {
         let now = now_epoch();
         let media = self.resolve_media(db).await;
 
-        let plans = sqlx::query(
+        let plans = wvp_storage::db::query(
             "SELECT channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes FROM record_plans",
         )
         .fetch_all(db)
@@ -368,7 +368,7 @@ impl CloudRecordPool {
                 {
                     if m.start_record(&stream, 600).await {
                         self.0.lock().await.active.insert(ch.clone(), (stream, profile));
-                        let _ = sqlx::query(
+                        let _ = wvp_storage::db::query(
                             "UPDATE record_plans SET recording=1,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                         )
                         .bind(&ch)
@@ -385,7 +385,7 @@ impl CloudRecordPool {
                 }
                 live.unpin_source(&ch, prof, &pin_reason(&ch)).await;
                 self.0.lock().await.active.remove(&ch);
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE record_plans SET recording=0,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                 )
                 .bind(&ch)
@@ -408,7 +408,7 @@ impl CloudRecordPool {
             let max_bytes = row.get::<i64, _>("max_bytes").max(0);
             let cutoff = now.saturating_sub(retention_days * 86_400);
 
-            if let Ok(expired) = sqlx::query(
+            if let Ok(expired) = wvp_storage::db::query(
                 "SELECT id,file_path FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND (start_time + duration) < ?",
             )
             .bind(&ch)
@@ -422,7 +422,7 @@ impl CloudRecordPool {
             }
 
             if max_bytes > 0
-                && let Ok(all_ch) = sqlx::query(
+                && let Ok(all_ch) = wvp_storage::db::query(
                     "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' ORDER BY start_time ASC",
                 )
                 .bind(&ch)
@@ -448,7 +448,7 @@ impl CloudRecordPool {
             if let Some(safe) = resolve_record_path(&root, &fpath, zlm_prefix.as_deref()) {
                 let _ = tokio::fs::remove_file(safe).await;
             }
-            if sqlx::query("DELETE FROM cloud_records WHERE id=?")
+            if wvp_storage::db::query("DELETE FROM cloud_records WHERE id=?")
                 .bind(&id)
                 .execute(db)
                 .await
@@ -459,8 +459,8 @@ impl CloudRecordPool {
         }
 
         // Step 3: Global watermark eviction down to 85% target if still above high watermark.
-        let mut total_bytes: u64 = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(SUM(file_size),0) FROM cloud_records WHERE storage_kind='local'",
+        let mut total_bytes: u64 = wvp_storage::db::query_scalar::<i64>(
+            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM cloud_records WHERE storage_kind='local'",
         )
         .fetch_one(db)
         .await
@@ -469,7 +469,7 @@ impl CloudRecordPool {
         let high_watermark_hit = watermark > 0 && total_bytes >= watermark;
         if high_watermark_hit {
             let target = (watermark as f64 * 0.85) as u64;
-            if let Ok(oldest) = sqlx::query(
+            if let Ok(oldest) = wvp_storage::db::query(
                 "SELECT id,file_path,file_size FROM cloud_records WHERE storage_kind='local' ORDER BY start_time ASC LIMIT 200",
             )
             .fetch_all(db)
@@ -485,7 +485,7 @@ impl CloudRecordPool {
                     if let Some(safe) = path_within(&root, FsPath::new(&fpath)) {
                         let _ = tokio::fs::remove_file(safe).await;
                     }
-                    if sqlx::query("DELETE FROM cloud_records WHERE id=?")
+                    if wvp_storage::db::query("DELETE FROM cloud_records WHERE id=?")
                         .bind(&id)
                         .execute(db)
                         .await
@@ -525,7 +525,7 @@ pub async fn list_plans(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) =
         auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT p.channel_id,c.name AS channel_name,p.enabled,p.profile,p.window_start,p.window_end,p.retention_days,p.max_bytes,p.recording,p.updated FROM record_plans p LEFT JOIN channels c ON c.channel_id=p.channel_id ORDER BY p.channel_id",
     )
     .fetch_all(&a.db)
@@ -592,7 +592,7 @@ pub async fn save_plan(
         return Err(Code::BAD_REQUEST);
     }
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
             .bind(&channel_id)
             .fetch_one(&a.db)
             .await
@@ -600,7 +600,7 @@ pub async fn save_plan(
     if !exists {
         return Err(Code::NOT_FOUND);
     }
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO record_plans(channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes) VALUES(?,?,?,?,?,?,?) ON CONFLICT(channel_id) DO UPDATE SET enabled=excluded.enabled,profile=excluded.profile,window_start=excluded.window_start,window_end=excluded.window_end,retention_days=excluded.retention_days,max_bytes=excluded.max_bytes,updated=CURRENT_TIMESTAMP",
     )
     .bind(&channel_id)
@@ -657,7 +657,7 @@ pub async fn list_records(
     {
         return Err(Code::FORBIDDEN);
     }
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300",
     )
     .bind(q.channel_id.as_deref())
@@ -707,7 +707,7 @@ pub async fn serve_file(
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response<Body>, Code> {
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
         "SELECT channel_id,file_name,file_path,storage_kind,object_key FROM cloud_records WHERE id=?",
     )
     .bind(&id)

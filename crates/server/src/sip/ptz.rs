@@ -6,7 +6,6 @@ use axum::{
     http::HeaderMap,
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 
 #[derive(Deserialize)]
 pub struct Control {
@@ -82,8 +81,8 @@ async fn send_ptz_cmd(state: &Shared, device: &str, channel: &str, command: &str
     );
     send_xml(state, device, channel, sn, &body).await
 }
-async fn resolve_channel(db: &SqlitePool, channel_id: &str) -> Result<(String, String), Code> {
-    sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+async fn resolve_channel(db: &DbPool, channel_id: &str) -> Result<(String, String), Code> {
+    wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
         .bind(channel_id)
         .fetch_optional(db)
         .await
@@ -153,7 +152,7 @@ pub async fn control(
     authorize(&a, &h, "live:play", &id).await?;
     let command = encode(&p.direction, p.speed).ok_or(Code::BAD_REQUEST)?;
     let (device, channel): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+        wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -193,7 +192,7 @@ impl Registrar {
             return None;
         }
         let target_code = xml_field(root, "DeviceID")?;
-        let channel_id: Option<String> = sqlx::query_scalar(
+        let channel_id: Option<String> = wvp_storage::db::query_scalar(
             "SELECT channel_id FROM channels WHERE device_id=? AND code=? LIMIT 1",
         )
         .bind(device_id)
@@ -206,7 +205,7 @@ impl Registrar {
             Some(c) => c,
             None => {
                 // Fallback when device replies with device_id instead of channel code on single-channel IPC.
-                sqlx::query_scalar::<_, String>(
+                wvp_storage::db::query_scalar::<String>(
                     "SELECT channel_id FROM channels WHERE device_id=? ORDER BY code LIMIT 1",
                 )
                 .bind(device_id)
@@ -237,22 +236,22 @@ impl Registrar {
         let Ok(mut tx) = self.db.begin().await else {
             return Some("500 Server Internal Error");
         };
-        if sqlx::query("DELETE FROM channel_presets WHERE channel_id=?")
+        if wvp_storage::db::query("DELETE FROM channel_presets WHERE channel_id=?")
             .bind(&channel_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .is_err()
         {
             return Some("500 Server Internal Error");
         }
         for (pid, name) in parsed {
-            if sqlx::query(
+            if wvp_storage::db::query(
                 "INSERT INTO channel_presets(channel_id,preset_id,name) VALUES(?,?,?) ON CONFLICT(channel_id,preset_id) DO UPDATE SET name=excluded.name,updated=CURRENT_TIMESTAMP",
             )
             .bind(&channel_id)
             .bind(i64::from(pid))
             .bind(name)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .is_err()
             {
@@ -273,7 +272,7 @@ pub async fn list_presets(
 ) -> Result<Json<Value>, Code> {
     authorize(&a, &h, "ptz:control", &id).await?;
     let _ = resolve_channel(&a.db, &id).await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT preset_id,name,updated FROM channel_presets WHERE channel_id=? ORDER BY preset_id ASC",
     )
     .bind(&id)
@@ -333,7 +332,7 @@ pub async fn preset_action(
         if !(1..=64).contains(&name.chars().count()) {
             return Err(Code::BAD_REQUEST);
         }
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO channel_presets(channel_id,preset_id,name) VALUES(?,?,?) ON CONFLICT(channel_id,preset_id) DO UPDATE SET name=excluded.name,updated=CURRENT_TIMESTAMP",
         )
         .bind(&id)
@@ -362,7 +361,7 @@ pub async fn preset_action(
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(64).collect::<String>())
             .unwrap_or_else(|| format!("预置位 {}", p.preset_id));
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO channel_presets(channel_id,preset_id,name) VALUES(?,?,?) ON CONFLICT(channel_id,preset_id) DO UPDATE SET name=excluded.name,updated=CURRENT_TIMESTAMP",
         )
         .bind(&id)
@@ -372,7 +371,7 @@ pub async fn preset_action(
         .await
         .map_err(internal)?;
     } else if p.action == "delete" {
-        sqlx::query("DELETE FROM channel_presets WHERE channel_id=? AND preset_id=?")
+        wvp_storage::db::query("DELETE FROM channel_presets WHERE channel_id=? AND preset_id=?")
             .bind(&id)
             .bind(i64::from(p.preset_id))
             .execute(&a.db)

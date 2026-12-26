@@ -8,10 +8,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 
 pub(crate) async fn record_ops_task(
-    db: &SqlitePool,
+    db: &DbPool,
     kind: &str,
     title: &str,
     actor: &str,
@@ -29,7 +29,7 @@ pub(crate) async fn record_ops_task(
         "partial"
     };
     let detail_json = serde_json::to_string(details).unwrap_or_else(|_| "[]".into());
-    let _ = sqlx::query(
+    let _ = wvp_storage::db::query(
         "INSERT INTO ops_tasks(id,kind,title,actor,status,total,succeeded,failed,detail_json,finished_at) VALUES(?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",
     )
     .bind(&id)
@@ -52,15 +52,15 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
     let (all_ch, allowed_ch) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
 
     let ops_rows = if is_mgr {
-        sqlx::query(
-            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks ORDER BY rowid DESC LIMIT 100",
+        wvp_storage::db::query(
+            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks ORDER BY created DESC, id DESC LIMIT 100",
         )
         .fetch_all(&a.db)
         .await
         .map_err(internal)?
     } else {
-        sqlx::query(
-            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks WHERE actor=? ORDER BY rowid DESC LIMIT 100",
+        wvp_storage::db::query(
+            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks WHERE actor=? ORDER BY created DESC, id DESC LIMIT 100",
         )
         .bind(&user)
         .fetch_all(&a.db)
@@ -88,8 +88,8 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         })
         .collect();
 
-    let dl_rows = sqlx::query(
-        "SELECT d.id,d.channel_id,COALESCE(c.name,d.channel_id) AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.rowid DESC LIMIT 50",
+    let dl_rows = wvp_storage::db::query(
+        "SELECT d.id,d.channel_id,COALESCE(c.name,d.channel_id) AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC LIMIT 50",
     )
     .fetch_all(&a.db)
     .await
@@ -120,7 +120,7 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         .collect();
 
     let s3_rows = if is_mgr {
-        sqlx::query(
+        wvp_storage::db::query(
             "SELECT j.record_id,j.object_key,j.status,j.attempts,j.last_error,j.updated,COALESCE(c.file_name,'') AS file_name FROM s3_upload_jobs j LEFT JOIN cloud_records c ON c.id=j.record_id ORDER BY j.updated DESC LIMIT 50",
         )
         .fetch_all(&a.db)
@@ -354,13 +354,13 @@ pub async fn multi_cloud_timeline(
             continue;
         }
         let ch_name: String =
-            sqlx::query_scalar("SELECT name FROM channels WHERE channel_id=?")
+            wvp_storage::db::query_scalar("SELECT name FROM channels WHERE channel_id=?")
                 .bind(&ch_id)
                 .fetch_optional(&a.db)
                 .await
                 .map_err(internal)?
                 .unwrap_or_else(|| ch_id.clone());
-        let rows = sqlx::query(
+        let rows = wvp_storage::db::query(
             "SELECT id,file_name,file_size,start_time,duration,storage_kind FROM cloud_records WHERE channel_id=? AND (start_time + duration) >= ? AND start_time <= ? ORDER BY start_time ASC LIMIT 500",
         )
         .bind(&ch_id)

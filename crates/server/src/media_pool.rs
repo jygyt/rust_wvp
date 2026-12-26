@@ -12,7 +12,7 @@ use axum::{
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     net::Ipv4Addr,
     path::Path as FsPath,
@@ -141,7 +141,7 @@ pub struct ResolvedRoute {
     pub cascade_ip: String,
 }
 
-fn map_node(r: sqlx::sqlite::SqliteRow) -> NodeRow {
+fn map_node(r: wvp_storage::DbRow) -> NodeRow {
     NodeRow {
         id: r.get("id"),
         name: r.get("name"),
@@ -174,14 +174,14 @@ fn map_node(r: sqlx::sqlite::SqliteRow) -> NodeRow {
     }
 }
 
-pub(crate) async fn load_all_nodes(db: &SqlitePool) -> Result<Vec<NodeRow>, sqlx::Error> {
-    let rows = sqlx::query("SELECT * FROM media_nodes ORDER BY created ASC, rowid ASC")
+pub(crate) async fn load_all_nodes(db: &DbPool) -> Result<Vec<NodeRow>, sqlx::Error> {
+    let rows = wvp_storage::db::query("SELECT * FROM media_nodes ORDER BY created ASC, id ASC")
         .fetch_all(db)
         .await?;
     Ok(rows.into_iter().map(map_node).collect())
 }
 
-pub(crate) async fn default_media(db: &SqlitePool) -> Option<Media> {
+pub(crate) async fn default_media(db: &DbPool) -> Option<Media> {
     let nodes = load_all_nodes(db).await.ok()?;
     let picked = nodes
         .iter()
@@ -190,16 +190,16 @@ pub(crate) async fn default_media(db: &SqlitePool) -> Option<Media> {
     build_base_media(picked)
 }
 
-async fn load_node(db: &SqlitePool, id: &str) -> Result<Option<NodeRow>, sqlx::Error> {
-    let row = sqlx::query("SELECT * FROM media_nodes WHERE id=?")
+async fn load_node(db: &DbPool, id: &str) -> Result<Option<NodeRow>, sqlx::Error> {
+    let row = wvp_storage::db::query("SELECT * FROM media_nodes WHERE id=?")
         .bind(id)
         .fetch_optional(db)
         .await?;
     Ok(row.map(map_node))
 }
 
-pub(crate) async fn load_routes(db: &SqlitePool, node_id: &str) -> Vec<RouteRow> {
-    sqlx::query(
+pub(crate) async fn load_routes(db: &DbPool, node_id: &str) -> Vec<RouteRow> {
+    wvp_storage::db::query(
         "SELECT zone,sdp_ip,play_base_url,webrtc_ice_ip,cascade_ip FROM network_routes WHERE node_id=? ORDER BY zone",
     )
     .bind(node_id)
@@ -274,13 +274,13 @@ fn resolve_for_node(node: &NodeRow, routes: &[RouteRow], zone: &str) -> Option<R
 }
 
 async fn cleanup_node_orphans(
-    db: &SqlitePool,
+    db: &DbPool,
     presence: &sip::Shared,
     live: &crate::live::Pool,
     node_id: &str,
 ) -> usize {
     let evicted = live.evict_node(node_id).await;
-    if let Ok(rows) = sqlx::query(
+    if let Ok(rows) = wvp_storage::db::query(
         "SELECT call_id,device_id,channel_code,from_header,to_header,remote_target,peer_addr,transport,cseq,established FROM active_dialogs WHERE zlm_node=?",
     )
     .bind(node_id)
@@ -303,7 +303,7 @@ async fn cleanup_node_orphans(
                     cseq: row.get::<i64, _>("cseq").max(2) as u32,
                 };
                 if sip::Dialog::recover_bye(presence, &snap).await {
-                    let _ = sqlx::query("UPDATE active_dialogs SET established=0,updated=CURRENT_TIMESTAMP WHERE call_id=?")
+                    let _ = wvp_storage::db::query("UPDATE active_dialogs SET established=0,updated=CURRENT_TIMESTAMP WHERE call_id=?")
                         .bind(&call_id)
                         .execute(db)
                         .await;
@@ -316,8 +316,8 @@ async fn cleanup_node_orphans(
 }
 
 impl MediaPool {
-    pub async fn migrate_legacy_file(&self, db: &SqlitePool, path: &FsPath) -> bool {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_nodes")
+    pub async fn migrate_legacy_file(&self, db: &DbPool, path: &FsPath) -> bool {
+        let count: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM media_nodes")
             .fetch_one(db)
             .await
             .unwrap_or(1);
@@ -339,7 +339,7 @@ impl MediaPool {
             RtpMode::TcpPassive => "tcp_passive",
             RtpMode::TcpActive => "tcp_active",
         };
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT OR IGNORE INTO media_nodes(id,name,url,secret,allow_plain_http,rtp_ip,rtp_mode,strict_ssrc,enabled,status) VALUES('default-zlm','默认媒体节点',?,?,?,?,?,?,1,'unknown')",
         )
         .bind(&cfg.url)
@@ -353,8 +353,8 @@ impl MediaPool {
         .is_ok_and(|r| r.rows_affected() > 0)
     }
 
-    pub async fn is_registered_hook_node(&self, db: &SqlitePool, actual: &str) -> bool {
-        sqlx::query_scalar::<_, bool>(
+    pub async fn is_registered_hook_node(&self, db: &DbPool, actual: &str) -> bool {
+        wvp_storage::db::query_scalar::<bool>(
             "SELECT EXISTS(SELECT 1 FROM media_nodes WHERE enabled=1 AND (id=?1 OR zlm_node_id=?1))",
         )
         .bind(actual)
@@ -363,7 +363,7 @@ impl MediaPool {
         .unwrap_or(false)
     }
 
-    pub async fn summary(&self, db: &SqlitePool) -> Value {
+    pub async fn summary(&self, db: &DbPool) -> Value {
         let nodes = load_all_nodes(db).await.unwrap_or_default();
         let mut online = 0usize;
         let mut offline = 0usize;
@@ -399,7 +399,7 @@ impl MediaPool {
 
     pub async fn probe_one(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         presence: &sip::Shared,
         live: &crate::live::Pool,
         node_id: &str,
@@ -409,14 +409,14 @@ impl MediaPool {
             .map_err(internal)?
             .ok_or(Code::NOT_FOUND)?;
         if !node.enabled {
-            let _ = sqlx::query("UPDATE media_nodes SET status='disabled',updated=CURRENT_TIMESTAMP WHERE id=?")
+            let _ = wvp_storage::db::query("UPDATE media_nodes SET status='disabled',updated=CURRENT_TIMESTAMP WHERE id=?")
                 .bind(&node.id)
                 .execute(db)
                 .await;
             return Ok(("disabled".into(), 0));
         }
         let Some(media) = build_base_media(&node) else {
-            let _ = sqlx::query(
+            let _ = wvp_storage::db::query(
                 "UPDATE media_nodes SET status='offline',last_error='节点地址或密钥配置无效',updated=CURRENT_TIMESTAMP WHERE id=?",
             )
             .bind(&node.id)
@@ -427,7 +427,7 @@ impl MediaPool {
         };
 
         let Some(cfg) = media.get_server_config().await else {
-            let _ = sqlx::query(
+            let _ = wvp_storage::db::query(
                 "UPDATE media_nodes SET status='offline',active_streams=0,bandwidth_kbps=0,rtp_ports_used=0,last_error='健康探测失败或鉴权拒绝',updated=CURRENT_TIMESTAMP WHERE id=?",
             )
             .bind(&node.id)
@@ -462,7 +462,7 @@ impl MediaPool {
         } else {
             "online"
         };
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE media_nodes SET status=?,zlm_node_id=?,active_streams=?,bandwidth_kbps=?,rtp_ports_used=?,last_error='',last_seen=?,updated=CURRENT_TIMESTAMP WHERE id=?",
         )
         .bind(status)
@@ -475,12 +475,14 @@ impl MediaPool {
         .execute(db)
         .await;
         // Bound recovery work per probe and never close a live source.
-        let stale = sqlx::query_as::<_, (String, String)>(
+        let cutoff = wvp_storage::db::format_utc_datetime(now_epoch().saturating_sub(30));
+        let stale = wvp_storage::db::query_as::<(String, String)>(
             "SELECT call_id,stream_id FROM active_dialogs WHERE zlm_node=? AND established=0
-             AND session_kind='live' AND updated < datetime('now','-30 seconds')
+             AND session_kind='live' AND updated < ?
              ORDER BY updated LIMIT 4",
         )
         .bind(&node.id)
+        .bind(&cutoff)
         .fetch_all(db)
         .await
         .unwrap_or_default();
@@ -489,10 +491,10 @@ impl MediaPool {
                 continue;
             }
             if media.close(&stream).await {
-                let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=? AND zlm_node=? AND established=0")
+                let _ = wvp_storage::db::query("DELETE FROM active_dialogs WHERE call_id=? AND zlm_node=? AND established=0")
                     .bind(id).bind(&node.id).execute(db).await;
             } else {
-                let _ = sqlx::query("UPDATE active_dialogs SET updated=CURRENT_TIMESTAMP WHERE call_id=? AND established=0")
+                let _ = wvp_storage::db::query("UPDATE active_dialogs SET updated=CURRENT_TIMESTAMP WHERE call_id=? AND established=0")
                     .bind(id).execute(db).await;
             }
         }
@@ -501,7 +503,7 @@ impl MediaPool {
 
     pub async fn probe_all(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         presence: &sip::Shared,
         live: &crate::live::Pool,
     ) -> Value {
@@ -534,7 +536,7 @@ impl MediaPool {
 
     async fn select_route(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         live: &crate::live::Pool,
         zone: &str,
         preferred_node: Option<&str>,
@@ -590,13 +592,13 @@ impl MediaPool {
 
     pub async fn select_media(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         live: &crate::live::Pool,
         zone: &str,
         rtp_mode_override: Option<RtpMode>,
         strict_ssrc_override: Option<bool>,
     ) -> Option<Media> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_nodes")
+        let count: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM media_nodes")
             .fetch_one(db)
             .await
             .ok()?;
@@ -618,7 +620,7 @@ impl MediaPool {
         )
     }
 
-    pub async fn media_by_id(&self, db: &SqlitePool, node_id: &str) -> Option<Media> {
+    pub async fn media_by_id(&self, db: &DbPool, node_id: &str) -> Option<Media> {
         let node = load_node(db, node_id).await.ok().flatten()?;
         let base = build_base_media(&node)?;
         let routes = load_routes(db, &node.id).await;
@@ -776,18 +778,18 @@ fn validate_routes(routes: &[RouteInput]) -> Result<(), Code> {
 }
 
 async fn save_routes_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut wvp_storage::DbTx<'_>,
     node_id: &str,
     routes: &[RouteInput],
 ) -> Result<(), Code> {
-    sqlx::query("DELETE FROM network_routes WHERE node_id=?")
+    wvp_storage::db::query("DELETE FROM network_routes WHERE node_id=?")
         .bind(node_id)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
     for r in routes {
         let rid = format!("{:016x}", rand::random::<u64>());
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO network_routes(id,node_id,zone,sdp_ip,play_base_url,webrtc_ice_ip,cascade_ip) VALUES(?,?,?,?,?,?,?) ON CONFLICT(node_id,zone) DO UPDATE SET sdp_ip=excluded.sdp_ip,play_base_url=excluded.play_base_url,webrtc_ice_ip=excluded.webrtc_ice_ip,cascade_ip=excluded.cascade_ip",
         )
         .bind(rid)
@@ -797,7 +799,7 @@ async fn save_routes_tx(
         .bind(r.play_base_url.trim())
         .bind(r.webrtc_ice_ip.trim())
         .bind(r.cascade_ip.trim())
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
     }
@@ -841,7 +843,7 @@ pub async fn create_node(
     validate_routes(&p.routes)?;
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    let ins = sqlx::query(
+    let ins = wvp_storage::db::query(
         "INSERT INTO media_nodes(id,name,url,secret,allow_plain_http,rtp_ip,rtp_mode,strict_ssrc,rtp_port_min,rtp_port_max,max_streams,weight,network_zone,play_domain,webrtc_ice_ip,hook_base_url,enabled,auto_config,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
     )
     .bind(&id)
@@ -863,7 +865,7 @@ pub async fn create_node(
     .bind(i64::from(p.enabled))
     .bind(i64::from(p.auto_config))
     .bind(if p.enabled { "unknown" } else { "disabled" })
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     if ins.rows_affected() == 0 {
@@ -1024,7 +1026,7 @@ pub async fn update_node(
     };
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE media_nodes SET name=?,url=?,secret=?,allow_plain_http=?,rtp_ip=?,rtp_mode=?,strict_ssrc=?,rtp_port_min=?,rtp_port_max=?,max_streams=?,weight=?,network_zone=?,play_domain=?,webrtc_ice_ip=?,hook_base_url=?,enabled=?,auto_config=?,status=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&name)
@@ -1046,7 +1048,7 @@ pub async fn update_node(
     .bind(i64::from(auto_config))
     .bind(next_status)
     .bind(&id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     if let Some(ref routes) = p.routes {
@@ -1075,7 +1077,7 @@ pub async fn delete_node(
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
     let _ = cleanup_node_orphans(&a.db, &a.presence, &a.live, &id).await;
-    let res = sqlx::query("DELETE FROM media_nodes WHERE id=?")
+    let res = wvp_storage::db::query("DELETE FROM media_nodes WHERE id=?")
         .bind(&id)
         .execute(&a.db)
         .await

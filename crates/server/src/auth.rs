@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -209,7 +209,7 @@ async fn verify_password(password: String, saved: String) -> Result<bool, Code> 
 }
 
 async fn verify_and_upgrade_password(
-    db: &SqlitePool,
+    db: &DbPool,
     username: &str,
     password: String,
     saved: String,
@@ -217,7 +217,7 @@ async fn verify_and_upgrade_password(
     let needs_upgrade = verify_password(password.clone(), saved).await?;
     if needs_upgrade {
         let new_hash = hash_password_unchecked_len(password).await?;
-        let _ = sqlx::query("UPDATE users SET hash=? WHERE username=?")
+        let _ = wvp_storage::db::query("UPDATE users SET hash=? WHERE username=?")
             .bind(&new_hash)
             .bind(username)
             .execute(db)
@@ -229,7 +229,7 @@ async fn verify_and_upgrade_password(
 
 pub async fn sync_all_permissions(a: &App) -> Result<(), sqlx::Error> {
     let users: Vec<String> =
-        sqlx::query_scalar("SELECT username FROM users WHERE disabled=0")
+        wvp_storage::db::query_scalar("SELECT username FROM users WHERE disabled=0")
             .fetch_all(&a.db)
             .await?;
     for user in users {
@@ -243,8 +243,8 @@ pub async fn sync_all_permissions(a: &App) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-pub async fn user_actions(db: &SqlitePool, username: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+pub async fn user_actions(db: &DbPool, username: &str) -> Result<Vec<String>, sqlx::Error> {
+    wvp_storage::db::query_scalar(
         "SELECT DISTINCT rp.action FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role JOIN users u ON u.username=ur.username WHERE u.username=? AND u.disabled=0 ORDER BY rp.action",
     )
     .bind(username)
@@ -252,19 +252,19 @@ pub async fn user_actions(db: &SqlitePool, username: &str) -> Result<Vec<String>
     .await
 }
 
-pub async fn user_roles(db: &SqlitePool, username: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT role FROM user_roles WHERE username=? ORDER BY role")
+pub async fn user_roles(db: &DbPool, username: &str) -> Result<Vec<String>, sqlx::Error> {
+    wvp_storage::db::query_scalar("SELECT role FROM user_roles WHERE username=? ORDER BY role")
         .bind(username)
         .fetch_all(db)
         .await
 }
 
 pub async fn allowed_channels_for_action(
-    db: &SqlitePool,
+    db: &DbPool,
     username: &str,
     action: &str,
 ) -> Result<(bool, HashSet<String>), Code> {
-    let all: bool = sqlx::query_scalar(
+    let all: bool = wvp_storage::db::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rp.action=? AND rs.scope='*')",
     )
     .bind(username)
@@ -275,7 +275,7 @@ pub async fn allowed_channels_for_action(
     if all {
         return Ok((true, HashSet::new()));
     }
-    let ids: Vec<String> = sqlx::query_scalar(
+    let ids: Vec<String> = wvp_storage::db::query_scalar(
         "SELECT c.channel_id FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rp.action=? AND rs.scope IN (c.channel_id, c.device_id, 'device:' || c.device_id))",
     )
     .bind(username)
@@ -293,15 +293,39 @@ async fn sync_and_reconcile_user(a: &App, username: &str) -> Result<(), Code> {
         .set_permissions(username, actions.clone())
         .await
         .map_err(internal)?;
-    if !actions.iter().any(|x| x == "live:play") {
+    let has_play = actions.iter().any(|x| x == "live:play");
+    let has_ptz = actions.iter().any(|x| x == "ptz:control");
+    if !has_play {
         a.live.revoke_account(username).await;
+        a.record.revoke_account(username).await;
+        a.talk.revoke_account(&a.presence, username).await;
     } else {
-        let (allow_all, channels) =
+        let (allow_all_play, play_channels) =
             allowed_channels_for_action(&a.db, username, "live:play").await?;
         a.live
-            .reconcile_account(username, allow_all, &channels)
+            .reconcile_account(username, allow_all_play, &play_channels)
             .await;
+        a.record
+            .reconcile_account(username, allow_all_play, &play_channels)
+            .await;
+        if !has_ptz {
+            a.talk.revoke_account(&a.presence, username).await;
+        } else {
+            let (allow_all_ptz, ptz_channels) =
+                allowed_channels_for_action(&a.db, username, "ptz:control").await?;
+            a.talk
+                .reconcile_account(
+                    &a.presence,
+                    username,
+                    allow_all_play,
+                    &play_channels,
+                    allow_all_ptz,
+                    &ptz_channels,
+                )
+                .await;
+        }
     }
+    a.events.notify_auth_changed(username);
     Ok(())
 }
 
@@ -317,7 +341,7 @@ pub async fn account_with_token(
         .map_err(|_| Code::UNAUTHORIZED)?;
     let username = info.login_id.to_string();
     let active: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND disabled=0)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND disabled=0)")
             .bind(&username)
             .fetch_one(&a.db)
             .await
@@ -349,7 +373,7 @@ pub async fn has_any_role_with_action_with_token(
     if !allowed.iter().any(|v| v == action) {
         return Err(Code::FORBIDDEN);
     }
-    let has: bool = sqlx::query_scalar(
+    let has: bool = wvp_storage::db::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rp.action=?)",
     )
     .bind(&user)
@@ -390,7 +414,7 @@ pub async fn authorize_with_token(
         return Err(Code::FORBIDDEN);
     }
     let granted: bool = if scope == "*" {
-        sqlx::query_scalar(
+        wvp_storage::db::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rp.action=? AND rs.scope='*')",
         )
         .bind(&user)
@@ -400,12 +424,12 @@ pub async fn authorize_with_token(
         .map_err(internal)?
     } else {
         let parent_dev: Option<String> =
-            sqlx::query_scalar("SELECT device_id FROM channels WHERE channel_id=?")
+            wvp_storage::db::query_scalar("SELECT device_id FROM channels WHERE channel_id=?")
                 .bind(scope)
                 .fetch_optional(&a.db)
                 .await
                 .map_err(internal)?;
-        sqlx::query_scalar(
+        wvp_storage::db::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=?1 AND rp.action=?2 AND (rs.scope IN ('*', ?3, 'device:' || ?3) OR (?4 IS NOT NULL AND rs.scope IN (?4, 'device:' || ?4))))",
         )
         .bind(&user)
@@ -439,7 +463,7 @@ pub async fn login_issue_token(
     }
     a.login_limiter.check(username).await?;
     let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
+        wvp_storage::db::query_as("SELECT hash,disabled FROM users WHERE username=?")
             .bind(username)
             .fetch_optional(&a.db)
             .await
@@ -471,7 +495,7 @@ pub async fn login_issue_token(
 }
 
 pub async fn me(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    let setup: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM users)")
+    let setup: bool = wvp_storage::db::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM users)")
         .fetch_one(&a.db)
         .await
         .map_err(internal)?;
@@ -517,7 +541,7 @@ pub async fn login(
     if !valid_username(&username) {
         return Err(Code::BAD_REQUEST);
     }
-    let has_any: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
+    let has_any: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
         .fetch_one(&a.db)
         .await
         .map_err(internal)?;
@@ -530,44 +554,44 @@ pub async fn login(
         }
         let hash = hash_password(p.password).await?;
         let mut tx = a.db.begin().await.map_err(internal)?;
-        sqlx::query("INSERT INTO users(username,hash,disabled) VALUES('admin',?,0)")
+        wvp_storage::db::query("INSERT INTO users(username,hash,disabled) VALUES('admin',?,0)")
             .bind(&hash)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|_| Code::CONFLICT)?;
-        sqlx::query("INSERT OR IGNORE INTO admins VALUES(1,?)")
+        wvp_storage::db::query("INSERT OR IGNORE INTO admins VALUES(1,?)")
             .bind(&hash)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT OR IGNORE INTO roles(name,description) VALUES('administrator','内置系统管理员')",
         )
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-        sqlx::query("INSERT OR IGNORE INTO user_roles(username,role) VALUES('admin','administrator')")
-            .execute(&mut *tx)
+        wvp_storage::db::query("INSERT OR IGNORE INTO user_roles(username,role) VALUES('admin','administrator')")
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
         for action in ACTIONS {
-            sqlx::query("INSERT OR IGNORE INTO role_permissions(role,action) VALUES('administrator',?)")
+            wvp_storage::db::query("INSERT OR IGNORE INTO role_permissions(role,action) VALUES('administrator',?)")
                 .bind(action)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(internal)?;
         }
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT OR IGNORE INTO role_channel_scopes(role,scope) VALUES('administrator','*')",
         )
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     } else {
         a.login_limiter.check_with_ip(&username, Some(&client_ip)).await?;
         let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
+            wvp_storage::db::query_as("SELECT hash,disabled FROM users WHERE username=?")
                 .bind(&username)
                 .fetch_optional(&a.db)
                 .await
@@ -631,7 +655,7 @@ pub async fn change_my_password(
         return Err(Code::BAD_REQUEST);
     }
     let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT hash,disabled FROM users WHERE username=?")
+        wvp_storage::db::query_as("SELECT hash,disabled FROM users WHERE username=?")
             .bind(&username)
             .fetch_optional(&a.db)
             .await
@@ -647,14 +671,14 @@ pub async fn change_my_password(
         return Err(Code::UNAUTHORIZED);
     }
     let new_hash = hash_password(p.new_password).await?;
-    sqlx::query("UPDATE users SET hash=? WHERE username=?")
+    wvp_storage::db::query("UPDATE users SET hash=? WHERE username=?")
         .bind(&new_hash)
         .bind(&username)
         .execute(&a.db)
         .await
         .map_err(internal)?;
     if username == "admin" {
-        let _ = sqlx::query("UPDATE admins SET hash=? WHERE id=1")
+        let _ = wvp_storage::db::query("UPDATE admins SET hash=? WHERE id=1")
             .bind(&new_hash)
             .execute(&a.db)
             .await;
@@ -663,7 +687,7 @@ pub async fn change_my_password(
     Ok(Code::NO_CONTENT)
 }
 
-async fn validate_scopes(db: &SqlitePool, scopes: &[String]) -> Result<Vec<String>, Code> {
+async fn validate_scopes(db: &DbPool, scopes: &[String]) -> Result<Vec<String>, Code> {
     if scopes.iter().any(|s| s == "*") {
         return Ok(vec!["*".into()]);
     }
@@ -679,7 +703,7 @@ async fn validate_scopes(db: &SqlitePool, scopes: &[String]) -> Result<Vec<Strin
                 return Err(Code::BAD_REQUEST);
             }
             let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+                wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
                     .bind(dev)
                     .fetch_one(db)
                     .await
@@ -693,7 +717,7 @@ async fn validate_scopes(db: &SqlitePool, scopes: &[String]) -> Result<Vec<Strin
             }
         } else {
             let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+                wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
                     .bind(s)
                     .fetch_one(db)
                     .await
@@ -712,19 +736,19 @@ async fn validate_scopes(db: &SqlitePool, scopes: &[String]) -> Result<Vec<Strin
 pub async fn list_roles(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     authorize(&a, &h, "user:manage", "*").await?;
     let roles: Vec<(String, String)> =
-        sqlx::query_as("SELECT name,description FROM roles ORDER BY CASE WHEN name='administrator' THEN 0 ELSE 1 END, name")
+        wvp_storage::db::query_as("SELECT name,description FROM roles ORDER BY CASE WHEN name='administrator' THEN 0 ELSE 1 END, name")
             .fetch_all(&a.db)
             .await
             .map_err(internal)?;
     let mut out = Vec::with_capacity(roles.len());
     for (name, description) in roles {
         let actions: Vec<String> =
-            sqlx::query_scalar("SELECT action FROM role_permissions WHERE role=? ORDER BY action")
+            wvp_storage::db::query_scalar("SELECT action FROM role_permissions WHERE role=? ORDER BY action")
                 .bind(&name)
                 .fetch_all(&a.db)
                 .await
                 .map_err(internal)?;
-        let scopes: Vec<String> = sqlx::query_scalar(
+        let scopes: Vec<String> = wvp_storage::db::query_scalar(
             "SELECT scope FROM role_channel_scopes WHERE role=? ORDER BY scope",
         )
         .bind(&name)
@@ -732,7 +756,7 @@ pub async fn list_roles(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         .await
         .map_err(internal)?;
         let users: Vec<String> =
-            sqlx::query_scalar("SELECT username FROM user_roles WHERE role=? ORDER BY username")
+            wvp_storage::db::query_scalar("SELECT username FROM user_roles WHERE role=? ORDER BY username")
                 .bind(&name)
                 .fetch_all(&a.db)
                 .await
@@ -782,44 +806,44 @@ pub async fn save_role(
     }
     let scopes = validate_scopes(&a.db, &p.scopes).await?;
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO roles(name,description) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET description=excluded.description",
     )
     .bind(&p.name)
     .bind(p.description.trim())
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
-    sqlx::query("DELETE FROM role_permissions WHERE role=?")
+    wvp_storage::db::query("DELETE FROM role_permissions WHERE role=?")
         .bind(&p.name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     for act in &actions {
-        sqlx::query("INSERT INTO role_permissions(role,action) VALUES(?,?)")
+        wvp_storage::db::query("INSERT INTO role_permissions(role,action) VALUES(?,?)")
             .bind(&p.name)
             .bind(act)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
     }
-    sqlx::query("DELETE FROM role_channel_scopes WHERE role=?")
+    wvp_storage::db::query("DELETE FROM role_channel_scopes WHERE role=?")
         .bind(&p.name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     for scope in &scopes {
-        sqlx::query("INSERT INTO role_channel_scopes(role,scope) VALUES(?,?)")
+        wvp_storage::db::query("INSERT INTO role_channel_scopes(role,scope) VALUES(?,?)")
             .bind(&p.name)
             .bind(scope)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
     }
     tx.commit().await.map_err(internal)?;
 
     let affected: Vec<String> =
-        sqlx::query_scalar("SELECT username FROM user_roles WHERE role=?")
+        wvp_storage::db::query_scalar("SELECT username FROM user_roles WHERE role=?")
             .bind(&p.name)
             .fetch_all(&a.db)
             .await
@@ -848,30 +872,30 @@ pub async fn delete_role(
         return Err(Code::FORBIDDEN);
     }
     let affected: Vec<String> =
-        sqlx::query_scalar("SELECT username FROM user_roles WHERE role=?")
+        wvp_storage::db::query_scalar("SELECT username FROM user_roles WHERE role=?")
             .bind(&name)
             .fetch_all(&a.db)
             .await
             .map_err(internal)?;
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("DELETE FROM role_permissions WHERE role=?")
+    wvp_storage::db::query("DELETE FROM role_permissions WHERE role=?")
         .bind(&name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM role_channel_scopes WHERE role=?")
+    wvp_storage::db::query("DELETE FROM role_channel_scopes WHERE role=?")
         .bind(&name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM user_roles WHERE role=?")
+    wvp_storage::db::query("DELETE FROM user_roles WHERE role=?")
         .bind(&name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    let removed = sqlx::query("DELETE FROM roles WHERE name=?")
+    let removed = wvp_storage::db::query("DELETE FROM roles WHERE name=?")
         .bind(&name)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -887,7 +911,7 @@ pub async fn delete_role(
 
 pub async fn list_users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     authorize(&a, &h, "user:manage", "*").await?;
-    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+    let rows: Vec<(String, i64, String)> = wvp_storage::db::query_as(
         "SELECT username,disabled,created FROM users ORDER BY CASE WHEN username='admin' THEN 0 ELSE 1 END, username",
     )
     .fetch_all(&a.db)
@@ -923,11 +947,11 @@ pub struct CreateUser {
     roles: Vec<String>,
 }
 
-async fn ensure_roles_exist(db: &SqlitePool, roles: &[String]) -> Result<Vec<String>, Code> {
+async fn ensure_roles_exist(db: &DbPool, roles: &[String]) -> Result<Vec<String>, Code> {
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
     for r in roles {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE name=?)")
+        let exists: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE name=?)")
             .bind(r)
             .fetch_one(db)
             .await
@@ -954,22 +978,22 @@ pub async fn create_user(
     let roles = ensure_roles_exist(&a.db, &p.roles).await?;
     let hash = hash_password(p.password).await?;
     let mut tx = a.db.begin().await.map_err(internal)?;
-    let ins = sqlx::query(
+    let ins = wvp_storage::db::query(
         "INSERT INTO users(username,hash,disabled) VALUES(?,?,0) ON CONFLICT DO NOTHING",
     )
     .bind(&p.username)
     .bind(hash)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     if ins.rows_affected() == 0 {
         return Err(Code::CONFLICT);
     }
     for r in &roles {
-        sqlx::query("INSERT INTO user_roles(username,role) VALUES(?,?)")
+        wvp_storage::db::query("INSERT INTO user_roles(username,role) VALUES(?,?)")
             .bind(&p.username)
             .bind(r)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
     }
@@ -1006,7 +1030,7 @@ pub async fn update_user_access(
         return Err(Code::BAD_REQUEST);
     }
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
             .bind(&username)
             .fetch_one(&a.db)
             .await
@@ -1021,31 +1045,31 @@ pub async fn update_user_access(
     };
     let mut tx = a.db.begin().await.map_err(internal)?;
     if let Some(hash) = &new_hash {
-        sqlx::query("UPDATE users SET hash=?,disabled=? WHERE username=?")
+        wvp_storage::db::query("UPDATE users SET hash=?,disabled=? WHERE username=?")
             .bind(hash)
             .bind(i64::from(p.disabled))
             .bind(&username)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
     } else {
-        sqlx::query("UPDATE users SET disabled=? WHERE username=?")
+        wvp_storage::db::query("UPDATE users SET disabled=? WHERE username=?")
             .bind(i64::from(p.disabled))
             .bind(&username)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
     }
-    sqlx::query("DELETE FROM user_roles WHERE username=?")
+    wvp_storage::db::query("DELETE FROM user_roles WHERE username=?")
         .bind(&username)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     for r in &roles {
-        sqlx::query("INSERT INTO user_roles(username,role) VALUES(?,?)")
+        wvp_storage::db::query("INSERT INTO user_roles(username,role) VALUES(?,?)")
             .bind(&username)
             .bind(r)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(internal)?;
     }
@@ -1054,11 +1078,14 @@ pub async fn update_user_access(
     if p.disabled {
         let _ = a.auth.manager.kick_out("login", &username).await;
         a.live.revoke_account(&username).await;
+        a.record.revoke_account(&username).await;
+        a.talk.revoke_account(&a.presence, &username).await;
         let _ = a
             .auth
             .manager
             .set_permissions(&username, Vec::new())
             .await;
+        a.events.notify_auth_changed(&username);
     } else {
         sync_and_reconcile_user(&a, &username).await?;
     }
@@ -1088,7 +1115,7 @@ pub async fn kick_user(
         return Err(Code::BAD_REQUEST);
     }
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
             .bind(&username)
             .fetch_one(&a.db)
             .await
@@ -1098,14 +1125,19 @@ pub async fn kick_user(
     }
     let _ = a.auth.manager.kick_out("login", &username).await;
     let revoked = a.live.revoke_account(&username).await;
+    let revoked_playbacks = a.record.revoke_account(&username).await;
     a.talk.revoke_account(&a.presence, &username).await;
+    a.events.notify_auth_changed(&username);
     crate::audit::record(
         &a.db,
         &caller,
         "rbac.user.kick",
         &username,
-        &format!("revoked_leases={revoked}"),
+        &format!("revoked_leases={revoked} revoked_playbacks={revoked_playbacks}"),
     )
     .await;
-    Ok(Json(json!({"revoked_leases": revoked})))
+    Ok(Json(json!({
+        "revoked_leases": revoked,
+        "revoked_playbacks": revoked_playbacks,
+    })))
 }

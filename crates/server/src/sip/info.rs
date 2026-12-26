@@ -89,7 +89,7 @@ impl Registrar {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0)
                     .clamp(0, 100_000);
-                let ok = sqlx::query(
+                let ok = wvp_storage::db::query(
                     "UPDATE devices SET manufacturer=?,model=?,firmware=?,max_channels=?,info_updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(manufacturer)
@@ -118,7 +118,7 @@ impl Registrar {
                     .chars()
                     .take(120)
                     .collect();
-                let ok = sqlx::query(
+                let ok = wvp_storage::db::query(
                     "UPDATE devices SET device_status=?,device_reason=?,status_updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(status)

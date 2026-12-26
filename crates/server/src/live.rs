@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -137,7 +137,7 @@ async fn kick_all(targets: Vec<(Media, Vec<String>)>) {
     }
 }
 async fn save_dialog(
-    db: &SqlitePool,
+    db: &DbPool,
     channel: &str,
     stream: &str,
     ssrc: &str,
@@ -145,8 +145,8 @@ async fn save_dialog(
     zlm_node: &str,
     snap: &sip::DialogSnapshot,
 ) {
-    let _ = sqlx::query(
-        "INSERT OR REPLACE INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
+    let _ = wvp_storage::db::query(
+        "INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?) ON CONFLICT(call_id) DO UPDATE SET channel_id=excluded.channel_id,device_id=excluded.device_id,channel_code=excluded.channel_code,stream_id=excluded.stream_id,ssrc=excluded.ssrc,rtp_port=excluded.rtp_port,from_header=excluded.from_header,to_header=excluded.to_header,remote_target=excluded.remote_target,peer_addr=excluded.peer_addr,transport=excluded.transport,cseq=excluded.cseq,established=0,zlm_node=excluded.zlm_node,updated=CURRENT_TIMESTAMP",
     )
     .bind(&snap.call_id)
     .bind(channel)
@@ -165,8 +165,8 @@ async fn save_dialog(
     .execute(db)
     .await;
 }
-async fn mark_established(db: &SqlitePool, snap: &sip::DialogSnapshot) {
-    let _ = sqlx::query(
+async fn mark_established(db: &DbPool, snap: &sip::DialogSnapshot) {
+    let _ = wvp_storage::db::query(
         "UPDATE active_dialogs SET to_header=?,remote_target=?,cseq=?,established=1,updated=CURRENT_TIMESTAMP WHERE call_id=?",
     )
     .bind(&snap.to_header)
@@ -176,16 +176,16 @@ async fn mark_established(db: &SqlitePool, snap: &sip::DialogSnapshot) {
     .execute(db)
     .await;
 }
-async fn clear_established(db: &SqlitePool, call_id: &str) {
-    let _ = sqlx::query(
+async fn clear_established(db: &DbPool, call_id: &str) {
+    let _ = wvp_storage::db::query(
         "UPDATE active_dialogs SET established=0,updated=CURRENT_TIMESTAMP WHERE call_id=?",
     )
     .bind(call_id)
     .execute(db)
     .await;
 }
-async fn delete_dialog(db: &SqlitePool, call_id: &str) {
-    let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=?")
+async fn delete_dialog(db: &DbPool, call_id: &str) {
+    let _ = wvp_storage::db::query("DELETE FROM active_dialogs WHERE call_id=?")
         .bind(call_id)
         .execute(db)
         .await;
@@ -801,11 +801,11 @@ impl Pool {
     }
     pub async fn recover(
         &self,
-        db: SqlitePool,
+        db: DbPool,
         presence: sip::Shared,
         media: Option<Media>,
     ) -> usize {
-        let Ok(rows) = sqlx::query(
+        let Ok(rows) = wvp_storage::db::query(
             "SELECT call_id,device_id,channel_code,stream_id,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node FROM active_dialogs ORDER BY updated ASC",
         )
         .fetch_all(&db)
@@ -886,7 +886,7 @@ impl Pool {
         ssrc: String,
         media: Media,
         mut dialog: sip::Dialog,
-        db: Option<SqlitePool>,
+        db: Option<DbPool>,
     ) {
         let (channel, profile) = (&key.0, key.1);
         if let Some(s) = self.0.lock().await.get_mut(&key) {
@@ -1058,7 +1058,7 @@ impl Pool {
     #[allow(clippy::too_many_arguments)]
     async fn start_for_owner_pooled(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         presence: &sip::Shared,
         media_pool: Option<&crate::media_pool::MediaPool>,
         channel_id: &str,
@@ -1067,7 +1067,7 @@ impl Pool {
         account: &str,
     ) -> Result<String, Code> {
         let (device, code): (String, String) =
-            sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+            wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(db)
                 .await
@@ -1114,7 +1114,7 @@ impl Pool {
             .ssrc_domain(&device)
             .ok_or(Code::CONFLICT)?;
         let (dev_rtp_mode, dev_strict_ssrc, dev_zone): (String, Option<i64>, String) =
-            sqlx::query_as("SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
+            wvp_storage::db::query_as("SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
                 .bind(&device)
                 .fetch_optional(db)
                 .await
@@ -1163,7 +1163,7 @@ impl Pool {
         account: &str,
     ) -> Result<String, Code> {
         let source_type: Option<String> =
-            sqlx::query_scalar("SELECT source_type FROM channels WHERE channel_id=?")
+            wvp_storage::db::query_scalar("SELECT source_type FROM channels WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(&a.db)
                 .await
@@ -1211,7 +1211,7 @@ impl Pool {
     #[allow(clippy::too_many_arguments)]
     async fn start_external_for_owner(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         streams: &crate::stream::StreamPool,
         channel_id: &str,
         source_type: &str,
@@ -1482,7 +1482,7 @@ impl Pool {
         media: Media,
         is_proxy: bool,
         streams: crate::stream::StreamPool,
-        db: SqlitePool,
+        db: DbPool,
     ) {
         let start = Instant::now();
         let mut next = start;
@@ -2230,17 +2230,10 @@ mod tests {
     }
     #[tokio::test]
     async fn persist_and_recover_orphaned_dialog() {
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::raw_sql(wvp_storage::SCHEMA_SQL)
-            .execute(&db)
-            .await
-            .unwrap();
+        let db = DbPool::connect_sqlite_memory().await.unwrap();
+        db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
         // Non-WVP namespace entry must never be touched by recovery.
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established) VALUES('foreign','ch-x','34020000001320000001','34020000001320000010','other_stream','0200000099',30099,'<sip:a@b>;tag=1','<sip:c@b>;tag=2','sip:c@127.0.0.1:5060','127.0.0.1:5060','UDP',2,1)",
         )
         .execute(&db)
@@ -2310,7 +2303,7 @@ mod tests {
 
         // Wait briefly for established dialog metadata to be persisted.
         let (established, to_header): (i64, String) =
-            sqlx::query_as("SELECT established,to_header FROM active_dialogs WHERE call_id=?")
+            wvp_storage::db::query_as("SELECT established,to_header FROM active_dialogs WHERE call_id=?")
                 .bind(&stream)
                 .fetch_one(&db)
                 .await
@@ -2350,7 +2343,7 @@ mod tests {
         }
         assert!(closed, "expected closeRtpServer for {stream}");
         let remaining: Vec<String> =
-            sqlx::query_scalar("SELECT call_id FROM active_dialogs ORDER BY call_id")
+            wvp_storage::db::query_scalar("SELECT call_id FROM active_dialogs ORDER BY call_id")
                 .fetch_all(&db)
                 .await
                 .unwrap();

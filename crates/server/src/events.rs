@@ -152,6 +152,18 @@ impl EventBus {
             }),
         });
     }
+
+    /// Notify active SSE subscribers for `username` to immediately re-validate
+    /// their Sa-Token session and refresh (or close on revocation) their scope filter.
+    pub fn notify_auth_changed(&self, username: &str) {
+        let _ = self.tx.send(BusEvent {
+            seq: self.current_seq(),
+            kind: "__auth_changed",
+            channel_id: None,
+            device_id: None,
+            payload: json!({ "user": username }),
+        });
+    }
 }
 
 struct MpscEventStream {
@@ -166,24 +178,30 @@ impl Stream for MpscEventStream {
     }
 }
 
+async fn load_allowed_devices(db: &wvp_storage::DbPool, user: &str) -> HashSet<String> {
+    wvp_storage::db::query_scalar::<String>(
+        "SELECT DISTINCT d.id FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope)))",
+    )
+    .bind(user)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect()
+}
+
 pub async fn sse_stream(
     State(a): State<App>,
     h: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Code> {
-    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (all_ch, allowed_ch) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let allowed_devs: HashSet<String> = if all_ch {
+    let tok = crate::token(&h)?;
+    let user = auth::has_any_role_with_action_with_token(&a, &tok, "device:list").await?;
+    let (mut all_ch, mut allowed_ch) =
+        auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+    let mut allowed_devs: HashSet<String> = if all_ch {
         HashSet::new()
     } else {
-        sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT d.id FROM devices d WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope)))",
-        )
-        .bind(&user)
-        .fetch_all(&a.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+        load_allowed_devices(&a.db, &user).await
     };
 
     let events = a.events.clone();
@@ -197,10 +215,54 @@ pub async fn sse_stream(
         .event("connected")
         .data(json!({"user": user, "seq": init_seq}).to_string())));
 
+    let app_for_task = a.clone();
+    let user_for_task = user.clone();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    if ev.kind == "__auth_changed" {
+                        if ev.payload["user"].as_str() == Some(user_for_task.as_str()) {
+                            match auth::has_any_role_with_action_with_token(
+                                &app_for_task,
+                                &tok,
+                                "device:list",
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    if let Ok((next_all, next_ch)) =
+                                        auth::allowed_channels_for_action(
+                                            &app_for_task.db,
+                                            &user_for_task,
+                                            "device:list",
+                                        )
+                                        .await
+                                    {
+                                        all_ch = next_all;
+                                        allowed_ch = next_ch;
+                                        allowed_devs = if all_ch {
+                                            HashSet::new()
+                                        } else {
+                                            load_allowed_devices(&app_for_task.db, &user_for_task)
+                                                .await
+                                        };
+                                    }
+                                }
+                                Err(_) => {
+                                    let seq = events.current_seq();
+                                    let _ = tx
+                                        .send(Ok(Event::default()
+                                            .id(seq.to_string())
+                                            .event("auth_revoked")
+                                            .data(json!({"reason": "revoked", "seq": seq}).to_string())))
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let permitted = all_ch
                         || ev
                             .channel_id

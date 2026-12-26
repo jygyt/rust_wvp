@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -32,6 +32,7 @@ enum SessionCmd {
 struct PlaybackSession {
     channel_id: String,
     owner: String,
+    account: String,
     stream: String,
     ssrc: String,
     phase: &'static str,
@@ -65,7 +66,7 @@ fn rand_hex() -> String {
 }
 
 async fn save_record_dialog(
-    db: &SqlitePool,
+    db: &DbPool,
     channel: &str,
     stream: &str,
     ssrc: &str,
@@ -73,8 +74,8 @@ async fn save_record_dialog(
     kind: &str,
     snap: &sip::DialogSnapshot,
 ) {
-    let _ = sqlx::query(
-        "INSERT OR REPLACE INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,session_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
+    let _ = wvp_storage::db::query(
+        "INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,session_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?) ON CONFLICT(call_id) DO UPDATE SET channel_id=excluded.channel_id,device_id=excluded.device_id,channel_code=excluded.channel_code,stream_id=excluded.stream_id,ssrc=excluded.ssrc,rtp_port=excluded.rtp_port,from_header=excluded.from_header,to_header=excluded.to_header,remote_target=excluded.remote_target,peer_addr=excluded.peer_addr,transport=excluded.transport,cseq=excluded.cseq,established=0,session_kind=excluded.session_kind,updated=CURRENT_TIMESTAMP",
     )
     .bind(&snap.call_id)
     .bind(channel)
@@ -142,6 +143,121 @@ impl RecordPool {
             false
         }
     }
+
+    async fn kick_and_stop(removed: Vec<PlaybackSession>) -> usize {
+        let count = removed.len();
+        for s in removed {
+            let _ = s.cmd_tx.send(SessionCmd::Stop).await;
+            if let Some(media) = s.media {
+                for sid in s.sessions {
+                    let _ = media.kick(&sid).await;
+                }
+            }
+        }
+        count
+    }
+
+    pub async fn logout(&self, owner: &str) -> usize {
+        let removed: Vec<PlaybackSession> = {
+            let mut inner = self.0.lock().await;
+            let keys: Vec<String> = inner
+                .playbacks
+                .iter()
+                .filter(|(_, s)| s.owner == owner)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| inner.playbacks.remove(&k))
+                .collect()
+        };
+        Self::kick_and_stop(removed).await
+    }
+
+    pub async fn revoke_account(&self, account: &str) -> usize {
+        let removed: Vec<PlaybackSession> = {
+            let mut inner = self.0.lock().await;
+            let keys: Vec<String> = inner
+                .playbacks
+                .iter()
+                .filter(|(_, s)| s.account == account)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| inner.playbacks.remove(&k))
+                .collect()
+        };
+        Self::kick_and_stop(removed).await
+    }
+
+    pub async fn reconcile_account(
+        &self,
+        account: &str,
+        allow_all: bool,
+        allowed_channels: &HashSet<String>,
+    ) -> usize {
+        if allow_all {
+            return 0;
+        }
+        let removed: Vec<PlaybackSession> = {
+            let mut inner = self.0.lock().await;
+            let keys: Vec<String> = inner
+                .playbacks
+                .iter()
+                .filter(|(_, s)| s.account == account && !allowed_channels.contains(&s.channel_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| inner.playbacks.remove(&k))
+                .collect()
+        };
+        Self::kick_and_stop(removed).await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_ready_playback_for_test(
+        &self,
+        lease: &str,
+        channel_id: &str,
+        owner: &str,
+        account: &str,
+        stream: &str,
+        session_id: &str,
+        media: Media,
+    ) {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCmd>(4);
+        tokio::spawn(async move {
+            let _ = cmd_rx.recv().await;
+        });
+        let mut sessions = HashSet::new();
+        if !session_id.is_empty() {
+            sessions.insert(session_id.to_owned());
+        }
+        self.0.lock().await.playbacks.insert(
+            lease.to_owned(),
+            PlaybackSession {
+                channel_id: channel_id.to_owned(),
+                owner: owner.to_owned(),
+                account: account.to_owned(),
+                stream: stream.to_owned(),
+                ssrc: "1200000001".into(),
+                phase: "ready",
+                paused: false,
+                scale: 1.0,
+                keyframe_only: false,
+                media: Some(media),
+                expires: Instant::now() + PB_TTL,
+                tokens: Vec::new(),
+                sessions,
+                cmd_tx,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub async fn has_playback_for_test(&self, lease: &str) -> bool {
+        self.0.lock().await.playbacks.contains_key(lease)
+    }
 }
 
 #[derive(Deserialize)]
@@ -160,7 +276,7 @@ pub(crate) async fn query_records_internal(
     timeout_ms: Option<u64>,
 ) -> Result<Value, Code> {
     let (device_id, code): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+        wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
             .bind(channel_id)
             .fetch_optional(&a.db)
             .await
@@ -225,7 +341,7 @@ pub(crate) async fn playback_start_internal(
         return Err(Code::BAD_REQUEST);
     }
     let (device_id, code): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+        wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
             .bind(channel_id)
             .fetch_optional(&a.db)
             .await
@@ -238,7 +354,7 @@ pub(crate) async fn playback_start_internal(
         .ssrc_domain(&device_id)
         .ok_or(Code::CONFLICT)?;
     let (dev_rtp_mode, dev_strict_ssrc): (String, Option<i64>) =
-        sqlx::query_as("SELECT rtp_mode,strict_ssrc FROM devices WHERE id=?")
+        wvp_storage::db::query_as("SELECT rtp_mode,strict_ssrc FROM devices WHERE id=?")
             .bind(&device_id)
             .fetch_optional(&a.db)
             .await
@@ -263,6 +379,7 @@ pub(crate) async fn playback_start_internal(
         PlaybackSession {
             channel_id: channel_id.to_owned(),
             owner: owner.to_owned(),
+            account: actor.to_owned(),
             stream: stream.clone(),
             ssrc: ssrc.clone(),
             phase: "starting",
@@ -322,7 +439,7 @@ pub(crate) async fn playback_start_internal(
             established = outcome.established;
             if established {
                 let snap = dialog.snapshot(true);
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE active_dialogs SET to_header=?,remote_target=?,cseq=?,established=1,updated=CURRENT_TIMESTAMP WHERE call_id=?",
                 )
                 .bind(&snap.to_header)
@@ -397,7 +514,7 @@ pub(crate) async fn playback_start_internal(
         dialog.finish(established, port.is_some()).await;
         if port.is_some() {
             let _ = media.close(&stream_c).await;
-            let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=?")
+            let _ = wvp_storage::db::query("DELETE FROM active_dialogs WHERE call_id=?")
                 .bind(&stream_c)
                 .execute(&db)
                 .await;
@@ -617,7 +734,7 @@ pub(crate) async fn download_start_internal(
         return Err(Code::BAD_REQUEST);
     }
     let (device_id, code): (String, String) =
-        sqlx::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
+        wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
             .bind(channel_id)
             .fetch_optional(&a.db)
             .await
@@ -638,7 +755,7 @@ pub(crate) async fn download_start_internal(
     let task_id = format!("{:016x}", rand::random::<u64>());
     let stream = format!("wvp_dl_{}", rand_hex());
     let ssrc = format!("1{domain}{:04}", rand::random::<u32>() % 10000);
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO download_tasks(id,channel_id,device_id,stream_id,ssrc,start_time,end_time,speed,status,progress,file_size,created_by) VALUES(?,?,?,?,?,?,?,?,'downloading',0,?,?)",
     )
     .bind(&task_id)
@@ -670,7 +787,7 @@ pub(crate) async fn download_start_internal(
     let ch_c = channel_id.to_owned();
     tokio::spawn(async move {
         let Some(mut dialog) = sip::Dialog::create(&presence, &device_id, &code, &st).await else {
-            let _ = sqlx::query(
+            let _ = wvp_storage::db::query(
                 "UPDATE download_tasks SET status='failed',error='device_offline',updated=CURRENT_TIMESTAMP WHERE id=?",
             )
             .bind(&tid)
@@ -707,7 +824,7 @@ pub(crate) async fn download_start_internal(
             established = outcome.established;
             if established {
                 let snap = dialog.snapshot(true);
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE active_dialogs SET to_header=?,remote_target=?,cseq=?,established=1,updated=CURRENT_TIMESTAMP WHERE call_id=?",
                 )
                 .bind(&snap.to_header)
@@ -739,12 +856,12 @@ pub(crate) async fn download_start_internal(
         dialog.finish(established, port.is_some()).await;
         if port.is_some() {
             let _ = media.close(&st).await;
-            let _ = sqlx::query("DELETE FROM active_dialogs WHERE call_id=?")
+            let _ = wvp_storage::db::query("DELETE FROM active_dialogs WHERE call_id=?")
                 .bind(&st)
                 .execute(&db)
                 .await;
         }
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE download_tasks SET status=?,progress=CASE WHEN ?='completed' THEN 100 ELSE progress END,updated=CURRENT_TIMESTAMP WHERE id=? AND status<>'cancelled'",
         )
         .bind(final_status)
@@ -799,8 +916,8 @@ pub async fn download_list(State(a): State<App>, h: HeaderMap) -> Result<Json<Va
     let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
     let (all_ch, allowed_ch) =
         auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
-    let rows = sqlx::query(
-        "SELECT d.id,d.channel_id,c.name AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.rowid DESC LIMIT 100",
+    let rows = wvp_storage::db::query(
+        "SELECT d.id,d.channel_id,c.name AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC LIMIT 100",
     )
     .fetch_all(&a.db)
     .await
@@ -837,7 +954,7 @@ pub async fn download_cancel(
 ) -> Result<Code, Code> {
     let caller = auth::account(&a, &h).await?;
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT channel_id,created_by FROM download_tasks WHERE id=?")
+        wvp_storage::db::query_as("SELECT channel_id,created_by FROM download_tasks WHERE id=?")
             .bind(&task_id)
             .fetch_optional(&a.db)
             .await
@@ -851,7 +968,7 @@ pub async fn download_cancel(
     if !ok {
         return Err(Code::FORBIDDEN);
     }
-    sqlx::query("UPDATE download_tasks SET status='cancelled',updated=CURRENT_TIMESTAMP WHERE id=?")
+    wvp_storage::db::query("UPDATE download_tasks SET status='cancelled',updated=CURRENT_TIMESTAMP WHERE id=?")
         .bind(&task_id)
         .execute(&a.db)
         .await

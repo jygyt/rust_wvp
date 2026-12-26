@@ -7,7 +7,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
 
 fn valid_layout(n: i64) -> bool {
@@ -24,8 +23,8 @@ fn valid_proto(s: &str) -> bool {
 
 pub async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
-    let rows = sqlx::query(
-        "SELECT id,name,layout,profile_policy,proto,slots_json,created,updated FROM wall_presets WHERE username=? ORDER BY updated DESC, rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT id,name,layout,profile_policy,proto,slots_json,created,updated FROM wall_presets WHERE username=? ORDER BY updated DESC, id DESC",
     )
     .bind(&user)
     .fetch_all(&a.db)
@@ -108,7 +107,7 @@ pub async fn save(
         // Verify caller has same-role live:play permission on every channel saved into the preset.
         auth::authorize(&a, &h, "live:play", cid).await?;
         let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
                 .bind(cid)
                 .fetch_one(&a.db)
                 .await
@@ -121,7 +120,7 @@ pub async fn save(
 
     let slots_json = serde_json::to_string(&clean_slots).map_err(internal)?;
     let existing_id: Option<String> =
-        sqlx::query_scalar("SELECT id FROM wall_presets WHERE username=? AND name=?")
+        wvp_storage::db::query_scalar("SELECT id FROM wall_presets WHERE username=? AND name=?")
             .bind(&user)
             .bind(name)
             .fetch_optional(&a.db)
@@ -129,7 +128,7 @@ pub async fn save(
             .map_err(internal)?;
     let id = existing_id.unwrap_or_else(|| format!("{:016x}", rand::random::<u64>()));
 
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO wall_presets(id,username,name,layout,profile_policy,proto,slots_json) VALUES(?,?,?,?,?,?,?) ON CONFLICT(username,name) DO UPDATE SET layout=excluded.layout,profile_policy=excluded.profile_policy,proto=excluded.proto,slots_json=excluded.slots_json,updated=CURRENT_TIMESTAMP",
     )
     .bind(&id)
@@ -173,7 +172,7 @@ pub async fn delete(
 ) -> Result<Code, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
     let row: Option<String> =
-        sqlx::query_scalar("SELECT name FROM wall_presets WHERE id=? AND username=?")
+        wvp_storage::db::query_scalar("SELECT name FROM wall_presets WHERE id=? AND username=?")
             .bind(&id)
             .bind(&user)
             .fetch_optional(&a.db)
@@ -182,7 +181,7 @@ pub async fn delete(
     let Some(name) = row else {
         return Err(Code::NOT_FOUND);
     };
-    sqlx::query("DELETE FROM wall_presets WHERE id=? AND username=?")
+    wvp_storage::db::query("DELETE FROM wall_presets WHERE id=? AND username=?")
         .bind(&id)
         .bind(&user)
         .execute(&a.db)
@@ -198,7 +197,7 @@ pub async fn restore(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
-    let row = sqlx::query(
+    let row = wvp_storage::db::query(
         "SELECT id,name,layout,profile_policy,proto,slots_json FROM wall_presets WHERE id=? AND username=?",
     )
     .bind(&id)
@@ -230,7 +229,7 @@ pub async fn restore(
             continue;
         }
         let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
                 .bind(&ch_id)
                 .fetch_one(&a.db)
                 .await

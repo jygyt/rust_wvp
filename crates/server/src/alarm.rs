@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     collections::HashMap,
     f64::consts::PI,
@@ -199,12 +199,12 @@ impl AlarmPool {
 
     pub async fn ingest_alarm(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         live: &crate::live::Pool,
         ev: AlarmEvent,
     ) -> Option<String> {
         let channel_id: String = if !ev.channel_code.is_empty() {
-            sqlx::query_scalar::<_, String>(
+            wvp_storage::db::query_scalar::<String>(
                 "SELECT channel_id FROM channels WHERE device_id=? AND code=? LIMIT 1",
             )
             .bind(&ev.device_id)
@@ -223,7 +223,7 @@ impl AlarmPool {
             parse_time_epoch(&ev.alarm_time)
         };
         let id = format!("{:016x}", rand::random::<u64>());
-        let inserted = sqlx::query(
+        let inserted = wvp_storage::db::query(
             "INSERT OR IGNORE INTO alarms(id,device_id,channel_id,channel_code,alarm_time,alarm_epoch,alarm_priority,alarm_method,alarm_type,description,longitude,latitude,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
         )
         .bind(&id)
@@ -250,7 +250,7 @@ impl AlarmPool {
 
         // Link nearest overlapping cloud record if available.
         if !channel_id.is_empty()
-            && let Ok(Some(rec_id)) = sqlx::query_scalar::<_, String>(
+            && let Ok(Some(rec_id)) = wvp_storage::db::query_scalar::<String>(
                 "SELECT id FROM cloud_records WHERE channel_id=? AND start_time <= ? AND (start_time + duration) >= ? ORDER BY ABS(start_time - ?) ASC LIMIT 1",
             )
             .bind(&channel_id)
@@ -260,7 +260,7 @@ impl AlarmPool {
             .fetch_optional(db)
             .await
         {
-            let _ = sqlx::query("UPDATE alarms SET record_id=? WHERE id=?")
+            let _ = wvp_storage::db::query("UPDATE alarms SET record_id=? WHERE id=?")
                 .bind(rec_id)
                 .bind(&id)
                 .execute(db)
@@ -278,7 +278,7 @@ impl AlarmPool {
                 if tokio::fs::create_dir_all(&root).await.is_ok() {
                     let target = root.join(format!("{id}.jpg"));
                     if tokio::fs::write(&target, &bytes).await.is_ok() {
-                        let _ = sqlx::query("UPDATE alarms SET snapshot_path=? WHERE id=?")
+                        let _ = wvp_storage::db::query("UPDATE alarms SET snapshot_path=? WHERE id=?")
                             .bind(target.to_string_lossy().into_owned())
                             .bind(&id)
                             .execute(db)
@@ -291,9 +291,9 @@ impl AlarmPool {
     }
 }
 
-pub async fn ingest_alarm_plain(db: &SqlitePool, ev: AlarmEvent) -> Option<String> {
+pub async fn ingest_alarm_plain(db: &DbPool, ev: AlarmEvent) -> Option<String> {
     let channel_id: String = if !ev.channel_code.is_empty() {
-        sqlx::query_scalar::<_, String>(
+        wvp_storage::db::query_scalar::<String>(
             "SELECT channel_id FROM channels WHERE device_id=? AND code=? LIMIT 1",
         )
         .bind(&ev.device_id)
@@ -312,7 +312,7 @@ pub async fn ingest_alarm_plain(db: &SqlitePool, ev: AlarmEvent) -> Option<Strin
         parse_time_epoch(&ev.alarm_time)
     };
     let id = format!("{:016x}", rand::random::<u64>());
-    let inserted = sqlx::query(
+    let inserted = wvp_storage::db::query(
         "INSERT OR IGNORE INTO alarms(id,device_id,channel_id,channel_code,alarm_time,alarm_epoch,alarm_priority,alarm_method,alarm_type,description,longitude,latitude,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
     )
     .bind(&id)
@@ -333,7 +333,7 @@ pub async fn ingest_alarm_plain(db: &SqlitePool, ev: AlarmEvent) -> Option<Strin
     (inserted.rows_affected() > 0).then_some(id)
 }
 
-pub async fn ingest_position(db: &SqlitePool, ev: PositionEvent) -> bool {
+pub async fn ingest_position(db: &DbPool, ev: PositionEvent) -> bool {
     if !(-180.0..=180.0).contains(&ev.longitude)
         || !(-90.0..=90.0).contains(&ev.latitude)
         || !ev.longitude.is_finite()
@@ -342,7 +342,7 @@ pub async fn ingest_position(db: &SqlitePool, ev: PositionEvent) -> bool {
         return false;
     }
     let channel_id: String = if !ev.channel_code.is_empty() {
-        sqlx::query_scalar::<_, String>(
+        wvp_storage::db::query_scalar::<String>(
             "SELECT channel_id FROM channels WHERE device_id=? AND code=? LIMIT 1",
         )
         .bind(&ev.device_id)
@@ -361,7 +361,7 @@ pub async fn ingest_position(db: &SqlitePool, ev: PositionEvent) -> bool {
     } else {
         parse_time_epoch(&ev.recorded_at)
     };
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO mobile_positions(device_id,channel_id,longitude,latitude,gcj_lng,gcj_lat,speed,direction,altitude,recorded_at,recorded_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&ev.device_id)
@@ -380,9 +380,9 @@ pub async fn ingest_position(db: &SqlitePool, ev: PositionEvent) -> bool {
     .is_ok()
 }
 
-pub async fn count_pending(db: &SqlitePool, visible_all: bool, allowed: &std::collections::HashSet<String>) -> usize {
+pub async fn count_pending(db: &DbPool, visible_all: bool, allowed: &std::collections::HashSet<String>) -> usize {
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT channel_id,device_id FROM alarms WHERE status='pending'")
+        wvp_storage::db::query_as("SELECT channel_id,device_id FROM alarms WHERE status='pending'")
             .fetch_all(db)
             .await
             .unwrap_or_default();
@@ -467,8 +467,8 @@ pub async fn list_alarms(
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT al.id,al.device_id,d.name AS device_name,al.channel_id,c.name AS channel_name,al.channel_code,al.alarm_time,al.alarm_epoch,al.alarm_priority,al.alarm_method,al.alarm_type,al.description,al.longitude,al.latitude,al.status,al.confirmed_by,al.confirmed_at,al.snapshot_path,al.record_id,al.created FROM alarms al LEFT JOIN devices d ON d.id=al.device_id LEFT JOIN channels c ON c.channel_id=al.channel_id WHERE (?1 IS NULL OR al.status=?1) AND (?2 IS NULL OR al.device_id=?2) AND (?3 IS NULL OR al.alarm_priority=?3) AND (?4 IS NULL OR al.alarm_epoch>=?4) AND (?5 IS NULL OR al.alarm_epoch<=?5) ORDER BY al.alarm_epoch DESC, al.rowid DESC LIMIT 300",
+    let rows = wvp_storage::db::query(
+        "SELECT al.id,al.device_id,d.name AS device_name,al.channel_id,c.name AS channel_name,al.channel_code,al.alarm_time,al.alarm_epoch,al.alarm_priority,al.alarm_method,al.alarm_type,al.description,al.longitude,al.latitude,al.status,al.confirmed_by,al.confirmed_at,al.snapshot_path,al.record_id,al.created FROM alarms al LEFT JOIN devices d ON d.id=al.device_id LEFT JOIN channels c ON c.channel_id=al.channel_id WHERE (?1 IS NULL OR al.status=?1) AND (?2 IS NULL OR al.device_id=?2) AND (?3 IS NULL OR al.alarm_priority=?3) AND (?4 IS NULL OR al.alarm_epoch>=?4) AND (?5 IS NULL OR al.alarm_epoch<=?5) ORDER BY al.alarm_epoch DESC, al.id DESC LIMIT 300",
     )
     .bind(q.status.as_deref().filter(|s| !s.is_empty()))
     .bind(q.device_id.as_deref().filter(|s| !s.is_empty()))
@@ -483,7 +483,7 @@ pub async fn list_alarms(
         let ch: String = r.get("channel_id");
         let dev: String = r.get("device_id");
         if !all_ch && (ch.is_empty() || !allowed.contains(&ch)) {
-            let dev_ok: bool = sqlx::query_scalar(
+            let dev_ok: bool = wvp_storage::db::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN (?, 'device:' || ?))",
             )
             .bind(&user)
@@ -549,7 +549,7 @@ pub async fn confirm_alarms(
     let mut actor = String::new();
     for id in &p.ids {
         let row: Option<(String, String)> =
-            sqlx::query_as("SELECT device_id,channel_id FROM alarms WHERE id=?")
+            wvp_storage::db::query_as("SELECT device_id,channel_id FROM alarms WHERE id=?")
                 .bind(id)
                 .fetch_optional(&a.db)
                 .await
@@ -563,7 +563,7 @@ pub async fn confirm_alarms(
     let now = now_epoch();
     let mut updated = 0u64;
     for id in &p.ids {
-        let res = sqlx::query(
+        let res = wvp_storage::db::query(
             "UPDATE alarms SET status=?,confirmed_by=?,confirmed_at=? WHERE id=?",
         )
         .bind(next_status)
@@ -596,7 +596,7 @@ pub async fn get_snapshot(
     Path(id): Path<String>,
 ) -> Result<Response<Body>, Code> {
     let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT device_id,channel_id,snapshot_path FROM alarms WHERE id=?")
+        wvp_storage::db::query_as("SELECT device_id,channel_id,snapshot_path FROM alarms WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -633,7 +633,7 @@ fn valid_tile_url(raw: &str) -> bool {
 
 pub async fn get_map_config(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let row = sqlx::query(
+    let row = wvp_storage::db::query(
         "SELECT tile_url,coord_system,center_lng,center_lat,zoom FROM map_config WHERE id=1",
     )
     .fetch_optional(&a.db)
@@ -701,7 +701,7 @@ pub async fn save_map_config(
     {
         return Err(Code::BAD_REQUEST);
     }
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO map_config(id,tile_url,coord_system,center_lng,center_lat,zoom) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET tile_url=excluded.tile_url,coord_system=excluded.coord_system,center_lng=excluded.center_lng,center_lat=excluded.center_lat,zoom=excluded.zoom,updated=CURRENT_TIMESTAMP",
     )
     .bind(p.tile_url.trim())
@@ -749,7 +749,7 @@ pub async fn convert_coords(
 
 pub async fn list_positions(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT d.id,d.name,p.longitude,p.latitude,p.gcj_lng,p.gcj_lat,p.speed,p.direction,p.altitude,p.recorded_at,p.recorded_epoch FROM devices d JOIN mobile_positions p ON p.id=(SELECT MAX(id) FROM mobile_positions WHERE device_id=d.id) WHERE d.source_type IN ('gb28181','jt808') AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY p.recorded_epoch DESC",
     )
     .bind(&user)
@@ -797,7 +797,7 @@ pub async fn list_tracks(
     Query(q): Query<TrackQuery>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "device:list", &q.device_id).await?;
-    let rows = sqlx::query(
+    let rows = wvp_storage::db::query(
         "SELECT longitude,latitude,gcj_lng,gcj_lat,speed,direction,altitude,recorded_at,recorded_epoch FROM mobile_positions WHERE device_id=?1 AND (?2 IS NULL OR recorded_epoch>=?2) AND (?3 IS NULL OR recorded_epoch<=?3) ORDER BY recorded_epoch ASC, id ASC LIMIT 2000",
     )
     .bind(&q.device_id)

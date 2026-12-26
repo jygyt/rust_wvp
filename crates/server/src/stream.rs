@@ -8,7 +8,7 @@ use axum::{
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -88,7 +88,7 @@ pub fn mask_key(key: &str) -> String {
 }
 
 async fn gb_code_taken(
-    db: &SqlitePool,
+    db: &DbPool,
     gb_code: &str,
     exclude_proxy: Option<&str>,
     exclude_push: Option<&str>,
@@ -96,7 +96,7 @@ async fn gb_code_taken(
     if gb_code.is_empty() {
         return Ok(false);
     }
-    let p: bool = sqlx::query_scalar(
+    let p: bool = wvp_storage::db::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM stream_proxies WHERE gb_code=?1 AND (?2 IS NULL OR id!=?2))",
     )
     .bind(gb_code)
@@ -107,7 +107,7 @@ async fn gb_code_taken(
     if p {
         return Ok(true);
     }
-    sqlx::query_scalar(
+    wvp_storage::db::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM push_streams WHERE gb_code=?1 AND (?2 IS NULL OR id!=?2))",
     )
     .bind(gb_code)
@@ -146,8 +146,8 @@ impl StreamPool {
         Media::load().await
     }
 
-    pub async fn has_enabled_proxy(&self, db: &SqlitePool, stream_id: &str) -> bool {
-        sqlx::query_scalar::<_, bool>(
+    pub async fn has_enabled_proxy(&self, db: &DbPool, stream_id: &str) -> bool {
+        wvp_storage::db::query_scalar::<bool>(
             "SELECT EXISTS(SELECT 1 FROM stream_proxies WHERE stream_id=? AND enabled=1)",
         )
         .bind(stream_id)
@@ -158,7 +158,7 @@ impl StreamPool {
 
     pub async fn authorize_publish(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         live: &crate::live::Pool,
         stream_id: &str,
         supplied_key: &str,
@@ -166,7 +166,7 @@ impl StreamPool {
         if supplied_key.is_empty() {
             return false;
         }
-        let row: Option<(String, String, i64)> = sqlx::query_as(
+        let row: Option<(String, String, i64)> = wvp_storage::db::query_as(
             "SELECT channel_id,publish_key,enabled FROM push_streams WHERE stream_id=?",
         )
         .bind(stream_id)
@@ -181,14 +181,14 @@ impl StreamPool {
             return false;
         }
         let now = now_epoch();
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE push_streams SET online=1,last_publish=?,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
         )
         .bind(now)
         .bind(stream_id)
         .execute(db)
         .await;
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE channels SET status='ON',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
         )
         .bind(&channel_id)
@@ -198,11 +198,11 @@ impl StreamPool {
         true
     }
 
-    pub async fn on_stream_changed(&self, db: &SqlitePool, stream_id: &str, online: bool) {
+    pub async fn on_stream_changed(&self, db: &DbPool, stream_id: &str, online: bool) {
         if stream_id.starts_with("wvp_push_") {
             let now = now_epoch();
             if online {
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE push_streams SET online=1,last_publish=?,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
                 )
                 .bind(now)
@@ -210,21 +210,21 @@ impl StreamPool {
                 .execute(db)
                 .await;
             } else {
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE push_streams SET online=0,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
                 )
                 .bind(stream_id)
                 .execute(db)
                 .await;
             }
-            if let Ok(Some(ch)) = sqlx::query_scalar::<_, String>(
+            if let Ok(Some(ch)) = wvp_storage::db::query_scalar::<String>(
                 "SELECT channel_id FROM push_streams WHERE stream_id=?",
             )
             .bind(stream_id)
             .fetch_optional(db)
             .await
             {
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE channels SET status=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                 )
                 .bind(if online { "ON" } else { "OFF" })
@@ -233,7 +233,7 @@ impl StreamPool {
                 .await;
             }
         } else if stream_id.starts_with("wvp_proxy_") {
-            let row: Option<(String, i64, i64)> = sqlx::query_as(
+            let row: Option<(String, i64, i64)> = wvp_storage::db::query_as(
                 "SELECT channel_id,enabled,on_demand FROM stream_proxies WHERE stream_id=?",
             )
             .bind(stream_id)
@@ -252,7 +252,7 @@ impl StreamPool {
                     ("reconnecting", "OFF")
                 };
                 if online {
-                    let _ = sqlx::query(
+                    let _ = wvp_storage::db::query(
                         "UPDATE stream_proxies SET status=?,retries=0,last_error='',last_online=?,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
                     )
                     .bind(next_status)
@@ -261,7 +261,7 @@ impl StreamPool {
                     .execute(db)
                     .await;
                 } else {
-                    let _ = sqlx::query(
+                    let _ = wvp_storage::db::query(
                         "UPDATE stream_proxies SET status=?,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
                     )
                     .bind(next_status)
@@ -269,7 +269,7 @@ impl StreamPool {
                     .execute(db)
                     .await;
                 }
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE channels SET status=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                 )
                 .bind(ch_status)
@@ -280,8 +280,8 @@ impl StreamPool {
         }
     }
 
-    pub async fn start_proxy_by_id(&self, db: &SqlitePool, id: &str) -> Result<&'static str, Code> {
-        let row = sqlx::query(
+    pub async fn start_proxy_by_id(&self, db: &DbPool, id: &str) -> Result<&'static str, Code> {
+        let row = wvp_storage::db::query(
             "SELECT stream_id,url,rtp_type,enable_hls,enable_mp4,enabled FROM stream_proxies WHERE id=?",
         )
         .bind(id)
@@ -303,7 +303,7 @@ impl StreamPool {
             .await
         {
             Some(key) => {
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE stream_proxies SET proxy_key=?,status='pulling',last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(&key)
@@ -313,7 +313,7 @@ impl StreamPool {
                 Ok("pulling")
             }
             None => {
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE stream_proxies SET status='error',last_error='拉流代理调用失败',updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(id)
@@ -324,8 +324,8 @@ impl StreamPool {
         }
     }
 
-    pub async fn stop_proxy_by_id(&self, db: &SqlitePool, id: &str) -> Result<(), Code> {
-        let row: Option<(String, String, String, i64)> = sqlx::query_as(
+    pub async fn stop_proxy_by_id(&self, db: &DbPool, id: &str) -> Result<(), Code> {
+        let row: Option<(String, String, String, i64)> = wvp_storage::db::query_as(
             "SELECT channel_id,stream_id,proxy_key,enabled FROM stream_proxies WHERE id=?",
         )
         .bind(id)
@@ -344,14 +344,14 @@ impl StreamPool {
             let _ = media.del_stream_proxy(&key).await;
         }
         let next_status = if enabled != 0 { "idle" } else { "disabled" };
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE stream_proxies SET proxy_key='',status=?,updated=CURRENT_TIMESTAMP WHERE id=?",
         )
         .bind(next_status)
         .bind(id)
         .execute(db)
         .await;
-        let _ = sqlx::query(
+        let _ = wvp_storage::db::query(
             "UPDATE channels SET status='OFF',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
         )
         .bind(channel_id)
@@ -362,10 +362,10 @@ impl StreamPool {
 
     pub async fn ensure_proxy_for_live(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         channel_id: &str,
     ) -> Result<(String, Media, bool), Code> {
-        let row = sqlx::query(
+        let row = wvp_storage::db::query(
             "SELECT id,stream_id,url,rtp_type,enable_hls,enable_mp4,enabled,on_demand,proxy_key,status FROM stream_proxies WHERE channel_id=?",
         )
         .bind(channel_id)
@@ -392,7 +392,7 @@ impl StreamPool {
                 .add_stream_proxy(&stream_id, &url, rtp_type, enable_hls, enable_mp4)
                 .await
                 .ok_or(Code::BAD_GATEWAY)?;
-            let _ = sqlx::query(
+            let _ = wvp_storage::db::query(
                 "UPDATE stream_proxies SET proxy_key=?,status='pulling',last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
             )
             .bind(key)
@@ -403,9 +403,9 @@ impl StreamPool {
         Ok((stream_id, media, on_demand))
     }
 
-    pub async fn on_proxy_live_stopped(&self, db: &SqlitePool, channel_id: &str) {
+    pub async fn on_proxy_live_stopped(&self, db: &DbPool, channel_id: &str) {
         let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT id,on_demand FROM stream_proxies WHERE channel_id=?")
+            wvp_storage::db::query_as("SELECT id,on_demand FROM stream_proxies WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(db)
                 .await
@@ -420,11 +420,11 @@ impl StreamPool {
 
     pub async fn push_info_for_live(
         &self,
-        db: &SqlitePool,
+        db: &DbPool,
         channel_id: &str,
     ) -> Result<(String, Media), Code> {
         let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT stream_id,enabled FROM push_streams WHERE channel_id=?")
+            wvp_storage::db::query_as("SELECT stream_id,enabled FROM push_streams WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(db)
                 .await
@@ -439,11 +439,11 @@ impl StreamPool {
         Ok((stream_id, media))
     }
 
-    pub async fn reconcile(&self, db: &SqlitePool) -> Value {
+    pub async fn reconcile(&self, db: &DbPool) -> Value {
         let Some(media) = self.resolve_media().await else {
             return json!({"checked": 0, "online": 0, "reconnected": 0, "failed": 0});
         };
-        let rows = sqlx::query(
+        let rows = wvp_storage::db::query(
             "SELECT id,channel_id,stream_id,url,rtp_type,enable_hls,enable_mp4,retries FROM stream_proxies WHERE enabled=1 AND on_demand=0",
         )
         .fetch_all(db)
@@ -467,14 +467,14 @@ impl StreamPool {
 
             if media.online(&stream_id).await == Some(true) {
                 online += 1;
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE stream_proxies SET status='online',retries=0,last_error='',last_online=?,updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(now_epoch())
                 .bind(&id)
                 .execute(db)
                 .await;
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE channels SET status='ON',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                 )
                 .bind(&channel_id)
@@ -488,7 +488,7 @@ impl StreamPool {
                 {
                     Some(key) => {
                         reconnected += 1;
-                        let _ = sqlx::query(
+                        let _ = wvp_storage::db::query(
                             "UPDATE stream_proxies SET proxy_key=?,status='reconnecting',retries=?,last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
                         )
                         .bind(key)
@@ -499,7 +499,7 @@ impl StreamPool {
                     }
                     None => {
                         failed += 1;
-                        let _ = sqlx::query(
+                        let _ = wvp_storage::db::query(
                             "UPDATE stream_proxies SET status='error',retries=?,last_error='重连拉流失败',updated=CURRENT_TIMESTAMP WHERE id=?",
                         )
                         .bind(next_retries)
@@ -508,7 +508,7 @@ impl StreamPool {
                         .await;
                     }
                 }
-                let _ = sqlx::query(
+                let _ = wvp_storage::db::query(
                     "UPDATE channels SET status='OFF',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                 )
                 .bind(&channel_id)
@@ -528,8 +528,8 @@ impl StreamPool {
 pub async fn list_proxies(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,status,retries,last_error,last_online,created,updated FROM stream_proxies ORDER BY created DESC, rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,status,retries,last_error,last_online,created,updated FROM stream_proxies ORDER BY created DESC, id DESC",
     )
     .fetch_all(&a.db)
     .await
@@ -616,7 +616,7 @@ pub async fn create_proxy(
     let initial_status = if !p.enabled { "disabled" } else { "idle" };
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,'','','proxy','OFF',0)",
     )
     .bind(&channel_id)
@@ -624,10 +624,10 @@ pub async fn create_proxy(
     .bind(ch_code)
     .bind(name)
     .bind(VIRTUAL_PROXY_DEVICE)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO stream_proxies(id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
@@ -642,7 +642,7 @@ pub async fn create_proxy(
     .bind(i64::from(p.enable_mp4))
     .bind(gb_code)
     .bind(initial_status)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -714,7 +714,7 @@ pub async fn update_proxy(
     Path(id): Path<String>,
     Json(p): Json<UpdateProxyInput>,
 ) -> Result<Code, Code> {
-    let row = sqlx::query(
+    let row = wvp_storage::db::query(
         "SELECT channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code FROM stream_proxies WHERE id=?",
     )
     .bind(&id)
@@ -778,14 +778,14 @@ pub async fn update_proxy(
     };
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("UPDATE channels SET name=?,code=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?")
+    wvp_storage::db::query("UPDATE channels SET name=?,code=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?")
         .bind(&next_name)
         .bind(ch_code)
         .bind(&channel_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE stream_proxies SET name=?,url=?,rtp_type=?,enabled=?,on_demand=?,enable_hls=?,enable_mp4=?,gb_code=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&next_name)
@@ -797,7 +797,7 @@ pub async fn update_proxy(
     .bind(i64::from(next_mp4))
     .bind(&next_gb)
     .bind(&id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -831,7 +831,7 @@ pub async fn start_proxy(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
-    let ch: String = sqlx::query_scalar("SELECT channel_id FROM stream_proxies WHERE id=?")
+    let ch: String = wvp_storage::db::query_scalar("SELECT channel_id FROM stream_proxies WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -848,7 +848,7 @@ pub async fn stop_proxy(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Code, Code> {
-    let ch: String = sqlx::query_scalar("SELECT channel_id FROM stream_proxies WHERE id=?")
+    let ch: String = wvp_storage::db::query_scalar("SELECT channel_id FROM stream_proxies WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -866,7 +866,7 @@ pub async fn delete_proxy(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Code, Code> {
-    let ch: String = sqlx::query_scalar("SELECT channel_id FROM stream_proxies WHERE id=?")
+    let ch: String = wvp_storage::db::query_scalar("SELECT channel_id FROM stream_proxies WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -876,14 +876,14 @@ pub async fn delete_proxy(
     let _ = a.streams.stop_proxy_by_id(&a.db, &id).await;
     a.live.revoke_channel(&ch).await;
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("DELETE FROM stream_proxies WHERE id=?")
+    wvp_storage::db::query("DELETE FROM stream_proxies WHERE id=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM channels WHERE channel_id=?")
+    wvp_storage::db::query("DELETE FROM channels WHERE channel_id=?")
         .bind(&ch)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -894,8 +894,8 @@ pub async fn delete_proxy(
 pub async fn list_push(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = sqlx::query(
-        "SELECT id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online,last_publish,created,updated FROM push_streams ORDER BY created DESC, rowid DESC",
+    let rows = wvp_storage::db::query(
+        "SELECT id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online,last_publish,created,updated FROM push_streams ORDER BY created DESC, id DESC",
     )
     .fetch_all(&a.db)
     .await
@@ -959,7 +959,7 @@ pub async fn create_push(
         return Err(Code::CONFLICT);
     }
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM push_streams WHERE stream_name=?)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM push_streams WHERE stream_name=?)")
             .bind(stream_name)
             .fetch_one(&a.db)
             .await
@@ -978,7 +978,7 @@ pub async fn create_push(
     };
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,?,?,?,'','','push','OFF',0)",
     )
     .bind(&channel_id)
@@ -986,10 +986,10 @@ pub async fn create_push(
     .bind(ch_code)
     .bind(name)
     .bind(VIRTUAL_PUSH_DEVICE)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO push_streams(id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online) VALUES(?,?,?,?,?,?,?,?,0)",
     )
     .bind(&id)
@@ -1000,7 +1000,7 @@ pub async fn create_push(
     .bind(&publish_key)
     .bind(i64::from(p.enabled))
     .bind(gb_code)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -1050,7 +1050,7 @@ pub async fn update_push(
     Path(id): Path<String>,
     Json(p): Json<UpdatePushInput>,
 ) -> Result<Code, Code> {
-    let row = sqlx::query(
+    let row = wvp_storage::db::query(
         "SELECT channel_id,name,stream_id,enabled,gb_code FROM push_streams WHERE id=?",
     )
     .bind(&id)
@@ -1093,21 +1093,21 @@ pub async fn update_push(
     };
 
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("UPDATE channels SET name=?,code=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?")
+    wvp_storage::db::query("UPDATE channels SET name=?,code=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?")
         .bind(&next_name)
         .bind(ch_code)
         .bind(&channel_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query(
+    wvp_storage::db::query(
         "UPDATE push_streams SET name=?,enabled=?,gb_code=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&next_name)
     .bind(i64::from(next_enabled))
     .bind(&next_gb)
     .bind(&id)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -1132,7 +1132,7 @@ pub async fn reveal_push_key(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT channel_id,stream_id,publish_key FROM push_streams WHERE id=?")
+        wvp_storage::db::query_as("SELECT channel_id,stream_id,publish_key FROM push_streams WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -1159,7 +1159,7 @@ pub async fn rotate_push_key(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT channel_id,stream_id FROM push_streams WHERE id=?")
+        wvp_storage::db::query_as("SELECT channel_id,stream_id FROM push_streams WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -1169,7 +1169,7 @@ pub async fn rotate_push_key(
     };
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
     let next_key = random_hex32();
-    sqlx::query("UPDATE push_streams SET publish_key=?,updated=CURRENT_TIMESTAMP WHERE id=?")
+    wvp_storage::db::query("UPDATE push_streams SET publish_key=?,updated=CURRENT_TIMESTAMP WHERE id=?")
         .bind(&next_key)
         .bind(&id)
         .execute(&a.db)
@@ -1193,7 +1193,7 @@ pub async fn delete_push(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Code, Code> {
-    let ch: String = sqlx::query_scalar("SELECT channel_id FROM push_streams WHERE id=?")
+    let ch: String = wvp_storage::db::query_scalar("SELECT channel_id FROM push_streams WHERE id=?")
         .bind(&id)
         .fetch_optional(&a.db)
         .await
@@ -1202,14 +1202,14 @@ pub async fn delete_push(
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
     a.live.revoke_channel(&ch).await;
     let mut tx = a.db.begin().await.map_err(internal)?;
-    sqlx::query("DELETE FROM push_streams WHERE id=?")
+    wvp_storage::db::query("DELETE FROM push_streams WHERE id=?")
         .bind(&id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM channels WHERE channel_id=?")
+    wvp_storage::db::query("DELETE FROM channels WHERE channel_id=?")
         .bind(&ch)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;

@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use wvp_storage::DbPool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_epoch() -> i64 {
@@ -50,7 +50,7 @@ pub async fn create(
         return Err(Code::BAD_REQUEST);
     }
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
             .bind(&p.channel_id)
             .fetch_one(&a.db)
             .await
@@ -61,7 +61,7 @@ pub async fn create(
     let id = format!("{:016x}", rand::random::<u64>());
     let secret = format!("{:032x}", rand::random::<u128>());
     let expires_at = now_epoch().saturating_add(ttl as i64);
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO share_tokens(id,token,channel_id,profile,label,created_by,expires_at,revoked) VALUES(?,?,?,?,?,?,?,0)",
     )
     .bind(&id)
@@ -101,8 +101,8 @@ pub async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
     let (all_ch, allowed_ch) =
         auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
-    let rows = sqlx::query(
-        "SELECT s.id,s.channel_id,c.name AS channel_name,s.profile,s.label,s.created_by,s.expires_at,s.revoked,s.created FROM share_tokens s LEFT JOIN channels c ON c.channel_id=s.channel_id ORDER BY s.rowid DESC LIMIT 200",
+    let rows = wvp_storage::db::query(
+        "SELECT s.id,s.channel_id,c.name AS channel_name,s.profile,s.label,s.created_by,s.expires_at,s.revoked,s.created FROM share_tokens s LEFT JOIN channels c ON c.channel_id=s.channel_id ORDER BY s.created DESC, s.id DESC LIMIT 200",
     )
     .fetch_all(&a.db)
     .await
@@ -143,7 +143,7 @@ pub async fn revoke(
 ) -> Result<Code, Code> {
     let caller = auth::account(&a, &h).await?;
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT channel_id,created_by FROM share_tokens WHERE id=?")
+        wvp_storage::db::query_as("SELECT channel_id,created_by FROM share_tokens WHERE id=?")
             .bind(&id)
             .fetch_optional(&a.db)
             .await
@@ -157,7 +157,7 @@ pub async fn revoke(
     if !can {
         return Err(Code::FORBIDDEN);
     }
-    sqlx::query("UPDATE share_tokens SET revoked=1 WHERE id=?")
+    wvp_storage::db::query("UPDATE share_tokens SET revoked=1 WHERE id=?")
         .bind(&id)
         .execute(&a.db)
         .await
@@ -176,11 +176,11 @@ struct ActiveShare {
     expires_at: i64,
 }
 
-async fn lookup_active(db: &SqlitePool, share_token: &str) -> Result<ActiveShare, Code> {
+async fn lookup_active(db: &DbPool, share_token: &str) -> Result<ActiveShare, Code> {
     if share_token.len() != 32 || !share_token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Code::UNAUTHORIZED);
     }
-    let row = sqlx::query(
+    let row = wvp_storage::db::query(
         "SELECT s.id,s.channel_id,c.name AS channel_name,s.profile,s.label,s.expires_at,s.revoked FROM share_tokens s JOIN channels c ON c.channel_id=s.channel_id WHERE s.token=?",
     )
     .bind(share_token)
@@ -293,7 +293,7 @@ pub async fn public_stop(
         return Ok(Code::NO_CONTENT);
     }
     if let Some((id, channel_id)) =
-        sqlx::query_as::<_, (String, String)>("SELECT id,channel_id FROM share_tokens WHERE token=?")
+        wvp_storage::db::query_as::<(String, String)>("SELECT id,channel_id FROM share_tokens WHERE token=?")
             .bind(&p.token)
             .fetch_optional(&a.db)
             .await
@@ -307,12 +307,12 @@ pub async fn public_stop(
 }
 
 pub async fn count_active(
-    db: &SqlitePool,
+    db: &DbPool,
     visible_all: bool,
     visible_channels: &std::collections::HashSet<String>,
 ) -> usize {
     let now = now_epoch();
-    let Ok(channels) = sqlx::query_scalar::<_, String>(
+    let Ok(channels) = wvp_storage::db::query_scalar::<String>(
         "SELECT channel_id FROM share_tokens WHERE revoked=0 AND expires_at>?",
     )
     .bind(now)

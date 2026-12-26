@@ -1,6 +1,15 @@
 use super::*;
 use axum::{body::Body, http::Request, response::Response};
 use tower::ServiceExt;
+fn cookie(res: &Response) -> String {
+    res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
 async fn call(a: &App, route: &str, cookie: &str, p: Option<Value>) -> Response {
     let request = Request::builder()
         .method(if p.is_some() { "POST" } else { "GET" })
@@ -91,7 +100,7 @@ async fn lifecycle() {
         call(&a, "devices", c, Some(device.clone())).await.status(),
         409
     );
-    sqlx::query("UPDATE role_channel_scopes SET scope='other' WHERE role='administrator'")
+    wvp_storage::db::query("UPDATE role_channel_scopes SET scope='other' WHERE role='administrator'")
         .execute(&a.db)
         .await
         .unwrap();
@@ -374,7 +383,7 @@ async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
         ("ch-b", "34020000001320000001", "34020000001320000012", "西门通道B"),
         ("ch-c", "34020000001320000002", "34020000001320000013", "北门通道C"),
     ] {
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES(?,?,?,?,'root','ON',1)",
         )
         .bind(cid)
@@ -623,15 +632,14 @@ async fn legacy_admin_db_upgrades_cleanly_to_rbac() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}/legacy.db?mode=rwc", dir.path().display());
     {
-        let old = SqlitePool::connect(&url).await.unwrap();
-        sqlx::raw_sql(
+        let old = DbPool::connect(&url).await.unwrap();
+        old.execute_raw(
             "CREATE TABLE sessions(k TEXT PRIMARY KEY,v TEXT NOT NULL,deadline REAL);
              CREATE TABLE admins(id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL);
              CREATE TABLE grants(account TEXT,role TEXT,action TEXT,scope TEXT,PRIMARY KEY(account,role,action,scope));
              CREATE TABLE applied_changes(name TEXT PRIMARY KEY);
              INSERT INTO applied_changes VALUES('live-v1'),('controls-v1');",
         )
-        .execute(&old)
         .await
         .unwrap();
         let hash = argon2::Argon2::default()
@@ -643,7 +651,7 @@ async fn legacy_admin_db_upgrades_cleanly_to_rbac() {
             )
             .unwrap()
             .to_string();
-        sqlx::query("INSERT INTO admins VALUES(1,?)")
+        wvp_storage::db::query("INSERT INTO admins VALUES(1,?)")
             .bind(hash)
             .execute(&old)
             .await
@@ -715,7 +723,7 @@ async fn t01_audit_overview_sip_trace_and_revocable_share_kicks_zlm() {
         .status(),
         201
     );
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-1','34020000001320000001','34020000001320000011','南门入口','root','ON',1)",
     )
     .execute(&a.db)
@@ -1324,7 +1332,7 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .unwrap()
         .to_owned();
 
-    let ch_id: String = sqlx::query_scalar(
+    let ch_id: String = wvp_storage::db::query_scalar(
         "SELECT channel_id FROM channels WHERE device_id='34020000001320000001' LIMIT 1",
     )
     .fetch_one(&a.db)
@@ -1688,7 +1696,7 @@ async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
         .unwrap()
         .to_owned();
 
-    let ch_id: String = sqlx::query_scalar(
+    let ch_id: String = wvp_storage::db::query_scalar(
         "SELECT channel_id FROM channels WHERE device_id='34020000001320000001' LIMIT 1",
     )
     .fetch_one(&a.db)
@@ -1922,7 +1930,7 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
         .unwrap()
         .to_owned();
 
-    let ch_id: String = sqlx::query_scalar(
+    let ch_id: String = wvp_storage::db::query_scalar(
         "SELECT channel_id FROM channels WHERE device_id='34020000001320000001' LIMIT 1",
     )
     .fetch_one(&a.db)
@@ -2208,7 +2216,7 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
         .status(),
         201
     );
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-a','34020000001320000001','34020000001320000011','一楼','root','ON',1),('ch-b','34020000001320000001','34020000001320000012','二楼','root','ON',1)",
     )
     .execute(&a.db)
@@ -3005,13 +3013,13 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
         ("34020000001320000001", "ch-al-1", "34020000001320000101", "东门球机"),
         ("34020000001320000002", "ch-al-2", "34020000001320000102", "西门枪机"),
     ] {
-        sqlx::query("INSERT INTO devices(id,name) VALUES(?,?)")
+        wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?)")
             .bind(dev)
             .bind(name)
             .execute(&a.db)
             .await
             .unwrap();
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES(?,?,?,?,?,'ON',1)",
         )
         .bind(ch)
@@ -3024,7 +3032,7 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
         .unwrap();
     }
     let alarm_epoch = 1_766_656_800i64; // 2025-12-25T10:00:00Z
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES('rec-link-1','ch-al-1','wvp_snap_1','a.mp4','/tmp/a.mp4',1024,?,120,'local')",
     )
     .bind(alarm_epoch - 30)
@@ -3468,32 +3476,32 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     assert_eq!(res_gk["cascade_ip"], "192.168.99.11");
 
     // A restarted controller must keep an orphan until its specific ZLM is reachable.
-    sqlx::query("INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node,updated)
+    wvp_storage::db::query("INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node,updated)
         VALUES('late-close','ch','dev','code','wvp_late','123',30002,'','','','','udp',2,0,'missing',datetime('now','-60 seconds'))")
         .execute(&a.db).await.unwrap();
     assert_eq!(a.live.recover(a.db.clone(), a.presence.clone(), Some(zlm::Media::local(addr_a))).await, 0);
-    let moved = sqlx::query("UPDATE active_dialogs SET zlm_node='node-b' WHERE call_id='late-close'")
+    let moved = wvp_storage::db::query("UPDATE active_dialogs SET zlm_node='node-b' WHERE call_id='late-close'")
         .execute(&a.db).await.unwrap();
     assert_eq!(moved.rows_affected(), 1);
     a.media.probe_all(&a.db, &a.presence, &a.live).await;
-    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM active_dialogs WHERE call_id='late-close'")
+    let remaining: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM active_dialogs WHERE call_id='late-close'")
         .fetch_one(&a.db).await.unwrap();
     assert_eq!(remaining, 0);
 
     // Equal candidates rotate on every call, including after other scheduling requests.
-    sqlx::query("UPDATE media_nodes SET active_streams=1").execute(&a.db).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET active_streams=1").execute(&a.db).await.unwrap();
     let mut order = Vec::new();
     for _ in 0..6 {
         let selected = a.media.select_media(&a.db, &a.live, "lan", None, None).await.unwrap();
         order.push(selected.node_id().to_owned());
     }
     assert!(order.windows(2).all(|w| w[0] != w[1]));
-    sqlx::query("UPDATE media_nodes SET weight=200 WHERE id='node-b'").execute(&a.db).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET weight=200 WHERE id='node-b'").execute(&a.db).await.unwrap();
     let selected = a.media.select_media(&a.db, &a.live, "lan", None, None).await.unwrap();
     assert_eq!(selected.node_id(), "node-b");
-    sqlx::query("UPDATE media_nodes SET max_streams=1").execute(&a.db).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET max_streams=1").execute(&a.db).await.unwrap();
     assert!(a.media.select_media(&a.db, &a.live, "lan", None, None).await.is_none());
-    sqlx::query("UPDATE media_nodes SET max_streams=100,weight=100").execute(&a.db).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET max_streams=100,weight=100").execute(&a.db).await.unwrap();
 
     // Seed an active live session bound to node-b, then shut down node-b -> probe must detect offline,
     // evict node-b sessions, and subsequent scheduling MUST fail over to node-a!
@@ -3566,13 +3574,13 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
     let dev_id = "34020000001320000001";
     let ch_code = "34020000001320000101";
     let ch_id = "ch-cas-1";
-    sqlx::query("INSERT INTO devices(id,name) VALUES(?,?)")
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?)")
         .bind(dev_id)
         .bind("南门高清球机")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,status,revision) VALUES(?,?,?,?,?,'340200','ON',1)",
     )
     .bind(ch_id)
@@ -3583,7 +3591,7 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
     .execute(&a.db)
     .await
     .unwrap();
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,status,revision) VALUES('ch-cas-2',?,'34020000001320000102','南门入口2号',?,'340200','ON',1)",
     )
     .bind(dev_id)
@@ -4065,11 +4073,11 @@ async fn t12_prometheus_metrics_and_tracing_correlation_redaction() {
     let a = init(&url).await.unwrap();
 
     // Seed 2 devices (1 online via presence) + 1 media node with RTP headroom + 1 active live source.
-    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','东门'),('34020000001320000002','西门')")
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','东门'),('34020000001320000002','西门')")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO media_nodes(id,name,url,secret,allow_plain_http,rtp_port_min,rtp_port_max,rtp_ports_used,enabled,status) VALUES('m1','节点1','http://127.0.0.1:8080','s1',1,30000,30100,10,1,'online')",
     )
     .execute(&a.db)
@@ -4174,11 +4182,11 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
         .to_owned();
     let admin_tok = admin.strip_prefix("wvp=").unwrap().to_owned();
 
-    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','东门')")
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','东门')")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query(
+    wvp_storage::db::query(
         "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-s3-1','34020000001320000001','34020000001320000101','东门主摄','34020000001320000001','ON',1)",
     )
     .execute(&a.db)
@@ -5225,7 +5233,7 @@ async fn t17_dual_instance_fencing_forwarding_and_multidialect_parity() {
     assert_eq!(forwarded["updated"], true);
 
     let saved: (String, String, i64) =
-        sqlx::query_as("SELECT device_status,device_reason,lease_epoch FROM devices WHERE id=?")
+        wvp_storage::db::query_as("SELECT device_status,device_reason,lease_epoch FROM devices WHERE id=?")
             .bind(dev)
             .fetch_one(&node_a.db)
             .await
@@ -6597,11 +6605,11 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
     let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
 
     // Seed two devices/channels & an active viewer on ch-ai-1
-    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','AI-NVR')")
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','AI-NVR')")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-ai-1','34020000001320000001','34020000001320000001','授权通道1','34020000001320000001','ON',1),('ch-ai-2','34020000001320000001','34020000001320000002','越权通道2','34020000001320000001','ON',1)")
+    wvp_storage::db::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-ai-1','34020000001320000001','34020000001320000001','授权通道1','34020000001320000001','ON',1),('ch-ai-2','34020000001320000001','34020000001320000002','越权通道2','34020000001320000001','ON',1)")
         .execute(&a.db)
         .await
         .unwrap();
@@ -6715,7 +6723,7 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
     assert_eq!(cfv["status"], "executed");
     assert_eq!(a.live.count_viewers_by_owner(op_tok).await, 0);
 
-    let audit_rows: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_logs")
+    let audit_rows: Vec<String> = wvp_storage::db::query_scalar("SELECT action FROM audit_logs")
         .fetch_all(&a.db)
         .await
         .unwrap();
@@ -6733,15 +6741,15 @@ async fn opt_legacy_password_upgrade_and_login_rate_limit() {
     let a = init(&url).await.unwrap();
 
     // Seed migrated legacy user with MD5("123456") = e10adc3949ba59abbe56e057f20f883e
-    sqlx::query("INSERT INTO roles(name,description) VALUES('legacy_role','迁移')")
+    wvp_storage::db::query("INSERT INTO roles(name,description) VALUES('legacy_role','迁移')")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(username,hash,disabled) VALUES('legacy_u','legacy_upgrade$md5:e10adc3949ba59abbe56e057f20f883e',0)")
+    wvp_storage::db::query("INSERT INTO users(username,hash,disabled) VALUES('legacy_u','legacy_upgrade$md5:e10adc3949ba59abbe56e057f20f883e',0)")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO user_roles(username,role) VALUES('legacy_u','legacy_role')")
+    wvp_storage::db::query("INSERT INTO user_roles(username,role) VALUES('legacy_u','legacy_role')")
         .execute(&a.db)
         .await
         .unwrap();
@@ -6755,7 +6763,7 @@ async fn opt_legacy_password_upgrade_and_login_rate_limit() {
     );
     let ok1 = call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"}))).await;
     assert_eq!(ok1.status(), 204);
-    let upgraded: String = sqlx::query_scalar("SELECT hash FROM users WHERE username='legacy_u'")
+    let upgraded: String = wvp_storage::db::query_scalar("SELECT hash FROM users WHERE username='legacy_u'")
         .fetch_one(&a.db)
         .await
         .unwrap();
@@ -6794,11 +6802,11 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
     let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
     let admin_tok = admin.strip_prefix("wvp=").unwrap();
 
-    sqlx::query("INSERT INTO devices(id,name) VALUES('34020000001320000055','H265球机')")
+    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES('34020000001320000055','H265球机')")
         .execute(&a.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-hevc','34020000001320000055','34020000001320000055','4K主通道','34020000001320000055','ON',1)")
+    wvp_storage::db::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-hevc','34020000001320000055','34020000001320000055','4K主通道','34020000001320000055','ON',1)")
         .execute(&a.db)
         .await
         .unwrap();
@@ -7295,12 +7303,12 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
             .status(),
         204
     );
-    let left_devs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id=?")
+    let left_devs: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM devices WHERE id=?")
         .bind(dev_id)
         .fetch_one(&app.db)
         .await
         .unwrap();
-    let left_chs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+    let left_chs: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
         .bind(dev_id)
         .fetch_one(&app.db)
         .await
@@ -7763,7 +7771,7 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
 
     // Seed cloud records for both channels
     for (rid, cid, st) in [("r1", &ch1, 1700000100i64), ("r2", &ch2, 1700000200i64)] {
-        sqlx::query(
+        wvp_storage::db::query(
             "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,120,'local')",
         )
         .bind(rid)
@@ -7883,7 +7891,8 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
 async fn runtime_storage_refuses_fallback_without_exposing_urls() {
     assert!(store::parse_storage_config(None, None, Some("postgres")).is_err());
     let cfg = store::parse_storage_config(None, None, None).unwrap();
-    assert!(runtime_storage(&cfg).await.unwrap().is_none());
+    let rs = runtime_storage(&cfg).await.unwrap();
+    assert!(!rs.is_redis() && !rs.is_postgres());
     for (db, session) in [
         ("postgres://user:private@localhost/db", "database"),
         ("sqlite::memory:", "rediss://:private@localhost:6379"),
@@ -7920,10 +7929,829 @@ async fn redis_startup_requires_pong_after_auth_and_select() {
         });
         let result = runtime_storage(&cfg).await;
         if ok {
-            assert!(matches!(result, Ok(Some(_))));
+            assert!(result.is_ok_and(|r| r.is_redis() && !r.is_postgres()));
         } else {
             assert!(result.is_err());
         }
         task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redis() {
+    use futures_core::Stream;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("p17_revoke.db").display()
+    );
+    let app = init(&db_url).await.unwrap();
+
+    // 1. Setup admin, device, two channels, watcher role, and two operators.
+    let setup = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(setup.status(), Code::NO_CONTENT);
+    let admin_cookie = cookie(&setup);
+
+    let dev_id = "34020000001320007701";
+    assert_eq!(
+        call(
+            &app,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id": dev_id, "name": "撤权测试NVR"})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+    for (cid, code, name) in [
+        ("ch-rev-1", "34020000001310007701", "东门通道1"),
+        ("ch-rev-2", "34020000001310007702", "西门通道2"),
+    ] {
+        wvp_storage::db::query(
+            "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES(?,?,?,?,?,'ON',1)",
+        )
+        .bind(cid)
+        .bind(dev_id)
+        .bind(code)
+        .bind(name)
+        .bind(dev_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "watcher",
+                "description": "动态撤权测试角色",
+                "actions": ["device:list", "live:play", "ptz:control"],
+                "scopes": ["ch-rev-1", "ch-rev-2"],
+            })),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+    for u in ["op_rev", "op_dis"] {
+        assert_eq!(
+            call(
+                &app,
+                "users",
+                &admin_cookie,
+                Some(json!({"username": u, "password": "OperatorPassword123", "roles": ["watcher"]})),
+            )
+            .await
+            .status(),
+            Code::CREATED
+        );
+    }
+
+    // 2. Multi-session login for op_rev: web cookie + compat Bearer access-token.
+    let op_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "op_rev", "password": "OperatorPassword123"})),
+    )
+    .await;
+    assert_eq!(op_login.status(), Code::NO_CONTENT);
+    let op_cookie = cookie(&op_login);
+    let op_tok = op_cookie.strip_prefix("wvp=").unwrap().to_owned();
+
+    let (compat_tok, _, _) = auth::login_issue_token(&app, "op_rev", "OperatorPassword123")
+        .await
+        .unwrap();
+    let compat_tv = TokenValue::new(&compat_tok);
+    assert!(
+        auth::authorize_with_token(&app, &compat_tv, "live:play", "ch-rev-2")
+            .await
+            .is_ok()
+    );
+
+    // 3. Mock ZLM capturing /index/api/kick_session.
+    let (kick_tx, mut kick_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let zlm_app = Router::new().route(
+        "/index/api/kick_session",
+        post(move |body: String| {
+            let kick_tx = kick_tx.clone();
+            async move {
+                let _ = kick_tx.send(body).await;
+                Json(json!({"code": 0}))
+            }
+        }),
+    );
+    let zlm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_addr = zlm_listener.local_addr().unwrap();
+    let zlm_srv = tokio::spawn(async move {
+        axum::serve(zlm_listener, zlm_app).await.unwrap();
+    });
+    let media = zlm::Media::local(zlm_addr);
+
+    // Attach active live AND playback sessions on both ch-rev-1 and ch-rev-2.
+    let (lease_l1, stream_l1) = app
+        .live
+        .seed_ready_for_test("ch-rev-1", &op_tok, "op_rev", media.clone())
+        .await;
+    let tok_l1 = app.live.issue_token("ch-rev-1", &lease_l1, &op_tok).await.unwrap();
+    assert!(app.live.authorize_play(&stream_l1, &tok_l1, "zlm-live-1").await);
+
+    let (lease_l2, stream_l2) = app
+        .live
+        .seed_ready_for_test("ch-rev-2", &op_tok, "op_rev", media.clone())
+        .await;
+    let tok_l2 = app.live.issue_token("ch-rev-2", &lease_l2, &op_tok).await.unwrap();
+    assert!(app.live.authorize_play(&stream_l2, &tok_l2, "zlm-live-2").await);
+    app.record
+        .insert_ready_playback_for_test(
+            "lease-p1",
+            "ch-rev-1",
+            &op_tok,
+            "op_rev",
+            "wvp_pb_1",
+            "zlm-pb-1",
+            media.clone(),
+        )
+        .await;
+    app.record
+        .insert_ready_playback_for_test(
+            "lease-p2",
+            "ch-rev-2",
+            &op_tok,
+            "op_rev",
+            "wvp_pb_2",
+            "zlm-pb-2",
+            media.clone(),
+        )
+        .await;
+
+    // 4. Open SSE stream for op_rev before role narrowing.
+    let sse_res = call(&app, "events", &op_cookie, None).await;
+    assert_eq!(sse_res.status(), Code::OK);
+    let mut sse_body = sse_res.into_body().into_data_stream();
+
+    async fn read_sse_chunk(
+        stream: &mut (impl Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+        ms: u64,
+    ) -> Option<String> {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(ms),
+            std::future::poll_fn(|cx| match Pin::new(&mut *stream).poll_next(cx) {
+                Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(String::from_utf8_lossy(&b).into_owned())),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(_))) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    let connected = read_sse_chunk(&mut sse_body, 1500).await.unwrap_or_default();
+    assert!(connected.contains("connected"), "expected connected frame: {connected}");
+
+    // 5. Role scope narrowing: remove ch-rev-2 from watcher.
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "watcher",
+                "description": "仅保留东门通道1",
+                "actions": ["device:list", "live:play", "ptz:control"],
+                "scopes": ["ch-rev-1"],
+            })),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+
+    // Both live AND playback ZLM sessions for ch-rev-2 MUST be kicked immediately; ch-rev-1 stays alive!
+    let mut kicked_bodies = Vec::new();
+    for _ in 0..2 {
+        let body = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+            .await
+            .expect("expected kick for revoked channel")
+            .unwrap();
+        kicked_bodies.push(body);
+    }
+    assert!(kicked_bodies.iter().any(|b| b.contains("id=zlm-live-2")), "{kicked_bodies:?}");
+    assert!(kicked_bodies.iter().any(|b| b.contains("id=zlm-pb-2")), "{kicked_bodies:?}");
+    assert!(kick_rx.try_recv().is_err(), "ch-rev-1 must not be kicked yet");
+    assert!(app.record.has_playback_for_test("lease-p1").await);
+    assert!(!app.record.has_playback_for_test("lease-p2").await);
+
+    // Compat token MUST also immediately lose ch-rev-2 access while keeping ch-rev-1.
+    assert_eq!(
+        auth::authorize_with_token(&app, &compat_tv, "live:play", "ch-rev-2").await,
+        Err(Code::FORBIDDEN)
+    );
+    assert!(
+        auth::authorize_with_token(&app, &compat_tv, "live:play", "ch-rev-1")
+            .await
+            .is_ok()
+    );
+
+    // Publish event for revoked ch-rev-2 then allowed ch-rev-1: SSE MUST drop ch-rev-2 and deliver ch-rev-1!
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    app.events.publish_channels_changed("", Some("ch-rev-2"), "updated");
+    app.events.publish_channels_changed("", Some("ch-rev-1"), "updated");
+    let sse_ev = read_sse_chunk(&mut sse_body, 1500).await.unwrap_or_default();
+    assert!(sse_ev.contains("ch-rev-1"), "expected ch-rev-1 frame: {sse_ev}");
+    assert!(!sse_ev.contains("ch-rev-2"), "revoked ch-rev-2 must be filtered: {sse_ev}");
+
+    // 6. Action revocation: remove ptz:control -> Sa-Token permissions update immediately!
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "watcher",
+                "description": "仅查看",
+                "actions": ["device:list", "live:play"],
+                "scopes": ["ch-rev-1"],
+            })),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+    assert_eq!(
+        auth::authorize_with_token(&app, &compat_tv, "ptz:control", "ch-rev-1").await,
+        Err(Code::FORBIDDEN)
+    );
+
+    // 7. Kick op_rev: invalidates BOTH cookie and compat token, kicks remaining live+playback, and closes SSE!
+    let kick_res = call(&app, "users/op_rev/kick", &admin_cookie, Some(json!({}))).await;
+    assert_eq!(kick_res.status(), Code::OK);
+    let kick_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(kick_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kick_json["revoked_leases"], 1);
+    assert_eq!(kick_json["revoked_playbacks"], 1);
+
+    let mut kicked_final = Vec::new();
+    for _ in 0..2 {
+        let body = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+            .await
+            .expect("expected kick on user kick")
+            .unwrap();
+        kicked_final.push(body);
+    }
+    assert!(kicked_final.iter().any(|b| b.contains("id=zlm-live-1")), "{kicked_final:?}");
+    assert!(kicked_final.iter().any(|b| b.contains("id=zlm-pb-1")), "{kicked_final:?}");
+    assert_eq!(
+        auth::account_with_token(&app, &TokenValue::new(&op_tok)).await,
+        Err(Code::UNAUTHORIZED)
+    );
+    assert_eq!(
+        auth::account_with_token(&app, &compat_tv).await,
+        Err(Code::UNAUTHORIZED)
+    );
+    let revoked_frame = read_sse_chunk(&mut sse_body, 1500).await.unwrap_or_default();
+    assert!(
+        revoked_frame.contains("auth_revoked"),
+        "expected SSE auth_revoked frame on kick, got: {revoked_frame}"
+    );
+    // Stream must terminate cleanly after auth_revoked.
+    assert!(read_sse_chunk(&mut sse_body, 500).await.is_none());
+
+    // 8. Disabling op_dis immediately revokes playback, cookie, and open SSE.
+    let dis_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "op_dis", "password": "OperatorPassword123"})),
+    )
+    .await;
+    assert_eq!(dis_login.status(), Code::NO_CONTENT);
+    let dis_cookie = cookie(&dis_login);
+    let dis_tok = dis_cookie.strip_prefix("wvp=").unwrap().to_owned();
+    app.record
+        .insert_ready_playback_for_test(
+            "lease-dis",
+            "ch-rev-1",
+            &dis_tok,
+            "op_dis",
+            "wvp_pb_dis",
+            "zlm-pb-dis",
+            media.clone(),
+        )
+        .await;
+    let dis_sse = call(&app, "events", &dis_cookie, None).await;
+    assert_eq!(dis_sse.status(), Code::OK);
+    let mut dis_stream = dis_sse.into_body().into_data_stream();
+    let _ = read_sse_chunk(&mut dis_stream, 1000).await;
+
+    assert_eq!(
+        call(
+            &app,
+            "users/op_dis/access",
+            &admin_cookie,
+            Some(json!({"roles": ["watcher"], "disabled": true})),
+        )
+        .await
+        .status(),
+        Code::NO_CONTENT
+    );
+    let dis_kick = tokio::time::timeout(std::time::Duration::from_secs(2), kick_rx.recv())
+        .await
+        .expect("expected playback kick on disable")
+        .unwrap();
+    assert!(dis_kick.contains("id=zlm-pb-dis"), "{dis_kick}");
+    assert_eq!(
+        auth::account_with_token(&app, &TokenValue::new(&dis_tok)).await,
+        Err(Code::UNAUTHORIZED)
+    );
+    let dis_revoked = read_sse_chunk(&mut dis_stream, 1500).await.unwrap_or_default();
+    assert!(dis_revoked.contains("auth_revoked"), "{dis_revoked}");
+
+    zlm_srv.abort();
+
+    // 9. Verify Sa-Token dynamic permission update + kick_out over non-SQLite RedisStore (in-memory RESP2 mock).
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let kv = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<String, String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redis_url = format!("redis://{}/0", listener.local_addr().unwrap());
+    let kv_srv = kv.clone();
+    let redis_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { break };
+            let kv = kv_srv.clone();
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.into_split();
+                let mut r = BufReader::new(rh);
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let count: usize = line.trim().strip_prefix('*').and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let mut args = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let mut len_line = String::new();
+                        if r.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let len: usize = len_line.trim().strip_prefix('$').and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let mut buf = vec![0u8; len + 2];
+                        if r.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                    }
+                    let cmd = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+                    let resp = match cmd.as_str() {
+                        "PING" => "+PONG\r\n".to_owned(),
+                        "SELECT" => "+OK\r\n".to_owned(),
+                        "GET" => {
+                            let map = kv.lock().await;
+                            match args.get(1).and_then(|k| map.get(k)) {
+                                Some(v) => format!("${}\r\n{}\r\n", v.len(), v),
+                                None => "$-1\r\n".to_owned(),
+                            }
+                        }
+                        "SET" => {
+                            if let (Some(k), Some(v)) = (args.get(1), args.get(2)) {
+                                kv.lock().await.insert(k.clone(), v.clone());
+                            }
+                            "+OK\r\n".to_owned()
+                        }
+                        "DEL" => {
+                            let mut map = kv.lock().await;
+                            let removed = args.get(1).and_then(|k| map.remove(k)).is_some();
+                            format!(":{}\r\n", usize::from(removed))
+                        }
+                        "EXISTS" => {
+                            let map = kv.lock().await;
+                            let ex = args.get(1).is_some_and(|k| map.contains_key(k));
+                            format!(":{}\r\n", usize::from(ex))
+                        }
+                        "EXPIRE" | "PEXPIRE" => ":1\r\n".to_owned(),
+                        "PTTL" => ":60000\r\n".to_owned(),
+                        "RPUSH" => {
+                            let mut map = kv.lock().await;
+                            let k = args[1].clone();
+                            let mut list: Vec<String> = map.get(&k).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                            for item in args.iter().skip(2) {
+                                list.push(item.clone());
+                            }
+                            let n = list.len();
+                            map.insert(k, serde_json::to_string(&list).unwrap());
+                            format!(":{n}\r\n")
+                        }
+                        "LRANGE" => {
+                            let map = kv.lock().await;
+                            let list: Vec<String> = args.get(1).and_then(|k| map.get(k)).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                            let mut out = format!("*{}\r\n", list.len());
+                            for item in list {
+                                out.push_str(&format!("${}\r\n{}\r\n", item.len(), item));
+                            }
+                            out
+                        }
+                        "LREM" => {
+                            let mut map = kv.lock().await;
+                            if let (Some(k), Some(val)) = (args.get(1), args.get(3)) {
+                                let mut list: Vec<String> = map.get(k).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                                let before = list.len();
+                                list.retain(|x| x != val);
+                                let removed = before - list.len();
+                                map.insert(k.clone(), serde_json::to_string(&list).unwrap());
+                                format!(":{removed}\r\n")
+                            } else {
+                                ":0\r\n".to_owned()
+                            }
+                        }
+                        "LLEN" => {
+                            let map = kv.lock().await;
+                            let len = args.get(1).and_then(|k| map.get(k)).and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()).map(|v| v.len()).unwrap_or(0);
+                            format!(":{len}\r\n")
+                        }
+                        _ => "+OK\r\n".to_owned(),
+                    };
+                    if wh.write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let redis_cfg = store::redis::RedisConfig::parse_url(&redis_url).unwrap();
+    let redis_store = store::redis::RedisStore::new(redis_cfg);
+    let redis_app = init_with_storage(
+        &format!("sqlite://{}?mode=rwc", dir.path().join("p17_redis.db").display()),
+        Some(redis_store),
+    )
+    .await
+    .unwrap();
+    assert_eq!(redis_app.session_kind, "redis");
+    let r_setup = call(
+        &redis_app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(r_setup.status(), Code::NO_CONTENT);
+    let r_admin = cookie(&r_setup);
+    assert_eq!(
+        call(
+            &redis_app,
+            "roles",
+            &r_admin,
+            Some(json!({"name": "r_op", "actions": ["device:list", "ptz:control"], "scopes": ["*"]})),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+    assert_eq!(
+        call(
+            &redis_app,
+            "users",
+            &r_admin,
+            Some(json!({"username": "redis_user", "password": "OperatorPassword123", "roles": ["r_op"]})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+    let r_u_login = call(
+        &redis_app,
+        "login",
+        "",
+        Some(json!({"username": "redis_user", "password": "OperatorPassword123"})),
+    )
+    .await;
+    let r_u_tok = TokenValue::new(cookie(&r_u_login).strip_prefix("wvp=").unwrap());
+    assert!(
+        auth::authorize_with_token(&redis_app, &r_u_tok, "ptz:control", "*")
+            .await
+            .is_ok()
+    );
+    // Shrink role on Redis-backed Sa-Token -> immediately forbidden!
+    assert_eq!(
+        call(
+            &redis_app,
+            "roles",
+            &r_admin,
+            Some(json!({"name": "r_op", "actions": ["device:list"], "scopes": ["*"]})),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+    assert_eq!(
+        auth::authorize_with_token(&redis_app, &r_u_tok, "ptz:control", "*").await,
+        Err(Code::FORBIDDEN)
+    );
+    // Kick user on Redis-backed Sa-Token -> immediately unauthorized!
+    assert_eq!(
+        call(&redis_app, "users/redis_user/kick", &r_admin, Some(json!({})))
+            .await
+            .status(),
+        Code::OK
+    );
+    assert_eq!(
+        auth::account_with_token(&redis_app, &r_u_tok).await,
+        Err(Code::UNAUTHORIZED)
+    );
+    redis_task.abort();
+}
+
+#[tokio::test]
+async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("live.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let mut app = init(&db_url).await.unwrap();
+    app.backup_dir = dir.path().join("backups");
+
+    // 1. Seed admin, operator, device, channel, wall preset, and ops task.
+    let setup = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(setup.status(), Code::NO_CONTENT);
+    let admin_cookie = cookie(&setup);
+
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({"name": "viewer", "actions": ["device:list"], "scopes": ["*"]})),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            "users",
+            &admin_cookie,
+            Some(json!({"username": "viewer1", "password": "ViewerPassword123", "roles": ["viewer"]})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+    let v_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "viewer1", "password": "ViewerPassword123"})),
+    )
+    .await;
+    let viewer_cookie = cookie(&v_login);
+
+    let dev_id = "34020000001320008801";
+    assert_eq!(
+        call(
+            &app,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id": dev_id, "name": "灾备演练NVR"})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+    wvp_storage::db::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-bak-1',?,'34020000001310008801','灾备主通道',?,'ON',1)",
+    )
+    .bind(dev_id)
+    .bind(dev_id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "wall-presets",
+            &admin_cookie,
+            Some(json!({"name": "灾备监控预案", "layout": 4, "slots": {"0": "ch-bak-1"}})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+
+    // 2. RBAC check: non-admin cannot inspect storage or trigger backups.
+    assert_eq!(
+        call(&app, "system/storage", &viewer_cookie, None).await.status(),
+        Code::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, "system/backup", &viewer_cookie, Some(json!({})))
+            .await
+            .status(),
+        Code::FORBIDDEN
+    );
+
+    // 3. Storage status reports SQLite WAL and live table counts.
+    let st_res = call(&app, "system/storage", &admin_cookie, None).await;
+    assert_eq!(st_res.status(), Code::OK);
+    let st_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(st_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_json["database"], "sqlite");
+    assert_eq!(st_json["journal_mode"], "wal");
+    assert!(st_json["table_counts"]["wall_presets"].as_i64().unwrap() >= 1);
+
+    // 4. Online VACUUM INTO backup + SHA-256 manifest + audit + ops_tasks.
+    let bak_res = call(&app, "system/backup", &admin_cookie, Some(json!({}))).await;
+    assert_eq!(bak_res.status(), Code::OK);
+    let bak_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bak_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bak_json["integrity_ok"], true);
+    assert_eq!(bak_json["foreign_keys_ok"], true);
+    let file_name = bak_json["file"].as_str().unwrap().to_owned();
+    assert!(file_name.ends_with(".db"));
+    assert_eq!(bak_json["sha256"].as_str().unwrap().len(), 64);
+
+    // 5. Reject path traversal on verify route, then pass legitimate isolated restore drill.
+    assert_eq!(
+        call(
+            &app,
+            "system/backup/verify",
+            &admin_cookie,
+            Some(json!({"file": "../live.db"})),
+        )
+        .await
+        .status(),
+        Code::BAD_REQUEST
+    );
+    let ver_res = call(
+        &app,
+        "system/backup/verify",
+        &admin_cookie,
+        Some(json!({"file": file_name})),
+    )
+    .await;
+    assert_eq!(ver_res.status(), Code::OK);
+    let ver_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ver_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ver_json["ok"], true);
+    assert_eq!(ver_json["sha256_matched"], true);
+    assert_eq!(ver_json["integrity_ok"], true);
+    assert_eq!(ver_json["foreign_keys_ok"], true);
+    assert_eq!(ver_json["drill_schema_ok"], true);
+
+    // 6. Tamper detection: corrupting bytes in a snapshot MUST fail verify AND block restore!
+    let orig_bak = app.backup_dir.join(&file_name);
+    let tampered = dir.path().join("tampered.db");
+    std::fs::copy(&orig_bak, &tampered).unwrap();
+    std::fs::copy(
+        format!("{}.manifest.json", orig_bak.display()),
+        format!("{}.manifest.json", tampered.display()),
+    )
+    .unwrap();
+    let mut raw_bytes = std::fs::read(&tampered).unwrap();
+    raw_bytes[0] ^= 0xFF;
+    std::fs::write(&tampered, &raw_bytes).unwrap();
+    let tamper_report = backup::verify_and_drill_restore(&tampered).await.unwrap();
+    assert!(!tamper_report.ok);
+    assert_eq!(tamper_report.sha256_matched, Some(false));
+    assert!(
+        backup::restore_sqlite_backup(&tampered, &dir.path().join("should_not_exist.db"))
+            .await
+            .is_err()
+    );
+
+    // 7. Full disaster recovery drill: restore verified backup into a target path that had stale data,
+    //    then boot a fresh App against the restored DB and confirm 100% data recovery!
+    let target_db = dir.path().join("restored_prod.db");
+    std::fs::write(&target_db, b"stale broken db content").unwrap();
+    let restore_rep = backup::restore_sqlite_backup(&orig_bak, &target_db)
+        .await
+        .unwrap();
+    assert!(restore_rep.ok);
+    assert!(restore_rep.pre_restore_backup.is_some());
+
+    let restored_app = init(&format!("sqlite://{}?mode=rwc", target_db.display()))
+        .await
+        .unwrap();
+    let restored_login = call(
+        &restored_app,
+        "login",
+        "",
+        Some(json!({"password": "AdminPassword1234"})),
+    )
+    .await;
+    assert_eq!(restored_login.status(), Code::NO_CONTENT);
+    let restored_cookie = cookie(&restored_login);
+    let devs_res = call(&restored_app, "devices", &restored_cookie, None).await;
+    let devs_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(devs_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert!(
+        devs_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == dev_id && d["name"] == "灾备演练NVR")
+    );
+    let presets_res = call(&restored_app, "wall-presets", &restored_cookie, None).await;
+    let presets_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(presets_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert!(
+        presets_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "灾备监控预案")
+    );
+}
+
+#[tokio::test]
+async fn p1_7_postgres_main_service_runtime_smoke() {
+    // 1. Always verify /healthz reports active database + session_backend on SQLite.
+    let dir = tempfile::tempdir().unwrap();
+    let sq_app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("hz.db").display()
+    ))
+    .await
+    .unwrap();
+    let hz_req = axum::http::Request::builder()
+        .uri("/healthz")
+        .header("host", "127.0.0.1:18080")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let hz_res = router(sq_app).oneshot(hz_req).await.unwrap();
+    assert_eq!(hz_res.status(), Code::OK);
+    let hz_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(hz_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hz_json["status"], "ok");
+    assert_eq!(hz_json["database"], "sqlite");
+    assert_eq!(hz_json["session_backend"], "sqlite");
+
+    // 2. When WVP_TEST_PG_URL is configured, boot the FULL wvp-server App directly on PostgreSQL!
+    let Ok(pg_url) = std::env::var("WVP_TEST_PG_URL") else {
+        return;
+    };
+    if pg_url.trim().is_empty() {
+        return;
+    }
+    let cfg = store::parse_storage_config(None, Some(&pg_url), Some("postgres")).unwrap();
+    let rs = runtime_storage(&cfg).await.expect("PostgreSQL runtime_storage failed");
+    assert!(rs.is_postgres());
+    let mut pg_app = init_with_db(rs.pg_pool.unwrap(), rs.redis)
+        .await
+        .expect("PostgreSQL init_with_db failed");
+    pg_app.backup_dir = dir.path().join("pg_backups");
+    assert_eq!(pg_app.db_kind, "postgres");
+    assert_eq!(pg_app.session_kind, "postgres");
+
+    let check = backup::check_postgres_ready(&pg_url).await.unwrap();
+    assert_eq!(check["status"], "ok");
+    assert_eq!(check["sa_storage_probe"], "ok");
+
+    let pg_hz_req = axum::http::Request::builder()
+        .uri("/healthz")
+        .header("host", "127.0.0.1:18080")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let pg_hz = router(pg_app.clone()).oneshot(pg_hz_req).await.unwrap();
+    assert_eq!(pg_hz.status(), Code::OK);
+    let pg_hz_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pg_hz.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pg_hz_json["database"], "postgres");
+    assert_eq!(pg_hz_json["session_backend"], "postgres");
 }

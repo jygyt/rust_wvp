@@ -2,10 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   CloudUpload,
+  Database,
   Download,
   ListChecks,
   Play,
   RefreshCw,
+  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -66,6 +68,34 @@ type TasksPayload = {
   };
 };
 
+type BackupRow = {
+  file: string;
+  database: string;
+  created_epoch: number;
+  created_utc: string;
+  size_bytes: number;
+  sha256: string;
+  integrity_ok: boolean;
+  foreign_keys_ok: boolean;
+  table_counts: Record<string, number>;
+};
+
+type StorageStatusPayload = {
+  database: string;
+  session_backend: string;
+  journal_mode: string;
+  backup_dir: string;
+  table_counts: Record<string, number>;
+  backups: BackupRow[];
+};
+
+function formatBytes(n: number) {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 const statusMap: Record<string, { label: string; cls: string }> = {
   completed: { label: "已完成", cls: "online" },
   running: { label: "执行中", cls: "pending" },
@@ -88,7 +118,8 @@ export function TaskCenter({
   canUsers: boolean;
 }) {
   const [data, setData] = useState<TasksPayload | null>(null);
-  const [viewTab, setViewTab] = useState<"ops" | "downloads" | "s3">("ops");
+  const [storage, setStorage] = useState<StorageStatusPayload | null>(null);
+  const [viewTab, setViewTab] = useState<"ops" | "downloads" | "s3" | "backup">("ops");
   const [busy, setBusy] = useState(false);
   const [opBusy, setOpBusy] = useState("");
   const [error, setError] = useState("");
@@ -99,9 +130,15 @@ export function TaskCenter({
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const res = await fetch("/api/v1/tasks");
+      const [res, stRes] = await Promise.all([
+        fetch("/api/v1/tasks"),
+        canUsers ? fetch("/api/v1/system/storage") : Promise.resolve(null),
+      ]);
       if (!res.ok) throw Error("无法加载任务中心数据");
       setData((await res.json()) as TasksPayload);
+      if (stRes && stRes.ok) {
+        setStorage((await stRes.json()) as StorageStatusPayload);
+      }
       setError("");
       setUpdated(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     } catch (e) {
@@ -109,7 +146,63 @@ export function TaskCenter({
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [canUsers]);
+
+  async function triggerBackup() {
+    setOpBusy("backup");
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/v1/system/backup", {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) throw Error(`创建备份失败（HTTP ${res.status}）`);
+      const out = (await res.json()) as BackupRow;
+      setNotice(
+        `已创建在线快照 ${out.file}（${formatBytes(out.size_bytes)}，SHA-256 ${out.sha256.slice(0, 12)}…，完整性校验通过）。`,
+      );
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setOpBusy("");
+    }
+  }
+
+  async function verifyBackup(file: string) {
+    setOpBusy(`verify:${file}`);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/v1/system/backup/verify", {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ file }),
+      });
+      if (!res.ok) throw Error(`恢复演练校验失败（HTTP ${res.status}）`);
+      const out = (await res.json()) as {
+        ok: boolean;
+        sha256_matched?: boolean;
+        integrity_ok: boolean;
+        drill_schema_ok: boolean;
+        error?: string;
+      };
+      if (out.ok) {
+        setNotice(
+          `快照 ${file} 恢复演练通过：SHA-256 校验一致、数据库完整性与外键检查通过、独立沙箱建表回放正常。`,
+        );
+      } else {
+        setError(`快照 ${file} 恢复演练未通过：${out.error || "校验失败"}`);
+      }
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setOpBusy("");
+    }
+  }
 
   useEffect(() => {
     void load();
@@ -181,13 +274,22 @@ export function TaskCenter({
             <Download size={14} /> 录像下载 ({data?.summary.downloads_count ?? "—"})
           </button>
           {canUsers && (
-            <button
-              type="button"
-              aria-pressed={viewTab === "s3"}
-              onClick={() => setViewTab("s3")}
-            >
-              <CloudUpload size={14} /> S3 归档 ({data?.summary.s3_count ?? "—"})
-            </button>
+            <>
+              <button
+                type="button"
+                aria-pressed={viewTab === "s3"}
+                onClick={() => setViewTab("s3")}
+              >
+                <CloudUpload size={14} /> S3 归档 ({data?.summary.s3_count ?? "—"})
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewTab === "backup"}
+                onClick={() => setViewTab("backup")}
+              >
+                <Database size={14} /> 存储与备份 ({storage?.backups.length ?? "—"})
+              </button>
+            </>
           )}
         </div>
 
@@ -223,15 +325,29 @@ export function TaskCenter({
             </>
           )}
           {canUsers && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={Boolean(opBusy)}
-              onClick={() => void triggerBatch("s3_sync", "触发 S3 归档同步")}
-            >
-              <CloudUpload size={13} />
-              立即归档
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={Boolean(opBusy)}
+                onClick={() => void triggerBatch("s3_sync", "触发 S3 归档同步")}
+              >
+                <CloudUpload size={13} />
+                立即归档
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={Boolean(opBusy)}
+                onClick={() => {
+                  setViewTab("backup");
+                  void triggerBackup();
+                }}
+              >
+                <Database size={13} />
+                {opBusy === "backup" ? "创建快照中…" : "在线备份快照"}
+              </Button>
+            </>
           )}
           <Button
             size="sm"
@@ -426,6 +542,97 @@ export function TaskCenter({
           </table>
         )}
 
+        {viewTab === "backup" && canUsers && (
+          <>
+            {storage && (
+              <div className="px-4 py-2.5 border-b border-[var(--border)] flex flex-wrap items-center gap-x-6 gap-y-1 text-xs">
+                <span>
+                  主数据库：
+                  <strong className="mono ml-1">
+                    {storage.database.toUpperCase()} ({storage.journal_mode})
+                  </strong>
+                </span>
+                <span>
+                  会话后端：
+                  <strong className="mono ml-1">{storage.session_backend.toUpperCase()}</strong>
+                </span>
+                <span>
+                  设备 / 通道：
+                  <strong className="mono ml-1">
+                    {storage.table_counts.devices ?? 0} / {storage.table_counts.channels ?? 0}
+                  </strong>
+                </span>
+                <span>
+                  账户 / 预案：
+                  <strong className="mono ml-1">
+                    {storage.table_counts.users ?? 0} / {storage.table_counts.wall_presets ?? 0}
+                  </strong>
+                </span>
+                <span className="text-muted-foreground mono ml-auto">
+                  目录 {storage.backup_dir}
+                </span>
+              </div>
+            )}
+            <table>
+              <thead>
+                <tr>
+                  <th>快照文件</th>
+                  <th>引擎</th>
+                  <th className="num">大小</th>
+                  <th>SHA-256 摘要</th>
+                  <th>完整性</th>
+                  <th>创建时间 (UTC)</th>
+                  <th className="text-right">恢复演练</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!storage ? (
+                  <TableSkeleton cols={7} rows={3} />
+                ) : (
+                  storage.backups.map((b) => (
+                    <tr key={b.file}>
+                      <td className="mono text-xs font-medium">{b.file}</td>
+                      <td className="mono text-xs">{b.database.toUpperCase()}</td>
+                      <td className="num mono text-xs">{formatBytes(b.size_bytes)}</td>
+                      <td className="mono text-xs text-muted-foreground" title={b.sha256}>
+                        {b.sha256 ? `${b.sha256.slice(0, 16)}…` : "—"}
+                      </td>
+                      <td>
+                        <span
+                          className={
+                            "presence " + (b.integrity_ok ? "online" : "offline")
+                          }
+                        >
+                          {b.integrity_ok ? (
+                            <CheckCircle2 size={12} />
+                          ) : (
+                            <XCircle size={12} />
+                          )}
+                          {b.integrity_ok ? "已通过" : "未校验"}
+                        </span>
+                      </td>
+                      <td className="mono text-xs text-muted-foreground">
+                        {b.created_utc}
+                      </td>
+                      <td className="text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={Boolean(opBusy)}
+                          onClick={() => void verifyBackup(b.file)}
+                        >
+                          <ShieldCheck size={13} />
+                          {opBusy === `verify:${b.file}` ? "演练中…" : "隔离恢复校验"}
+                        </Button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </>
+        )}
+
         {data &&
           ((viewTab === "ops" && data.ops_tasks.length === 0) ||
             (viewTab === "downloads" && data.downloads.length === 0) ||
@@ -437,6 +644,21 @@ export function TaskCenter({
               description="通过上方批量运维按钮、设备列表批量配置或录像下载发起任务后，将在此集中追踪进度与结果。"
             />
           )}
+
+        {viewTab === "backup" && storage && storage.backups.length === 0 && (
+          <EmptyState
+            compact
+            icon={<Database size={20} />}
+            title="暂无备份快照"
+            description="点击「在线备份快照」立即生成事务一致快照与 SHA-256 清单，支持随时发起隔离恢复演练。"
+            action={
+              <Button size="sm" onClick={() => void triggerBackup()} disabled={Boolean(opBusy)}>
+                <Database size={13} />
+                立即创建首个快照
+              </Button>
+            }
+          />
+        )}
       </div>
 
       <footer>
