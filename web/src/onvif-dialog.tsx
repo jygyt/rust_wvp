@@ -142,14 +142,18 @@ export function OnvifDiscoverDialog({
         }),
       });
       if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
         throw Error(
-          res.status === 409
-            ? "该 ONVIF 服务地址已接入"
-            : res.status === 502
-              ? "连接摄像机 ONVIF SOAP 服务失败，请检查地址与凭据"
-              : res.status === 400
-                ? "请输入有效的 http/https ONVIF XAddr"
-                : "接入失败",
+          body?.error ||
+            (res.status === 409
+              ? "该 ONVIF 服务地址已接入"
+              : res.status === 502
+                ? "连接摄像机 ONVIF SOAP 服务失败，请检查地址与凭据"
+                : res.status === 400
+                  ? "请输入有效的 http/https ONVIF XAddr"
+                  : "接入失败"),
         );
       }
       setPassword("");
@@ -310,6 +314,9 @@ export function OnvifDiscoverDialog({
               />
             </label>
           </div>
+          <small className="text-muted-foreground">
+            海康/大华摄像机需先在设备 Web 端「网络 → 高级配置 → 集成协议」中启用 ONVIF 并填写该处的独立 ONVIF 账户与密码。
+          </small>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               取消

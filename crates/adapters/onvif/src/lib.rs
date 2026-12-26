@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::UdpSocket;
@@ -76,11 +80,7 @@ pub struct UtcDateTime {
 }
 
 impl UtcDateTime {
-    pub fn now() -> Self {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+    pub fn from_unix_secs(secs: i64) -> Self {
         let days = secs.div_euclid(86_400);
         let tod = secs.rem_euclid(86_400);
         let hour = (tod / 3600) as u8;
@@ -107,6 +107,42 @@ impl UtcDateTime {
             minute,
             second,
         }
+    }
+
+    pub fn to_unix_secs(self) -> i64 {
+        let mut y = i64::from(self.year);
+        let m = i64::from(self.month);
+        if m <= 2 {
+            y -= 1;
+        }
+        let era = y.div_euclid(400);
+        let yoe = (y - era * 400) as u64;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5
+            + u64::from(self.day)
+            - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe as i64 - 719_468;
+        days * 86_400
+            + i64::from(self.hour) * 3600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second)
+    }
+
+    pub fn now() -> Self {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::from_unix_secs(secs)
+    }
+
+    pub fn now_with_offset(offset_secs: i64) -> Self {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            .saturating_add(offset_secs);
+        Self::from_unix_secs(secs)
     }
 
     pub fn to_iso_z(self) -> String {
@@ -214,19 +250,170 @@ fn xml_escape(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
-pub fn build_wsse_header(username: &str, password: &str) -> String {
+/// Pure-Rust RFC 1321 MD5 (used strictly for ONVIF HTTP Digest authentication on 401 challenges).
+pub fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut m = [0u32; 16];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*word);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for w in [a0, b0, c0, d0] {
+        for byte in w.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+fn extract_digest_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    let rest = header
+        .trim()
+        .strip_prefix("Digest ")
+        .or_else(|| header.trim().strip_prefix("digest "))?;
+    for part in rest.split(',') {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case(key) {
+            return Some(v.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+pub fn build_http_digest_auth(
+    www_authenticate: &str,
+    method: &str,
+    uri_path: &str,
+    username: &str,
+    password: &str,
+) -> Option<String> {
+    let realm = extract_digest_param(www_authenticate, "realm")?;
+    let nonce = extract_digest_param(www_authenticate, "nonce")?;
+    let qop = extract_digest_param(www_authenticate, "qop");
+    let opaque = extract_digest_param(www_authenticate, "opaque");
+
+    let ha1 = md5_hex(format!("{username}:{realm}:{password}").as_bytes());
+    let ha2 = md5_hex(format!("{method}:{uri_path}").as_bytes());
+    let has_auth_qop = qop.is_some_and(|q| q.split(',').any(|t| t.trim() == "auth"));
+    let mut header = if has_auth_qop {
+        let nc = "00000001";
+        let cnonce = format!("{:016x}", rand::random::<u64>());
+        let response = md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}").as_bytes());
+        format!(
+            "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri_path}\", qop=auth, nc={nc}, cnonce=\"{cnonce}\", response=\"{response}\""
+        )
+    } else {
+        let response = md5_hex(format!("{ha1}:{nonce}:{ha2}").as_bytes());
+        format!(
+            "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri_path}\", response=\"{response}\""
+        )
+    };
+    if let Some(op) = opaque
+        && !op.is_empty()
+    {
+        header.push_str(&format!(", opaque=\"{op}\""));
+    }
+    Some(header)
+}
+
+pub fn parse_soap_fault(xml: &str) -> Option<(String, String)> {
+    let doc = Document::parse(xml).ok()?;
+    let fault = doc
+        .root_element()
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Fault"))?;
+    let subcode = fault
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Subcode"))
+        .and_then(|s| find_descendant_text(s, "Value"))
+        .unwrap_or("")
+        .to_owned();
+    let reason = fault
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Reason"))
+        .and_then(|r| find_descendant_text(r, "Text"))
+        .or_else(|| find_descendant_text(fault, "faultstring"))
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>();
+    if subcode.is_empty() && reason.is_empty() {
+        None
+    } else {
+        Some((subcode, reason))
+    }
+}
+
+pub fn build_wsse_header_at(username: &str, password: &str, dt: UtcDateTime) -> String {
     if username.is_empty() {
         return String::new();
     }
     let mut nonce = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let created = UtcDateTime::now().to_iso_z();
+    let created = dt.to_iso_z();
     let digest = wsse_password_digest(&nonce, &created, password);
     let nonce_b64 = base64_encode(&nonce);
     format!(
         r#"<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken><Username>{}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</Password><Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{nonce_b64}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created></UsernameToken></Security></s:Header>"#,
         xml_escape(username)
     )
+}
+
+pub fn build_wsse_header(username: &str, password: &str) -> String {
+    build_wsse_header_at(username, password, UtcDateTime::now())
 }
 
 pub fn build_ws_discovery_probe(message_id: &str) -> String {
@@ -360,6 +547,7 @@ pub struct OnvifClient {
     pub xaddr: String,
     pub username: String,
     pub password: String,
+    clock_offset_secs: Arc<AtomicI64>,
     http: reqwest::Client,
 }
 
@@ -379,8 +567,56 @@ impl OnvifClient {
             xaddr: xaddr.into(),
             username: username.into(),
             password: password.into(),
+            clock_offset_secs: Arc::new(AtomicI64::new(0)),
             http,
         }
+    }
+
+    pub fn clock_offset_secs(&self) -> i64 {
+        self.clock_offset_secs.load(Ordering::Relaxed)
+    }
+
+    /// Query unauthenticated `GetSystemDateAndTime` and calibrate WS-Security `Created`
+    /// clock skew against the camera's UTC clock (required by Hikvision/Dahua ONVIF).
+    pub async fn sync_clock(&self) -> Option<i64> {
+        let envelope = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><s:Body><tds:GetSystemDateAndTime/></s:Body></s:Envelope>"#;
+        let resp = self
+            .http
+            .post(&self.xaddr)
+            .header("Content-Type", "application/soap+xml; charset=utf-8")
+            .body(envelope)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let xml = resp.text().await.ok()?;
+        let doc = Document::parse(&xml).ok()?;
+        let utc = doc
+            .root_element()
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("UTCDateTime"))?;
+        let dt = UtcDateTime {
+            year: find_descendant_text(utc, "Year")?.parse().ok()?,
+            month: find_descendant_text(utc, "Month")?.parse().ok()?,
+            day: find_descendant_text(utc, "Day")?.parse().ok()?,
+            hour: find_descendant_text(utc, "Hour")?.parse().ok()?,
+            minute: find_descendant_text(utc, "Minute")?.parse().ok()?,
+            second: find_descendant_text(utc, "Second")?.parse().ok()?,
+        };
+        let local_secs = UtcDateTime::now().to_unix_secs();
+        let offset = dt.to_unix_secs().saturating_sub(local_secs);
+        self.clock_offset_secs.store(offset, Ordering::Relaxed);
+        Some(offset)
+    }
+
+    fn build_envelope(&self, body_xml: &str) -> String {
+        let dt = UtcDateTime::now_with_offset(self.clock_offset_secs());
+        let wsse = build_wsse_header_at(&self.username, &self.password, dt);
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tr2="http://www.onvif.org/ver20/media/wsdl" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" xmlns:trc="http://www.onvif.org/ver10/recording/wsdl" xmlns:trp="http://www.onvif.org/ver10/replay/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">{wsse}<s:Body>{body_xml}</s:Body></s:Envelope>"#
+        )
     }
 
     async fn soap_post(&self, endpoint: &str, body_xml: &str) -> Result<String, String> {
@@ -389,10 +625,7 @@ impl OnvifClient {
         } else {
             endpoint.trim()
         };
-        let wsse = build_wsse_header(&self.username, &self.password);
-        let envelope = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tr2="http://www.onvif.org/ver20/media/wsdl" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" xmlns:trc="http://www.onvif.org/ver10/recording/wsdl" xmlns:trp="http://www.onvif.org/ver10/replay/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">{wsse}<s:Body>{body_xml}</s:Body></s:Envelope>"#
-        );
+        let envelope = self.build_envelope(body_xml);
         let resp = self
             .http
             .post(target)
@@ -401,13 +634,77 @@ impl OnvifClient {
             .send()
             .await
             .map_err(|e| format!("ONVIF SOAP request failed: {e}"))?;
-        let status = resp.status();
-        let text = resp
+        let mut status = resp.status();
+        let www_auth = resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut text = resp
             .text()
             .await
             .map_err(|e| format!("ONVIF SOAP response read failed: {e}"))?;
+
+        // Automatic single-shot HTTP Digest retry for Hikvision/Dahua devices enforcing HTTP Digest.
+        if status.as_u16() == 401
+            && !self.username.is_empty()
+            && let Some(ref challenge) = www_auth
+            && let Ok(parsed_url) = reqwest::Url::parse(target)
+        {
+            let mut uri_path = parsed_url.path().to_owned();
+            if let Some(q) = parsed_url.query() {
+                uri_path.push('?');
+                uri_path.push_str(q);
+            }
+            if let Some(auth_header) = build_http_digest_auth(
+                challenge,
+                "POST",
+                &uri_path,
+                &self.username,
+                &self.password,
+            ) {
+                let retry_env = self.build_envelope(body_xml);
+                let retry = self
+                    .http
+                    .post(target)
+                    .header("Content-Type", "application/soap+xml; charset=utf-8")
+                    .header(reqwest::header::AUTHORIZATION, auth_header)
+                    .body(retry_env)
+                    .send()
+                    .await
+                    .map_err(|e| format!("ONVIF SOAP digest retry failed: {e}"))?;
+                status = retry.status();
+                text = retry
+                    .text()
+                    .await
+                    .map_err(|e| format!("ONVIF SOAP digest response read failed: {e}"))?;
+            }
+        }
+
         if !status.is_success() {
-            return Err(format!("ONVIF HTTP {}: {}", status.as_u16(), text.chars().take(160).collect::<String>()));
+            if let Some((subcode, reason)) = parse_soap_fault(&text) {
+                let detail = if !subcode.is_empty() && !reason.is_empty() {
+                    format!("{subcode}: {reason}")
+                } else if !reason.is_empty() {
+                    reason
+                } else {
+                    subcode
+                };
+                return Err(format!("ONVIF HTTP {}: {detail}", status.as_u16()));
+            }
+            return Err(format!(
+                "ONVIF HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(160).collect::<String>()
+            ));
+        }
+        if let Some((subcode, reason)) = parse_soap_fault(&text) {
+            let detail = if !subcode.is_empty() && !reason.is_empty() {
+                format!("{subcode}: {reason}")
+            } else {
+                format!("{subcode}{reason}")
+            };
+            return Err(format!("ONVIF SOAP Fault: {detail}"));
         }
         Ok(text)
     }
@@ -961,5 +1258,94 @@ mod tests {
         );
 
         srv_http.abort();
+    }
+
+    #[tokio::test]
+    async fn soap_fault_clock_skew_and_http_digest_roundtrip() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, header},
+            routing::post,
+        };
+
+        // 1. RFC 1321 MD5 test vectors & SOAP Fault parser (exact Hikvision locked fault).
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        let hik_fault = r#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope" xmlns:ter="http://www.onvif.org/ver10/error"><env:Body><env:Fault><env:Code><env:Value>env:Sender</env:Value><env:Subcode><env:Value>ter:NotAuthorized</env:Value></env:Subcode></env:Code><env:Reason><env:Text xml:lang="en">The device is locked because of entering wrong username/password many times.Please try it after 30 minutes!</env:Text></env:Reason></env:Fault></env:Body></env:Envelope>"#;
+        let (sub, reason) = parse_soap_fault(hik_fault).unwrap();
+        assert_eq!(sub, "ter:NotAuthorized");
+        assert!(reason.contains("locked"));
+
+        // 2. Mock ONVIF camera requiring BOTH +8h clock skew alignment AND HTTP 401 Digest auth!
+        let skewed_dt = UtcDateTime::now_with_offset(8 * 3600);
+        let skewed_prefix = skewed_dt.to_iso_z()[..13].to_owned();
+        let realm = "IP Camera(TEST)";
+        let nonce = "abcdef0123456789";
+
+        let app = Router::new().route(
+            "/onvif/device_service",
+            post({
+                let skewed_prefix = skewed_prefix.clone();
+                move |headers: HeaderMap, body: String| {
+                    let skewed_prefix = skewed_prefix.clone();
+                    async move {
+                        if body.contains("GetSystemDateAndTime") {
+                            let xml = format!(
+                                r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:UTCDateTime><tt:Time><tt:Hour>{}</tt:Hour><tt:Minute>{}</tt:Minute><tt:Second>{}</tt:Second></tt:Time><tt:Date><tt:Year>{}</tt:Year><tt:Month>{}</tt:Month><tt:Day>{}</tt:Day></tt:Date></tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse></s:Body></s:Envelope>"#,
+                                skewed_dt.hour,
+                                skewed_dt.minute,
+                                skewed_dt.second,
+                                skewed_dt.year,
+                                skewed_dt.month,
+                                skewed_dt.day
+                            );
+                            return (StatusCode::OK, HeaderMap::new(), xml);
+                        }
+                        let Some(auth) = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        else {
+                            let mut resp_h = HeaderMap::new();
+                            resp_h.insert(
+                                header::WWW_AUTHENTICATE,
+                                format!(r#"Digest qop="auth", realm="{realm}", nonce="{nonce}""#)
+                                    .parse()
+                                    .unwrap(),
+                            );
+                            return (StatusCode::UNAUTHORIZED, resp_h, "401 Unauthorized".into());
+                        };
+                        assert!(auth.starts_with("Digest "), "{auth}");
+                        assert!(auth.contains(r#"username="admin""#), "{auth}");
+                        assert!(auth.contains(r#"uri="/onvif/device_service""#), "{auth}");
+                        assert!(
+                            body.contains(&skewed_prefix),
+                            "WS-Security Created must match calibrated camera clock {skewed_prefix}: {body}"
+                        );
+                        (
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><s:Body><tds:GetDeviceInformationResponse><tds:Manufacturer>HIKVISION</tds:Manufacturer><tds:Model>DS-2CD3386FWDV3-LS</tds:Model><tds:FirmwareVersion>V5.7</tds:FirmwareVersion><tds:SerialNumber>SN01</tds:SerialNumber><tds:HardwareId>HW1</tds:HardwareId></tds:GetDeviceInformationResponse></s:Body></s:Envelope>"#.into(),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = OnvifClient::new(
+            format!("http://{addr}/onvif/device_service"),
+            "admin",
+            "hk123456",
+        );
+        let offset = client.sync_clock().await.expect("clock sync must succeed");
+        assert!((offset - 8 * 3600).abs() <= 5, "unexpected offset {offset}");
+
+        let info = client.get_device_information().await.unwrap();
+        assert_eq!(info.manufacturer, "HIKVISION");
+        assert_eq!(info.model, "DS-2CD3386FWDV3-LS");
+
+        srv.abort();
     }
 }

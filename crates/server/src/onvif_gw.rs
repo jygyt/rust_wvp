@@ -226,25 +226,48 @@ pub struct EnrollInput {
     pub password: String,
 }
 
+fn format_onvif_soap_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("locked") {
+        return format!(
+            "摄像机 ONVIF 账户因多次密码错误已被锁定（重启摄像机可立即解除，或等待锁定解除后核对设备 Web 端「网络 → 高级配置 → 集成协议 → ONVIF」中的独立账户密码）。原始错误：{raw}"
+        );
+    }
+    if lower.contains("notauthorized") || lower.contains("http 401") || lower.contains("unauthorized")
+    {
+        return format!(
+            "摄像机 ONVIF 鉴权失败：请确认设备 Web 端「集成协议」已启用 ONVIF，并核对 ONVIF 独立账户与密码（部分海康/大华机型 ONVIF 密码与 Web 登录密码独立）。原始错误：{raw}"
+        );
+    }
+    if lower.contains("timed out") || lower.contains("connect") {
+        return format!("无法连接摄像机 ONVIF 服务，请检查网络可达性与端口。原始错误：{raw}");
+    }
+    format!("连接摄像机 ONVIF SOAP 服务失败：{raw}")
+}
+
 pub async fn enroll_device(
     State(a): State<App>,
     h: HeaderMap,
     Json(p): Json<EnrollInput>,
-) -> Result<(Code, Json<Value>), Code> {
-    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+) -> Result<(Code, Json<Value>), (Code, Json<Value>)> {
+    let err = |code: Code, msg: String| (code, Json(json!({ "error": msg })));
+    let actor = auth::authorize(&a, &h, "device:add", "*")
+        .await
+        .map_err(|c| err(c, "当前账户没有设备接入权限".into()))?;
     let xaddr = p.xaddr.trim();
     if !valid_http_xaddr(xaddr) || p.username.len() > 128 || p.password.len() > 128 {
-        return Err(Code::BAD_REQUEST);
+        return Err(err(Code::BAD_REQUEST, "请输入有效的 http/https ONVIF XAddr".into()));
     }
     let client = OnvifClient::new(xaddr, p.username.trim(), &p.password);
-    let info = client
-        .get_device_information()
-        .await
-        .map_err(|_| Code::BAD_GATEWAY)?;
-    let caps = client
-        .get_capabilities()
-        .await
-        .map_err(|_| Code::BAD_GATEWAY)?;
+    let _ = client.sync_clock().await;
+    let info = client.get_device_information().await.map_err(|e| {
+        tracing::warn!(xaddr = %xaddr, error = %e, "onvif_enroll_get_device_info_failed");
+        err(Code::BAD_GATEWAY, format_onvif_soap_error(&e))
+    })?;
+    let caps = client.get_capabilities().await.map_err(|e| {
+        tracing::warn!(xaddr = %xaddr, error = %e, "onvif_enroll_get_capabilities_failed");
+        err(Code::BAD_GATEWAY, format_onvif_soap_error(&e))
+    })?;
     let (media_ep, use_m2) = if !caps.media2_xaddr.is_empty() {
         (caps.media2_xaddr.clone(), true)
     } else if !caps.media_xaddr.is_empty() {
@@ -252,12 +275,15 @@ pub async fn enroll_device(
     } else {
         (xaddr.to_owned(), false)
     };
-    let profiles = client
-        .get_profiles(&media_ep, use_m2)
-        .await
-        .map_err(|_| Code::BAD_GATEWAY)?;
+    let profiles = client.get_profiles(&media_ep, use_m2).await.map_err(|e| {
+        tracing::warn!(xaddr = %xaddr, error = %e, "onvif_enroll_get_profiles_failed");
+        err(Code::BAD_GATEWAY, format_onvif_soap_error(&e))
+    })?;
     if profiles.is_empty() {
-        return Err(Code::UNPROCESSABLE_ENTITY);
+        return Err(err(
+            Code::UNPROCESSABLE_ENTITY,
+            "摄像机未返回任何 ONVIF Media Profile".into(),
+        ));
     }
 
     let mut profile_uris = Vec::with_capacity(profiles.len());
@@ -280,7 +306,11 @@ pub async fn enroll_device(
     };
     let now = now_epoch();
 
-    let mut tx = a.db.begin().await.map_err(internal)?;
+    let mut tx = a
+        .db
+        .begin()
+        .await
+        .map_err(|e| err(internal(e), "数据库事务开启失败".into()))?;
     let ins = wvp_storage::db::query(
         "INSERT INTO onvif_devices(id,name,xaddr,username,password,manufacturer,model,firmware,serial_number,media_xaddr,ptz_xaddr,imaging_xaddr,recording_xaddr,replay_xaddr,gb_device_id,status,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'online',?) ON CONFLICT(xaddr) DO NOTHING",
     )
@@ -302,9 +332,9 @@ pub async fn enroll_device(
     .bind(now)
     .execute(&mut tx)
     .await
-    .map_err(internal)?;
+    .map_err(|e| err(internal(e), "写入 ONVIF 设备失败".into()))?;
     if ins.rows_affected() == 0 {
-        return Err(Code::CONFLICT);
+        return Err(err(Code::CONFLICT, "该 ONVIF 服务地址已接入".into()));
     }
     wvp_storage::db::query(
         "INSERT INTO devices(id,name,manufacturer,model,firmware,max_channels,source_type,network_zone) VALUES(?,?,?,?,?,?,'onvif','lan')",
@@ -317,7 +347,7 @@ pub async fn enroll_device(
     .bind(profiles.len() as i64)
     .execute(&mut tx)
     .await
-    .map_err(internal)?;
+    .map_err(|e| err(internal(e), "写入虚拟设备失败".into()))?;
 
     let mut created_profiles = Vec::new();
     for (idx, (pr, uri)) in profiles.iter().zip(profile_uris.iter()).enumerate() {
@@ -336,7 +366,7 @@ pub async fn enroll_device(
         .bind(&gb_dev_id)
         .execute(&mut tx)
         .await
-        .map_err(internal)?;
+        .map_err(|e| err(internal(e), "写入 ONVIF 通道失败".into()))?;
         wvp_storage::db::query(
             "INSERT INTO onvif_profiles(id,onvif_device_id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         )
@@ -353,7 +383,7 @@ pub async fn enroll_device(
         .bind(&pr.encoding)
         .execute(&mut tx)
         .await
-        .map_err(internal)?;
+        .map_err(|e| err(internal(e), "写入 ONVIF Profile 失败".into()))?;
         created_profiles.push(json!({
             "id": pid,
             "channel_id": ch_id,
@@ -364,7 +394,9 @@ pub async fn enroll_device(
             "rtsp_uri": stream::redact_url(uri),
         }));
     }
-    tx.commit().await.map_err(internal)?;
+    tx.commit()
+        .await
+        .map_err(|e| err(internal(e), "提交 ONVIF 设备事务失败".into()))?;
 
     audit::record(
         &a.db,
