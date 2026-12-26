@@ -70,7 +70,37 @@ fn internal(e: impl std::fmt::Display) -> Code {
     eprintln!("{e}");
     Code::INTERNAL_SERVER_ERROR
 }
+#[cfg(test)]
 async fn init(url: &str) -> Result<App, sqlx::Error> {
+    init_with_storage(url, None).await
+}
+
+async fn runtime_storage(
+    cfg: &store::StorageConfig,
+) -> Result<Option<store::redis::RedisStore>, &'static str> {
+    if !cfg.database_url.starts_with("sqlite:") {
+        return Err("wvp-server requires a SQLite WVP_DATABASE_URL. No fallback database was opened.");
+    }
+    match &cfg.session_backend {
+        store::SessionBackend::Database => Ok(None),
+        store::SessionBackend::Memory => Err("In-memory sessions are unsupported by wvp-server"),
+        store::SessionBackend::Redis(url) => {
+            let config = store::redis::RedisConfig::parse_url(url)
+                .map_err(|_| "Invalid Redis session URL. Expected redis://host:port/db")?;
+            let redis = store::redis::RedisStore::new(config);
+            tokio::time::timeout(std::time::Duration::from_secs(5), redis.ping())
+                .await
+                .map_err(|_| "Redis session startup check timed out")?
+                .map_err(|_| "Redis session startup check failed. Check address, credentials and database")?;
+            Ok(Some(redis))
+        }
+    }
+}
+
+async fn init_with_storage(
+    url: &str,
+    redis: Option<store::redis::RedisStore>,
+) -> Result<App, sqlx::Error> {
     let db = SqlitePool::connect(url).await?;
     wvp_storage::init_sqlite_schema(&db).await?;
     sqlx::query(
@@ -85,29 +115,9 @@ async fn init(url: &str) -> Result<App, sqlx::Error> {
     .bind(stream::VIRTUAL_PUSH_DEVICE)
     .execute(&db)
     .await?;
-    let storage: Arc<dyn sa_token_adapter::storage::SaStorage> = {
-        let session_env = std::env::var("WVP_SESSION_BACKEND").unwrap_or_default();
-        let session_trim = session_env.trim();
-        let redis_url_opt = if session_trim.starts_with("redis://")
-            || session_trim.starts_with("rediss://")
-        {
-            Some(session_trim.to_owned())
-        } else if session_trim.eq_ignore_ascii_case("redis") {
-            std::env::var("WVP_REDIS_URL")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        if let Some(redis_url) = redis_url_opt {
-            match store::redis::RedisConfig::parse_url(&redis_url) {
-                Ok(rcfg) => Arc::new(store::redis::RedisStore::new(rcfg)),
-                Err(_) => Arc::new(store::Store(db.clone())),
-            }
-        } else {
-            Arc::new(store::Store(db.clone()))
-        }
+    let storage: Arc<dyn sa_token_adapter::storage::SaStorage> = match redis {
+        Some(redis) => Arc::new(redis),
+        None => Arc::new(store::Store(db.clone())),
     };
     let auth = SaTokenState::builder()
         .storage(storage)
@@ -951,6 +961,7 @@ async fn delete_device(
     for ch_id in &ch_ids {
         a.live.evict_channel(ch_id).await;
     }
+    let settings_guard = a.settings.revoke_device(&id, &a.presence).await?;
     let mut tx = a.db.begin().await.map_err(internal)?;
     let _ = sqlx::query("DELETE FROM active_dialogs WHERE device_id=?")
         .bind(&id)
@@ -966,8 +977,7 @@ async fn delete_device(
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    a.presence.write().await.remove_device(&id);
-    a.settings.remove_device_password(&id).await;
+    drop(settings_guard);
     audit::record(&a.db, &actor, "device.delete", &id, &name).await;
     Ok(Code::NO_CONTENT)
 }
@@ -1700,20 +1710,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("WVP_SESSION_BACKEND").ok().as_deref(),
     )
     .map_err(std::io::Error::other)?;
+    let redis = runtime_storage(&storage_cfg).await.map_err(std::io::Error::other)?;
+    let session_backend = if redis.is_some() { "redis" } else { "sqlite" };
     std::fs::create_dir_all("data")?;
-    let db_url = if storage_cfg.database_url.starts_with("sqlite:") {
-        storage_cfg.database_url.as_str()
-    } else {
-        tracing::warn!(
-            configured_url = %storage_cfg.database_url,
-            "wvp-server runtime currently executes against SQLite; PostgreSQL schema/repo conformance is available via wvp-storage::PgStore/PgRepo"
-        );
-        eprintln!(
-            "WARNING: WVP_DATABASE_URL uses non-SQLite scheme; wvp-server runtime falls back to sqlite://data/wvp.db?mode=rwc"
-        );
-        "sqlite://data/wvp.db?mode=rwc"
-    };
-    let app = init(db_url).await?;
+    let app = init_with_storage(&storage_cfg.database_url, redis).await?;
+    tracing::info!(database = "sqlite", session_backend, "storage initialized");
     let _ = app
         .media
         .migrate_legacy_file(&app.db, std::path::Path::new("data/zlm.json"))

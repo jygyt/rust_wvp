@@ -7325,3 +7325,52 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
     }
     assert_eq!(limiter.check("203.0.113.10").await, Err(Code::TOO_MANY_REQUESTS));
 }
+
+#[tokio::test]
+async fn runtime_storage_refuses_fallback_without_exposing_urls() {
+    assert!(store::parse_storage_config(None, None, Some("postgres")).is_err());
+    let cfg = store::parse_storage_config(None, None, None).unwrap();
+    assert!(runtime_storage(&cfg).await.unwrap().is_none());
+    for (db, session) in [
+        ("postgres://user:private@localhost/db", "database"),
+        ("sqlite::memory:", "rediss://:private@localhost:6379"),
+        ("sqlite::memory:", "redis://:private@localhost"),
+        ("sqlite::memory:", "memory"),
+    ] {
+        let cfg = store::parse_storage_config(None, Some(db), Some(session)).unwrap();
+        let Err(message) = runtime_storage(&cfg).await else {
+            panic!("unexpected session fallback");
+        };
+        assert!(!message.contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn redis_startup_requires_pong_after_auth_and_select() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for ok in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://:pw@{}/2", listener.local_addr().unwrap());
+        let cfg = store::parse_storage_config(None, None, Some(&url)).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for (cmd, reply) in [
+                ("*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n", "+OK\r\n"),
+                ("*2\r\n$6\r\nSELECT\r\n$1\r\n2\r\n", "+OK\r\n"),
+                ("*1\r\n$4\r\nPING\r\n", if ok { "+PONG\r\n" } else { "-ERR denied\r\n" }),
+            ] {
+                let mut buf = vec![0; cmd.len()];
+                socket.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, cmd.as_bytes());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let result = runtime_storage(&cfg).await;
+        if ok {
+            assert!(matches!(result, Ok(Some(_))));
+        } else {
+            assert!(result.is_err());
+        }
+        task.await.unwrap();
+    }
+}

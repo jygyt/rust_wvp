@@ -44,14 +44,20 @@ impl Settings {
         tmp.persist(&self.path).map_err(internal)?;
         Ok(())
     }
-    pub async fn remove_device_password(&self, device_id: &str) {
-        let _guard = self.lock.lock().await;
-        let Ok(Some(mut cfg)) = self.read().await else {
-            return;
-        };
-        if cfg.passwords.remove(device_id).is_some() {
-            let _ = self.persist(&cfg);
+    // Serialize deletion with settings saves through the database commit.
+    pub async fn revoke_device<'a>(
+        &'a self,
+        id: &str,
+        presence: &Shared,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>, Code> {
+        let guard = self.lock.lock().await;
+        if let Some(mut cfg) = self.read().await?
+            && cfg.passwords.remove(id).is_some()
+        {
+            self.persist(&cfg)?;
         }
+        presence.write().await.remove_device(id);
+        Ok(guard)
     }
 }
 #[derive(Deserialize)]

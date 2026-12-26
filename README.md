@@ -27,11 +27,17 @@ cargo run --locked
 
 管理端默认监听 `127.0.0.1:18080`，生产部署可通过环境变量 `WVP_HTTP_LISTEN`、`WVP_ALLOWED_HOSTS`、`WVP_COOKIE_SECURE=1`、`WVP_SESSION_BACKEND=redis` / `WVP_REDIS_URL` 配置，详见 [生产环境 Docker 部署指南](docs/deployment.md) 与 [deploy/](deploy/docker-compose.yml)（含多阶段 `Dockerfile`、`docker-compose.yml`、Nginx SSE/WSS 代理与 `.env.example`）。登录内置单账户 60 秒 5 次失败限速（返回 `429`）。页面组件取自 Shadcn Admin，许可见 [LICENSE](web/LICENSE-shadcn-admin)。
 
+## 主服务存储配置
+
+`wvp-server` 当前只支持 SQLite 业务库。指定其他数据库会中止启动。此前使用 PostgreSQL 地址的部署，升级前请先备份并核对实际使用的 `data/wvp.db`。如需继续使用该文件，请显式设置 `WVP_DATABASE_URL=sqlite://data/wvp.db?mode=rwc`。下文的 PostgreSQL 一致性测试仅覆盖存储层。
+
+Sa-Token 会话默认使用业务库。设置 `WVP_SESSION_BACKEND=redis` 后，服务读取 `WVP_REDIS_URL`，缺省地址为 `redis://127.0.0.1:6379/0`。当前客户端只支持 `redis://`。启动检查会按配置进行认证、选择数据库并执行 PING，失败或超过 5 秒即中止启动。请在可信网络内使用 Redis。
+
 ## SIP UDP 与 TCP 联调
 
 管理端固定监听本机 18080。SIP 独立配置，缺少 data/sip.json 时不启动 SIP 监听。以下步骤适用于隔离测试网内的直连设备。
 
-推荐先在「国标设备」添加设备，打开「SIP 设置」，选择本机网卡的 IPv4 地址、端口、平台编号、域和设备密码。首次保存会尝试绑定地址，成功后启动监听。已运行时保存到磁盘，重启 Rust 服务后生效，现有对话不受保存操作影响。页面不回显密码，切换设备会清空输入，留空保留该设备已保存的密码。也可按以下步骤手工配置。
+推荐先在「国标设备」添加设备，打开「SIP 设置」，选择本机网卡的 IPv4 地址、端口、平台编号、域和设备密码。首次保存会尝试绑定地址，成功后启动监听。密码修改或清除对后续注册即时生效，监听和平台参数变更需重启。页面不回显密码，留空保留已保存的设备密码。删除设备会撤销独立密码。若仍启用全局默认密码，设备可使用该密码重新自动注册。也可按以下步骤手工配置。
 
 1. 在管理端登记设备名称与 20 位设备编号。将下方示例保存到仓库根目录下的 data/sip.json，替换设备编号和密码。实际摄像机接入时把 127.0.0.1 改为本机在设备网段上的 IPv4 地址。该文件含明文设备密钥，请限制本机访问权限，勿提交到 Git。
 

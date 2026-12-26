@@ -78,7 +78,6 @@ impl Config {
             || self
                 .extern_ip
                 .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
-            || (self.passwords.is_empty() && !self.has_default_password())
             || self
                 .passwords
                 .iter()
@@ -137,6 +136,7 @@ impl Presence {
         self.listening.map(|(a, tcp)| (a.to_string(), tcp))
     }
     pub fn remove_device(&mut self, id: &str) {
+        self.live_passwords.remove(id);
         self.devices.remove(id);
         self.sync.remove(id);
         self.subscribed.remove(id);
@@ -580,15 +580,10 @@ impl Registrar {
         let (per_dev_pw, default_pw) = {
             let state = self.presence.read().await;
             (
-                state
-                    .live_passwords
-                    .get(id)
-                    .cloned()
-                    .or_else(|| self.cfg.passwords.get(id).cloned()),
+                state.live_passwords.get(id).cloned(),
                 state
                     .live_default_password
                     .clone()
-                    .or_else(|| self.cfg.default_password.clone())
                     .filter(|s| !s.trim().is_empty()),
             )
         };

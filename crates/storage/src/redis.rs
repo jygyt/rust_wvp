@@ -23,7 +23,7 @@ impl RedisConfig {
         let rest = url
             .trim()
             .strip_prefix("redis://")
-            .ok_or_else(|| format!("Unsupported Redis URL scheme: {url}"))?;
+            .ok_or_else(|| "Unsupported Redis URL scheme".to_owned())?;
         let (auth_host, db_part) = match rest.split_once('/') {
             Some((a, d)) => (a, d),
             None => (rest, "0"),
@@ -37,14 +37,14 @@ impl RedisConfig {
             None => (None, auth_host),
         };
         if addr.is_empty() || !addr.contains(':') {
-            return Err(format!("Redis address must include host:port: {url}"));
+            return Err("Redis address must include host:port".into());
         }
         let db = if db_part.is_empty() {
             0
         } else {
             db_part
                 .parse::<u32>()
-                .map_err(|_| format!("Invalid Redis DB index: {db_part}"))?
+                .map_err(|_| "Invalid Redis DB index".to_owned())?
         };
         Ok(Self {
             addr: addr.to_owned(),
@@ -145,6 +145,13 @@ pub struct RedisStore {
 impl RedisStore {
     pub fn new(cfg: RedisConfig) -> Self {
         Self { cfg }
+    }
+
+    pub async fn ping(&self) -> StorageResult<()> {
+        match self.exec(&["PING"]).await? {
+            Resp::Simple(reply) if reply == "PONG" => Ok(()),
+            _ => Err(StorageError::OperationFailed("Unexpected Redis PING response".into())),
+        }
     }
 
     fn key(&self, k: &str) -> String {

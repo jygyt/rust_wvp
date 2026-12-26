@@ -1199,3 +1199,43 @@ async fn hikvision_register_compat_and_default_password_auto_enroll() {
             .unwrap();
     assert_eq!(saved, Some((hik_id.to_owned(), "gb28181".to_owned())));
 }
+
+#[tokio::test]
+async fn cleared_credentials_do_not_fall_back_to_registrar_startup_values() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    wvp_storage::init_sqlite_schema(&db).await.unwrap();
+    sqlx::query("INSERT INTO devices(id,name) VALUES(?, 'test')")
+        .bind(ID)
+        .execute(&db)
+        .await
+        .unwrap();
+    let presence = Shared::default();
+    let cfg = Config {
+        listen: "127.0.0.1:5060".parse().unwrap(),
+        extern_ip: None,
+        tcp: false,
+        auto_sync_info: false,
+        platform_id: "34020000002000000001".into(),
+        realm: "3402000000".into(),
+        default_password: Some("test-default".into()),
+        passwords: HashMap::from([(ID.to_owned(), PW.to_owned())]),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sip.json");
+    let settings = settings::Settings::new(path.clone());
+    std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut reg = Registrar::new(cfg, db, presence.clone()).await;
+    let peer = Peer { addr: "127.0.0.1:5061".parse().unwrap(), connection: None };
+    let first = reg.process(register(1, 3600, "").as_bytes(), peer).await.unwrap();
+    assert!(first.starts_with("SIP/2.0 401"));
+    let mut cfg: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg.default_password = None;
+    std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    presence.write().await.live_default_password = None;
+    drop(settings.revoke_device(ID, &presence).await.unwrap());
+    let saved: Config = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert!(saved.passwords.is_empty());
+    let reply = reg.process(register(2, 3600, "").as_bytes(), peer).await.unwrap();
+    assert!(reply.starts_with("SIP/2.0 403"), "{reply}");
+}
