@@ -22,6 +22,7 @@ mod stream;
 mod talk;
 mod transcode;
 mod vendor_gw;
+mod wall_preset;
 use wvp_media as zlm;
 use wvp_storage as store;
 use auth::{account, authorize};
@@ -1365,6 +1366,18 @@ fn router(a: App) -> Router {
         .route(
             "/api/v1/live-sessions/{id}/transcode",
             post(transcode::start_live_transcode),
+        )
+        .route(
+            "/api/v1/wall-presets",
+            get(wall_preset::list).post(wall_preset::save),
+        )
+        .route(
+            "/api/v1/wall-presets/{id}/delete",
+            post(wall_preset::delete),
+        )
+        .route(
+            "/api/v1/wall-presets/{id}/restore",
+            post(wall_preset::restore),
         )
         .route(
             "/api/v1/sip/config",

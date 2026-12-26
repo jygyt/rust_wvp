@@ -7487,6 +7487,215 @@ async fn p0_3_paginated_devices_channels_delta_sse_and_reconnect_checksum() {
 }
 
 #[tokio::test]
+async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("p04.db").display()
+    ))
+    .await
+    .unwrap();
+
+    // 1. Setup admin, device, two channels
+    let r = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin_cookie = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let dev = "34020000001320000044";
+    assert_eq!(
+        call(&app, "devices", &admin_cookie, Some(json!({"id": dev, "name": "四分屏测试机"})))
+            .await
+            .status(),
+        201
+    );
+    let c1_res = call(
+        &app,
+        "channels",
+        &admin_cookie,
+        Some(json!({"device_id": dev, "code": "34020000001310000001", "name": "东门"})),
+    )
+    .await;
+    assert_eq!(c1_res.status(), 201);
+    let c1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(c1_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let ch1 = c1["id"].as_str().unwrap().to_owned();
+
+    let c2_res = call(
+        &app,
+        "channels",
+        &admin_cookie,
+        Some(json!({"device_id": dev, "code": "34020000001310000002", "name": "西门"})),
+    )
+    .await;
+    assert_eq!(c2_res.status(), 201);
+    let c2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(c2_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let ch2 = c2["id"].as_str().unwrap().to_owned();
+
+    // 2. Create role 'guard' with live:play on both ch1 & ch2, and users 'alice' + 'bob'
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "guard",
+                "description": "值守员",
+                "actions": ["device:list", "live:play"],
+                "scopes": [ch1, ch2]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    for u in ["alice", "bob"] {
+        assert_eq!(
+            call(
+                &app,
+                "users",
+                &admin_cookie,
+                Some(json!({
+                    "username": u,
+                    "password": "GuardPassword1234",
+                    "roles": ["guard"]
+                })),
+            )
+            .await
+            .status(),
+            201
+        );
+    }
+
+    let alice_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "alice", "password": "GuardPassword1234"})),
+    )
+    .await;
+    assert_eq!(alice_login.status(), 204);
+    let alice_cookie = alice_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let bob_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "bob", "password": "GuardPassword1234"})),
+    )
+    .await;
+    assert_eq!(bob_login.status(), 204);
+    let bob_cookie = bob_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 3. Alice saves a 4-split preset containing ch1 & ch2
+    let save_res = call(
+        &app,
+        "wall-presets",
+        &alice_cookie,
+        Some(json!({
+            "name": "夜班四分屏",
+            "layout": 4,
+            "profile_policy": "auto",
+            "proto": "flv",
+            "slots": { "0": ch1, "1": ch2 }
+        })),
+    )
+    .await;
+    assert_eq!(save_res.status(), 201);
+    let saved: Value = serde_json::from_slice(
+        &axum::body::to_bytes(save_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let preset_id = saved["id"].as_str().unwrap().to_owned();
+
+    // 4. Bob MUST NOT see, restore, or delete Alice's preset (per-account isolation)
+    let bob_list_res = call(&app, "wall-presets", &bob_cookie, None).await;
+    let bob_list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bob_list_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bob_list.as_array().unwrap().len(), 0);
+    assert_eq!(
+        call(&app, &format!("wall-presets/{preset_id}/restore"), &bob_cookie, Some(json!({})))
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        call(&app, &format!("wall-presets/{preset_id}/delete"), &bob_cookie, Some(json!({})))
+            .await
+            .status(),
+        404
+    );
+
+    // 5. Admin narrows 'guard' scope to ONLY ch1 (revoking ch2)
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "guard",
+                "description": "缩权后值守员",
+                "actions": ["device:list", "live:play"],
+                "scopes": [ch1]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // 6. Alice restores her preset -> ch1 restored, ch2 stripped into denied list!
+    let rest_res = call(
+        &app,
+        &format!("wall-presets/{preset_id}/restore"),
+        &alice_cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(rest_res.status(), 200);
+    let rest: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rest_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rest["restored"]["0"], ch1);
+    assert!(rest["restored"].get("1").is_none());
+    let denied = rest["denied"].as_array().unwrap();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["channel_id"], ch2);
+    assert_eq!(denied[0]["reason"], "permission_revoked");
+}
+
+#[tokio::test]
 async fn runtime_storage_refuses_fallback_without_exposing_urls() {
     assert!(store::parse_storage_config(None, None, Some("postgres")).is_err());
     let cfg = store::parse_storage_config(None, None, None).unwrap();

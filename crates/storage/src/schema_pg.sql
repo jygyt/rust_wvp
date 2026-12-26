@@ -575,3 +575,30 @@ CREATE TABLE IF NOT EXISTS ai_proposals(
   created TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   decided_at TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS wall_presets(
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  name TEXT NOT NULL,
+  layout INTEGER NOT NULL DEFAULT 4,
+  profile_policy TEXT NOT NULL DEFAULT 'auto',
+  proto TEXT NOT NULL DEFAULT 'flv',
+  slots_json TEXT NOT NULL DEFAULT '{}',
+  created TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(username, name)
+);
+
+CREATE TABLE IF NOT EXISTS ops_tasks(
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  total INTEGER NOT NULL DEFAULT 0,
+  succeeded INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  detail_json TEXT NOT NULL DEFAULT '[]',
+  created TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ
+);

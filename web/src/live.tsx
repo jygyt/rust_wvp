@@ -6,8 +6,8 @@ import {
   normalizeCodec,
   type VideoCodec,
 } from "./codec";
-import { Bookmark, Camera, Crosshair, Mic } from "lucide-react";
-import { useEffect, useMemo, useState, useRef } from "react";
+import { Bookmark, Camera, Crosshair, Mic, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import {
   Cctv,
   Maximize,
@@ -23,7 +23,18 @@ import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import "./live.css";
+
+type WallPresetRow = {
+  id: string;
+  name: string;
+  layout: number;
+  profile_policy: ProfilePolicy;
+  proto: PlayProtocol;
+  slot_count: number;
+  slots: Record<string, string>;
+};
 
 type Device = { id: string; name: string; status: string };
 type StreamProfile = "main" | "sub";
@@ -46,13 +57,6 @@ type Stream = {
   fps?: number;
   transcode_available?: boolean;
 };
-
-type SavedWallPreset = {
-  size: number;
-  channelIds: Record<number, string>;
-};
-
-const PRESET_STORAGE_KEY = "wvp.live.preset.v1";
 
 const errors: Record<string, string> = {
   sip_error: "设备未接听或拒绝点播",
@@ -569,6 +573,11 @@ export function Live({
   const [soundTile, setSoundTile] = useState<number | null>(null);
   const [patrolSec, setPatrolSec] = useState(0);
   const [presetMsg, setPresetMsg] = useState("");
+  const [presets, setPresets] = useState<WallPresetRow[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState("");
+  const [presetNameInput, setPresetNameInput] = useState("");
+  const [presetBusy, setPresetBusy] = useState(false);
+  const savePresetModalRef = useRef<HTMLDialogElement>(null);
   const activeProfile: StreamProfile =
     profilePolicy === "auto" ? (size === 1 ? "main" : "sub") : profilePolicy;
   const [leases, bind] = useState<Record<number, string>>({});
@@ -580,7 +589,27 @@ export function Live({
     size: number;
     views: Record<number, View>;
     focus: number;
+    proto: PlayProtocol;
   } | null>(null);
+
+  const loadPresets = useCallback(async () => {
+    try {
+      const res = await fetch("/api/v1/wall-presets");
+      if (!res.ok) return;
+      const list = (await res.json()) as WallPresetRow[];
+      setPresets(list);
+      setSelectedPresetId((cur) =>
+        cur && list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? ""),
+      );
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPresets();
+  }, [loadPresets]);
+
   function toggleTileZoom(tileIdx: number) {
     if (zoomedFromRef.current) {
       const prev = zoomedFromRef.current;
@@ -588,13 +617,15 @@ export function Live({
       layout(prev.size);
       update(prev.views);
       select(prev.focus);
+      setProto(prev.proto);
       return;
     }
     if (size > 1 && views[tileIdx]) {
-      zoomedFromRef.current = { size, views, focus: tileIdx };
+      zoomedFromRef.current = { size, views, focus: tileIdx, proto };
       layout(1);
       update({ 0: views[tileIdx] });
       select(0);
+      setProto((cur) => (cur === "hls" || cur === "ts" ? cur : "rtc"));
     }
   }
   const sources = new Map(devices.map((d) => [d.id, d]));
@@ -648,39 +679,128 @@ export function Live({
     select(i);
   }
 
-  function savePreset() {
-    const channelIds: Record<number, string> = {};
+  async function submitSavePreset(e: React.FormEvent) {
+    e.preventDefault();
+    const name = presetNameInput.trim();
+    if (!name) return;
+    const slots: Record<string, string> = {};
     for (const [k, v] of Object.entries(views)) {
-      channelIds[Number(k)] = v.channel.id;
+      slots[String(k)] = v.channel.id;
     }
-    const payload: SavedWallPreset = { size, channelIds };
-    localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(payload));
-    setPresetMsg(`已保存 ${Object.keys(channelIds).length} 路值守预案`);
-    window.setTimeout(() => setPresetMsg(""), 2500);
+    setPresetBusy(true);
+    try {
+      const res = await fetch("/api/v1/wall-presets", {
+        method: "POST",
+        headers: { "X-WVP": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          layout: size,
+          profile_policy: profilePolicy,
+          proto,
+          slots,
+        }),
+      });
+      if (!res.ok) {
+        throw Error(res.status === 403 ? "包含无播放权限的通道，无法保存" : "保存预案失败");
+      }
+      const created = (await res.json()) as WallPresetRow;
+      savePresetModalRef.current?.close();
+      setPresetNameInput("");
+      await loadPresets();
+      setSelectedPresetId(created.id);
+      setPresetMsg(`已保存账户预案「${created.name}」（${created.slot_count} 路）`);
+      window.setTimeout(() => setPresetMsg(""), 3500);
+    } catch (err) {
+      setPresetMsg((err as Error).message);
+    } finally {
+      setPresetBusy(false);
+    }
   }
 
-  function restorePreset() {
+  async function restoreSelectedPreset() {
+    if (!selectedPresetId) {
+      setPresetMsg("请先选择或保存值守预案");
+      window.setTimeout(() => setPresetMsg(""), 2500);
+      return;
+    }
+    setPresetBusy(true);
     try {
-      const raw = localStorage.getItem(PRESET_STORAGE_KEY);
-      if (!raw) {
-        setPresetMsg("尚未保存值守预案");
-        window.setTimeout(() => setPresetMsg(""), 2500);
-        return;
-      }
-      const saved = JSON.parse(raw) as SavedWallPreset;
+      const res = await fetch(
+        `/api/v1/wall-presets/${encodeURIComponent(selectedPresetId)}/restore`,
+        {
+          method: "POST",
+          headers: { "X-WVP": "1", "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      if (!res.ok) throw Error("恢复预案失败或预案不存在");
+      const data = (await res.json()) as {
+        name: string;
+        layout: number;
+        profile_policy: ProfilePolicy;
+        proto: PlayProtocol;
+        restored: Record<string, string>;
+        denied: { slot: number; channel_id: string; reason: string }[];
+        missing: { slot: number; channel_id: string }[];
+      };
       const chMap = new Map(channels.map((c) => [c.id, c]));
       const next: Record<number, View> = {};
-      for (const [idx, cid] of Object.entries(saved.channelIds || {})) {
+      for (const [idx, cid] of Object.entries(data.restored || {})) {
         const ch = chMap.get(cid);
         if (ch) next[Number(idx)] = { channel: ch, key: ++serial.current };
       }
-      layout(saved.size || 4);
+      zoomedFromRef.current = null;
+      layout(data.layout || 4);
+      setProfilePolicy(data.profile_policy || "auto");
+      setProto(
+        data.proto || ((data.layout || 4) === 1 ? "rtc" : "flv"),
+      );
       update(next);
       select(0);
-      setPresetMsg(`已恢复 ${Object.keys(next).length} 路预案`);
+      const skipped = (data.denied?.length ?? 0) + (data.missing?.length ?? 0);
+      setPresetMsg(
+        skipped > 0
+          ? `已恢复「${data.name}」${Object.keys(next).length} 路（已拦截 ${data.denied.length} 路撤权通道、跳过 ${data.missing.length} 路失效通道）`
+          : `已恢复账户预案「${data.name}」（${Object.keys(next).length} 路）`,
+      );
+      window.setTimeout(() => setPresetMsg(""), 5000);
+    } catch (err) {
+      setPresetMsg((err as Error).message);
+    } finally {
+      setPresetBusy(false);
+    }
+  }
+
+  async function deleteSelectedPreset() {
+    const target = presets.find((p) => p.id === selectedPresetId);
+    if (!target) return;
+    if (
+      !(await confirmAction({
+        title: `删除监控墙预案「${target.name}」`,
+        description: "仅删除当前账户保存的该条预案，不影响正在播放的画面。",
+        confirmText: "确认删除",
+        destructive: true,
+      }))
+    )
+      return;
+    setPresetBusy(true);
+    try {
+      const res = await fetch(
+        `/api/v1/wall-presets/${encodeURIComponent(target.id)}/delete`,
+        {
+          method: "POST",
+          headers: { "X-WVP": "1", "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      if (!res.ok) throw Error("删除预案失败");
+      await loadPresets();
+      setPresetMsg(`已删除预案「${target.name}」`);
       window.setTimeout(() => setPresetMsg(""), 2500);
-    } catch {
-      setPresetMsg("预案读取失败");
+    } catch (err) {
+      setPresetMsg((err as Error).message);
+    } finally {
+      setPresetBusy(false);
     }
   }
 
@@ -761,9 +881,11 @@ export function Live({
           value={profilePolicy}
           onChange={(e) => setProfilePolicy(e.target.value as ProfilePolicy)}
         >
-          <option value="auto">自动码流（单屏主/多屏子）</option>
-          <option value="main">主码流</option>
-          <option value="sub">子码流</option>
+          <option value="auto">
+            智能分屏（当前：{activeProfile === "main" ? "主码流" : "子码流"}）
+          </option>
+          <option value="main">强制主码流</option>
+          <option value="sub">强制子码流</option>
         </Select>
         <div className="layouts">
           {[1, 4, 9, 16].map((n) => (
@@ -808,24 +930,64 @@ export function Live({
           <option value={30}>轮巡：30 秒</option>
           <option value={60}>轮巡：60 秒</option>
         </Select>
+        <Select
+          className="policy"
+          aria-label="选择账户预案"
+          value={selectedPresetId}
+          onChange={(e) => setSelectedPresetId(e.target.value)}
+        >
+          {presets.length === 0 ? (
+            <option value="">账户预案：暂无</option>
+          ) : (
+            presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}（{p.layout}分屏·{p.slot_count}路）
+              </option>
+            ))
+          )}
+        </Select>
         <Button
           variant="outline"
           size="sm"
-          title="保存当前分屏为本地值守预案"
-          onClick={savePreset}
+          disabled={presetBusy || !selectedPresetId}
+          title="恢复预案并重新复核每路通道权限"
+          onClick={() => void restoreSelectedPreset()}
+        >
+          恢复预案
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={presetBusy}
+          title="将当前分屏与码流策略按当前账户持久化保存"
+          onClick={() => {
+            setPresetNameInput(
+              presets.find((p) => p.id === selectedPresetId)?.name ||
+                `${size}分屏预案`,
+            );
+            savePresetModalRef.current?.showModal();
+          }}
         >
           <Bookmark size={14} />
           存预案
         </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          title="恢复上次保存的分屏预案"
-          onClick={restorePreset}
-        >
-          恢复预案
-        </Button>
-        {presetMsg && <small className="text-muted-foreground">{presetMsg}</small>}
+        {selectedPresetId && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={presetBusy}
+            aria-label="删除当前选中预案"
+            title="删除当前选中预案"
+            onClick={() => void deleteSelectedPreset()}
+          >
+            <Trash2 size={13} />
+          </Button>
+        )}
+        {presetMsg && (
+          <small className="text-muted-foreground" role="status">
+            {presetMsg}
+          </small>
+        )}
         <Button
           variant="outline"
           size="sm"
@@ -1030,6 +1192,48 @@ export function Live({
           </div>
         )}
       </div>
+
+      <dialog ref={savePresetModalRef} aria-labelledby="wall-preset-title">
+        <form onSubmit={(e) => void submitSavePreset(e)}>
+          <div className="row">
+            <h1 id="wall-preset-title">保存监控墙预案</h1>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭"
+              onClick={() => savePresetModalRef.current?.close()}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <p>
+            预案按当前登录账户持久化至服务端（当前 {size} 分屏 ·{" "}
+            {Object.keys(views).length} 路画面），恢复时将实时复核每路通道权限。
+          </p>
+          <label>
+            预案名称（同名将覆盖更新）
+            <Input
+              required
+              maxLength={48}
+              value={presetNameInput}
+              onChange={(e) => setPresetNameInput(e.target.value)}
+              placeholder="例如：夜班重点出入口"
+            />
+          </label>
+          <div className="flex justify-end gap-2 mt-5">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => savePresetModalRef.current?.close()}
+            >
+              取消
+            </Button>
+            <Button type="submit" disabled={presetBusy}>
+              {presetBusy ? "保存中…" : "保存预案"}
+            </Button>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 }

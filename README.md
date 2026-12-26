@@ -120,7 +120,7 @@ POST /api/v1/media/check 沿用管理员全局设备查看与添加权限，响�
 
 ## 实时监控开发版
 
-先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、主/子码流档位选择（默认单屏主码流、多屏子码流，子码流下发 GB/T 28181 `a=streamnumber:1`）、多画面互斥单路声音开关、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264 的桌面浏览器为基线，默认静音起播。
+先完成 SIP 注册和目录同步，在「通道目录」点击预览，或在「实时监控」选中画面后点通道。支持 1/4/9/16 分屏、智能分屏主/子码流与协议策略（单屏自动主码流/WebRTC、多屏自动子码流/WS-FLV，双击单画面放大与还原联动切换）、多画面互斥单路声音开关、按账户持久化至服务端 `wall_presets` 的多预案管理（恢复时逐槽位实时复核同角色 `live:play` 权限并自动剔除撤权或失效通道）、切换通道、全屏、重试和停止。缩小分屏数会停止未保留的画面。当前以支持 MSE 和 H.264/H.265 的桌面浏览器为基线，默认静音起播。
 
 - 直连设备使用注册的 SIP UDP 地址或 TCP 连接，媒体默认使用 UDP RTP/PS；可在 `data/zlm.json` 中全局设置 `"rtp_mode": "udp" | "tcp_passive" | "tcp_active"` 与 `"strict_ssrc": true | false`，亦可在「设备列表 → 详情/信令」或 `POST /api/v1/devices/{id}/config` 按单台设备独立覆写传输模式与 SSRC 校验策略。TCP 主动收流模式（`tcp_active`）会以 `tcp_mode=2` 申请端口并下发 `a=setup:active`，收到设备 `200 OK` 后解析对端 SDP 地址与端口并调用 ZLM `connectRtpServer` 主动建连。data/zlm.json 的 url 同时决定管理 API 和浏览器播放地址。若设备需要不同的收流地址或 url 使用域名，增加 rtp_ip 字段，填写设备可达的 ZLM IPv4。SIP listen 须使用实际可达的网卡地址。
 - 点击预览会在配置的节点申请动态端口，按 `(channel_id, profile)` 共享源流（同通道的主码流与子码流各自独立建流与复用）。需要 ZLM 开启 RTP 代理、RTMP 和 WS-FLV，允许对应端口入站。Rust 通过 isMediaOnline 查询 rtp 应用中的 RTMP 源，并在续租就绪时为每个观看租约同时返回短期单次 WS-FLV 地址（`/rtp/{stream}.live.flv?token=...`）与有限窗口 HLS 播放地址（`/rtp/{stream}/hls.m3u8?token=...`）。监控墙支持 `WebRTC 优先 / WS-FLV / HLS 回退` 协议切换，多屏自动切回 WS-FLV 并默认子码流以遵循流控策略。此版本不会自动修改远端节点配置。
