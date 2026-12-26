@@ -1036,7 +1036,9 @@ export function Live({
               return (
                 <button
                   key={c.id}
+                  type="button"
                   title={c.code}
+                  aria-pressed={current?.channel.id === c.id}
                   disabled={offline}
                   onClick={() => play(focus, c)}
                 >

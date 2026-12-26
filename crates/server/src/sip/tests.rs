@@ -300,6 +300,19 @@ async fn partial_preserves_old_channels() {
             .unwrap()
             .starts_with("SIP/2.0 200")
     );
+    // Also verify GB2312 bytes that coincidentally form valid UTF-8 ("前台" = C7 B0 CC A8 -> "ǰ̨")
+    // decode accurately to Chinese instead of Mojibake!
+    let msg_b = catalog(sn, 3, B, "1234");
+    let mut raw_b = msg_b.into_bytes();
+    let off_b = raw_b.windows(11).position(|w| w == b"<Name>1234<").unwrap() + 6;
+    raw_b[off_b..off_b + 4].copy_from_slice(&encoding_rs::GBK.encode("前台").0);
+    assert!(
+        service
+            .process(&raw_b, peer)
+            .await
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(9)).await;
     tokio::time::resume();
@@ -309,7 +322,7 @@ async fn partial_preserves_old_channels() {
         .fetch_all(&db)
         .await
         .unwrap();
-    assert_eq!(names, ["北门", "old"]);
+    assert_eq!(names, ["北门", "前台"]);
     assert!(state.write().await.request_sync(ID));
     let sn = query_sn(&service.poll_catalogs().await[0].1);
     service

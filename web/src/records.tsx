@@ -122,18 +122,23 @@ function fmtEpoch(epoch: number) {
   return new Date(epoch * 1000).toLocaleString("zh-CN", { hour12: false });
 }
 
-function fmtTick(epoch: number) {
+function fmtTick(epoch: number, wallUtc = false) {
   if (!epoch) return "—";
   const d = new Date(epoch * 1000);
   const pad = (n: number) => String(n).padStart(2, "0");
+  if (wallUtc) {
+    return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(
+      d.getUTCHours(),
+    )}:${pad(d.getUTCMinutes())}`;
+  }
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
     d.getHours(),
   )}:${pad(d.getMinutes())}`;
 }
 
-function parseInputEpoch(raw: string) {
+function parseInputEpoch(raw: string, wallUtc = false) {
   const iso = normalizeIso(raw);
-  const ms = Date.parse(iso.endsWith("Z") ? iso : iso + "Z");
+  const ms = Date.parse(wallUtc && !iso.endsWith("Z") ? iso + "Z" : iso);
   return Number.isNaN(ms) ? 0 : Math.floor(ms / 1000);
 }
 
@@ -762,8 +767,9 @@ export function Records({
     }
   }
 
-  const winStart = parseInputEpoch(startTime);
-  const winEnd = Math.max(winStart + 1, parseInputEpoch(endTime));
+  const isWallUtc = sourceTab === "device";
+  const winStart = parseInputEpoch(startTime, isWallUtc);
+  const winEnd = Math.max(winStart + 1, parseInputEpoch(endTime, isWallUtc));
   const winSpan = winEnd - winStart;
 
   function handleTimelineClick(e: React.MouseEvent<HTMLDivElement>) {
@@ -1321,7 +1327,7 @@ export function Records({
               <div className="rec-ticks mono">
                 {[0, 0.25, 0.5, 0.75, 1].map((p) => (
                   <span key={p}>
-                    {fmtTick(Math.floor(winStart + p * winSpan))}
+                    {fmtTick(Math.floor(winStart + p * winSpan), isWallUtc)}
                   </span>
                 ))}
               </div>

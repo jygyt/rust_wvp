@@ -139,15 +139,16 @@ impl Registrar {
             };
             match event {
                 Event::Packet(peer, packet) => {
-                    if let Ok(text) = std::str::from_utf8(&packet) {
+                    let text = wvp_sip::decode_gb_or_utf8(&packet);
+                    {
                         let mut state = self.presence.write().await;
-                        if let Some(dev) = state.device_for_peer(peer, text) {
+                        if let Some(dev) = state.device_for_peer(peer, &text) {
                             state.record_trace(
                                 &dev,
                                 "IN",
                                 peer.protocol(),
                                 &peer.addr.to_string(),
-                                text,
+                                &text,
                             );
                         }
                     }

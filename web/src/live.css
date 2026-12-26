@@ -114,13 +114,19 @@
   .live aside button {
     width: 100%;
     text-align: left;
-    padding: 7px var(--space-2);
+    padding: 8px var(--space-2);
     border: 0;
     border-radius: var(--radius-xs);
     background: transparent;
     color: var(--fg);
     font-size: var(--text-sm);
+    line-height: 1.35;
     transition: background-color var(--ease-fast), color var(--ease-fast);
+  }
+
+  .live aside button svg {
+    flex-shrink: 0;
+    color: var(--muted);
   }
 
   .live aside button:disabled {
@@ -133,20 +139,36 @@
     color: var(--primary);
   }
 
-  .live aside span,
+  .live aside button[aria-pressed="true"] {
+    background: var(--selected-bg);
+    color: var(--primary);
+    font-weight: 500;
+    box-shadow: inset 2px 0 0 var(--primary);
+  }
+
+  .live aside button[aria-pressed="true"] svg,
+  .live aside button:not(:disabled):hover svg {
+    color: var(--primary);
+  }
+
+  .live aside button > span,
   .tile-name span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     flex: 1;
+    min-width: 0;
   }
 
   .live aside small {
     display: block;
+    margin-top: 2px;
+    line-height: 1.25;
     color: var(--muted);
     font-size: var(--text-2xs);
     text-overflow: ellipsis;
     overflow: hidden;
+    white-space: nowrap;
   }
 
   .wall {

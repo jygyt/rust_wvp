@@ -1756,14 +1756,20 @@
     align-items: center;
     gap: var(--space-2);
     width: 100%;
-    padding: 7px var(--space-2);
+    padding: 8px var(--space-2);
     text-align: left;
     border: 0;
     border-radius: var(--radius-xs);
     background: transparent;
     color: var(--fg);
     font-size: var(--text-sm);
+    line-height: 1.35;
     transition: background-color var(--ease-fast), color var(--ease-fast);
+  }
+
+  .records-layout aside button svg {
+    flex-shrink: 0;
+    color: var(--muted);
   }
 
   .records-layout aside button:hover {
@@ -1777,17 +1783,27 @@
     box-shadow: inset 2px 0 0 var(--primary);
   }
 
-  .records-layout aside span {
+  .records-layout aside button[aria-pressed="true"] svg {
+    color: var(--primary);
+  }
+
+  .records-layout aside button > span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     flex: 1;
+    min-width: 0;
   }
 
   .records-layout aside small {
     display: block;
+    margin-top: 2px;
+    line-height: 1.25;
     color: var(--muted);
     font-size: var(--text-2xs);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .rec-search {

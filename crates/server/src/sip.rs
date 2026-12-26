@@ -935,12 +935,7 @@ impl<'a> Request<'a> {
                 raw = &raw[..declared];
             }
         }
-        let body = match std::str::from_utf8(raw) {
-            Ok(s) => std::borrow::Cow::Borrowed(s),
-            Err(_) => {
-                encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw)?
-            }
-        };
+        let body = wvp_sip::decode_sip_body(raw, headers.get("content-type").copied())?;
         if headers.get("via").is_none_or(|v| v.is_empty())
             || headers.get("call-id").is_none_or(|v| v.is_empty())
         {
