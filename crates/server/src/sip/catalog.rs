@@ -180,7 +180,9 @@ impl Batch {
 }
 impl Registrar {
     async fn finish(&mut self, id: &str, complete: bool) -> bool {
-        let batch = self.catalogs.get_mut(id).unwrap();
+        let Some(batch) = self.catalogs.get_mut(id) else {
+            return false;
+        };
         let saved = batch.commit(&self.db, id, complete).await.is_ok();
         let status = if !saved || (!complete && batch.items.is_empty()) {
             "failed"

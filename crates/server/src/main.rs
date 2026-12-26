@@ -2084,6 +2084,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                let _ = db.purge_expired_sessions().await;
                 let _ = cloud.reconcile_and_cleanup(&db, &live).await;
                 let root = cloud.record_root().await;
                 let _ = s3_archive::sync_queue_and_cleanup(&db, &root, false).await;

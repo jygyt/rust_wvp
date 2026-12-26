@@ -73,6 +73,32 @@ fn verify_cluster_key(cfg: &ClusterConfig, headers: &HeaderMap) -> bool {
     supplied.len() == expected.len() && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
 }
 
+fn shared_cluster_client() -> reqwest::Client {
+    #[cfg(test)]
+    {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+    #[cfg(not(test))]
+    {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone()
+    }
+}
+
 /// Forward a reverse signaling command to whichever instance owns `device_id` right now.
 /// If this instance owns the device with a matching `lease_epoch`, executes locally.
 pub async fn dispatch_to_owner(
@@ -95,11 +121,7 @@ pub async fn dispatch_to_owner(
         return Err(Code::SERVICE_UNAVAILABLE);
     };
     let target = format!("http://{}/internal/cluster/forward", lease.owner_addr);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(internal)?;
+    let client = shared_cluster_client();
     let req_body = ForwardRequest {
         device_id: device_id.to_owned(),
         lease_epoch: lease.lease_epoch,

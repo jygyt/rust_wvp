@@ -8,9 +8,11 @@
 use sqlx::{
     PgPool, Row, SqlitePool,
     postgres::{PgPoolOptions, PgRow},
-    sqlite::SqliteRow,
+    sqlite::{
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+    },
 };
-use std::time::Duration;
+use std::{str::FromStr, time::Duration};
 
 pub const PG_UTC_NOW_SQL: &str =
     "to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')";
@@ -61,7 +63,24 @@ impl DbPool {
         if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
             Self::connect_postgres(url, Duration::from_secs(5)).await
         } else if lower.starts_with("sqlite:") {
-            let pool = SqlitePool::connect(url).await?;
+            let is_memory = lower == "sqlite::memory:" || lower.contains("mode=memory");
+            let is_read_only = lower.contains("mode=ro");
+            let mut opts = SqliteConnectOptions::from_str(url)?
+                .foreign_keys(true)
+                .busy_timeout(Duration::from_secs(5))
+                .synchronous(SqliteSynchronous::Normal);
+            if !is_read_only {
+                opts = if is_memory {
+                    opts.journal_mode(SqliteJournalMode::Memory)
+                } else {
+                    opts.journal_mode(SqliteJournalMode::Wal)
+                };
+            }
+            let pool = SqlitePoolOptions::new()
+                .max_connections(if is_memory { 1 } else { 16 })
+                .acquire_timeout(Duration::from_secs(5))
+                .connect_with(opts)
+                .await?;
             Ok(Self::Sqlite(pool))
         } else {
             Err(sqlx::Error::Configuration(
@@ -71,11 +90,22 @@ impl DbPool {
     }
 
     pub async fn connect_sqlite_memory() -> Result<Self, sqlx::Error> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .journal_mode(SqliteJournalMode::Memory);
+        let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect("sqlite::memory:")
+            .connect_with(opts)
             .await?;
         Ok(Self::Sqlite(pool))
+    }
+
+    pub async fn purge_expired_sessions(&self) -> Result<u64, sqlx::Error> {
+        match self {
+            Self::Sqlite(p) => crate::Store(p.clone()).purge_expired().await,
+            Self::Postgres(p) => crate::PgStore(p.clone()).purge_expired().await,
+        }
     }
 
     pub async fn connect_postgres(url: &str, timeout: Duration) -> Result<Self, sqlx::Error> {
@@ -993,5 +1023,70 @@ mod tests {
             .await
             .unwrap();
         assert!(exists);
+    }
+
+    #[tokio::test]
+    async fn sqlite_pool_applies_pragmas_on_every_connection_and_purges_sessions() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "wvp_pool_pragma_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}?mode=rwc", path.to_string_lossy().replace('\\', "/"));
+        let pool = DbPool::connect(&url).await.unwrap();
+        pool.init_schema().await.unwrap();
+
+        let sqlite = pool.as_sqlite().unwrap();
+        let (c1, c2, c3, c4) = tokio::join!(
+            sqlite.acquire(),
+            sqlite.acquire(),
+            sqlite.acquire(),
+            sqlite.acquire(),
+        );
+        let mut conns = [c1.unwrap(), c2.unwrap(), c3.unwrap(), c4.unwrap()];
+        for conn in &mut conns {
+            let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            assert_eq!(fk, 1, "foreign_keys must be enabled on every pooled connection");
+            assert_eq!(timeout, 5000, "busy_timeout must be 5000ms on every pooled connection");
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        drop(conns);
+
+        // Verify expired session purge removes only expired entries.
+        query("INSERT INTO sessions(k,v,deadline) VALUES('expired','old',1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        query("INSERT INTO sessions(k,v,deadline) VALUES('active','live',NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let purged = pool.purge_expired_sessions().await.unwrap();
+        assert_eq!(purged, 1);
+        let rem: Vec<String> = query_scalar("SELECT k FROM sessions")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rem, vec!["active"]);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

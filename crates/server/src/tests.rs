@@ -8755,3 +8755,72 @@ async fn p1_7_postgres_main_service_runtime_smoke() {
     assert_eq!(pg_hz_json["database"], "postgres");
     assert_eq!(pg_hz_json["session_backend"], "postgres");
 }
+
+#[tokio::test]
+async fn production_hardening_bounded_limiters_sip_eviction_and_streaming_sha256() {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    // 1. LoginLimiter enforces strict memory bound under random username/IP flood
+    //    while still throttling an active attacker with 429.
+    let login_lim = auth::LoginLimiter::with_max_keys_for_test(8);
+    for i in 0..40 {
+        let user = format!("scan_user_{i}");
+        let ip = format!("198.51.100.{}", (i % 200) + 1);
+        login_lim.record_failure_with_ip(&user, Some(&ip)).await;
+        assert!(
+            login_lim.tracked_keys_for_test().await <= 9,
+            "LoginLimiter map exceeded cap"
+        );
+    }
+    for _ in 0..5 {
+        login_lim
+            .record_failure_with_ip("active_attacker", Some("203.0.113.77"))
+            .await;
+    }
+    assert_eq!(
+        login_lim
+            .check_with_ip("active_attacker", Some("203.0.113.77"))
+            .await,
+        Err(Code::TOO_MANY_REQUESTS)
+    );
+
+    // 2. PublicRateLimiter stays strictly bounded under random IP flood.
+    let pub_lim = auth::PublicRateLimiter::with_max_keys_for_test(8);
+    for i in 0..50 {
+        assert!(pub_lim.check(&format!("192.0.2.{i}")).await.is_ok());
+        assert!(
+            pub_lim.tracked_keys_for_test().await <= 8,
+            "PublicRateLimiter map exceeded cap"
+        );
+    }
+
+    // 3. SIP expiring cache prunes expired entries first and enforces hard cap.
+    let now = Instant::now();
+    let mut map: HashMap<String, Instant> = HashMap::new();
+    for i in 0..10 {
+        map.insert(format!("expired_{i}"), now - Duration::from_secs(5));
+    }
+    for i in 0..12 {
+        map.insert(format!("live_{i}"), now + Duration::from_secs(10 + i));
+    }
+    sip::prune_expiring(&mut map, now, 8, |&exp| exp);
+    assert!(map.len() < 8);
+    assert!(!map.keys().any(|k| k.starts_with("expired_")));
+    assert!(map.contains_key("live_11"));
+
+    // 4. Streaming SHA-256 across multiple 64 KiB chunks matches reference digest exactly.
+    let dir = tempfile::tempdir().unwrap();
+    let big_file = dir.path().join("chunked.bin");
+    let data: Vec<u8> = (0..(220 * 1024)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big_file, &data).unwrap();
+    let expected_hex: String = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (got_hex, got_len) = backup::sha256_file(big_file).await.unwrap();
+    assert_eq!(got_len, data.len() as u64);
+    assert_eq!(got_hex, expected_hex);
+}

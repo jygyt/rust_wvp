@@ -582,8 +582,14 @@ impl MediaPool {
                 / (node.max_streams as f64 * node.weight.max(1) as f64);
             candidates.push((health_rank, zone_rank, load, node, resolved));
         }
-        let best = candidates.iter().map(|c| (c.0, c.1, c.2))
-            .min_by(|a, b| a.partial_cmp(b).unwrap())?;
+        let best = candidates
+            .iter()
+            .map(|c| (c.0, c.1, c.2))
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then_with(|| a.2.total_cmp(&b.2))
+            })?;
         candidates.retain(|c| (c.0, c.1, c.2) == best);
         let idx = rr_seed % candidates.len();
         let (_, _, _, node, route) = candidates.swap_remove(idx);

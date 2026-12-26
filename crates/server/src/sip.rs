@@ -165,6 +165,18 @@ impl Presence {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        const MAX_TRACE_DEVICES: usize = 2048;
+        if !self.traces.contains_key(device_id) && self.traces.len() >= MAX_TRACE_DEVICES {
+            let evict_key = self
+                .traces
+                .keys()
+                .find(|k| !self.devices.contains_key(*k))
+                .or_else(|| self.traces.keys().next())
+                .cloned();
+            if let Some(k) = evict_key {
+                self.traces.remove(&k);
+            }
+        }
         let q = self.traces.entry(device_id.to_owned()).or_default();
         if q.len() >= TRACE_LIMIT {
             q.pop_front();
@@ -398,6 +410,30 @@ struct Challenge {
     until: Instant,
     peer: Peer,
 }
+const MAX_SIP_CHALLENGES: usize = 8192;
+const MAX_SIP_CACHED_REPLIES: usize = 8192;
+
+pub(crate) fn prune_expiring<V>(
+    map: &mut HashMap<String, V>,
+    now: Instant,
+    max_entries: usize,
+    until_fn: impl Fn(&V) -> Instant,
+) {
+    if map.len() < max_entries / 2 {
+        return;
+    }
+    map.retain(|_, v| until_fn(v) > now);
+    if map.len() >= max_entries {
+        let mut by_exp: Vec<(String, Instant)> =
+            map.iter().map(|(k, v)| (k.clone(), until_fn(v))).collect();
+        by_exp.sort_by_key(|(_, exp)| *exp);
+        let drop_n = map.len().saturating_sub(max_entries.saturating_sub(1));
+        for (k, _) in by_exp.into_iter().take(drop_n) {
+            map.remove(&k);
+        }
+    }
+}
+
 struct Cached {
     packet: Vec<u8>,
     peer: Peer,
@@ -790,6 +826,7 @@ impl Registrar {
                     self.cfg.realm
                 )
             };
+            prune_expiring(&mut self.challenges, now, MAX_SIP_CHALLENGES, |c| c.until);
             self.challenges.insert(
                 id.to_owned(),
                 Challenge {
@@ -801,6 +838,7 @@ impl Registrar {
             tracing::info!(peer = %peer.addr, proto = peer.protocol(), device = %id, has_auth = req.headers.contains_key("authorization"), "sip_register_challenge_401");
             reply("401 Unauthorized", &fields)
         };
+        prune_expiring(&mut self.replies, now, MAX_SIP_CACHED_REPLIES, |c| c.until);
         self.replies.insert(
             id.to_owned(),
             Cached {

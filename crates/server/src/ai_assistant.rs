@@ -286,6 +286,30 @@ pub struct ChatContext {
     pub channel_id: String,
 }
 
+fn shared_llm_client() -> reqwest::Client {
+    #[cfg(test)]
+    {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+    #[cfg(not(test))]
+    {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone()
+    }
+}
+
 async fn plan_with_llm(
     cfg: &AiSettings,
     user_msg: &str,
@@ -308,7 +332,7 @@ async fn plan_with_llm(
             &cfg.model
         };
         let url = format!("{}/chat/completions", cfg.base_url);
-        let client = reqwest::Client::new();
+        let client = shared_llm_client();
         let mut messages = vec![json!({
             "role": "system",
             "content": format!("你是 WVP 视频监控值守助手。敏感信息已脱敏，只通过工具读取或提交受控操作提案。{ctx_note}")
@@ -371,7 +395,7 @@ async fn plan_with_llm(
             &cfg.model
         };
         let url = format!("{}/v1beta/models/{model}:generateContent", cfg.base_url);
-        let client = reqwest::Client::new();
+        let client = shared_llm_client();
         let mut req = client.post(url).json(&json!({
             "contents": [{"parts": [{"text": scrubbed}]}]
         }));

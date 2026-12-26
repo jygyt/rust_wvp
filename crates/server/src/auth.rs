@@ -26,6 +26,33 @@ const LOGIN_IP_RATE_LIMIT: usize = 30;
 const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PUBLIC_SHARE_RATE_LIMIT: usize = 60;
 const PUBLIC_SHARE_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RATE_LIMITER_KEYS: usize = 10_000;
+
+fn prune_rate_map(
+    map: &mut HashMap<String, Vec<Instant>>,
+    now: Instant,
+    window: Duration,
+    max_keys: usize,
+) {
+    if map.len() < max_keys / 2 {
+        return;
+    }
+    map.retain(|_, entries| {
+        entries.retain(|&ts| now.duration_since(ts) < window);
+        !entries.is_empty()
+    });
+    if map.len() >= max_keys {
+        let mut by_latest: Vec<(String, Instant)> = map
+            .iter()
+            .filter_map(|(k, v)| v.iter().copied().max().map(|ts| (k.clone(), ts)))
+            .collect();
+        by_latest.sort_by_key(|(_, ts)| *ts);
+        let remove_n = map.len().saturating_sub(max_keys.saturating_sub(1));
+        for (k, _) in by_latest.into_iter().take(remove_n) {
+            map.remove(&k);
+        }
+    }
+}
 
 pub fn client_ip_from_headers(h: &HeaderMap) -> String {
     if let Some(ip) = h
@@ -48,28 +75,61 @@ pub fn client_ip_from_headers(h: &HeaderMap) -> String {
     "direct".to_owned()
 }
 
-#[derive(Default, Clone)]
-pub struct LoginLimiter(Arc<Mutex<HashMap<String, Vec<Instant>>>>);
+#[derive(Clone)]
+pub struct LoginLimiter {
+    inner: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    max_keys: usize,
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            max_keys: MAX_RATE_LIMITER_KEYS,
+        }
+    }
+}
 
 impl LoginLimiter {
+    #[cfg(test)]
+    pub fn with_max_keys_for_test(max_keys: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            max_keys: max_keys.max(2),
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn tracked_keys_for_test(&self) -> usize {
+        self.inner.lock().await.len()
+    }
+
     pub async fn check(&self, username: &str) -> Result<(), Code> {
         self.check_with_ip(username, None).await
     }
 
     pub async fn check_with_ip(&self, username: &str, ip: Option<&str>) -> Result<(), Code> {
         let now = Instant::now();
-        let mut map = self.0.lock().await;
-        let entry = map.entry(username.to_owned()).or_default();
-        entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
-        if entry.len() >= LOGIN_RATE_LIMIT {
-            return Err(Code::TOO_MANY_REQUESTS);
+        let mut map = self.inner.lock().await;
+        if let Some(entry) = map.get_mut(username) {
+            entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
+            if entry.len() >= LOGIN_RATE_LIMIT {
+                return Err(Code::TOO_MANY_REQUESTS);
+            }
+            if entry.is_empty() {
+                map.remove(username);
+            }
         }
         if let Some(addr) = ip.filter(|s| !s.is_empty() && *s != "direct") {
             let ip_key = format!("ip:{addr}");
-            let ip_entry = map.entry(ip_key).or_default();
-            ip_entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
-            if ip_entry.len() >= LOGIN_IP_RATE_LIMIT {
-                return Err(Code::TOO_MANY_REQUESTS);
+            if let Some(ip_entry) = map.get_mut(&ip_key) {
+                ip_entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
+                if ip_entry.len() >= LOGIN_IP_RATE_LIMIT {
+                    return Err(Code::TOO_MANY_REQUESTS);
+                }
+                if ip_entry.is_empty() {
+                    map.remove(&ip_key);
+                }
             }
         }
         Ok(())
@@ -81,11 +141,13 @@ impl LoginLimiter {
 
     pub async fn record_failure_with_ip(&self, username: &str, ip: Option<&str>) {
         let now = Instant::now();
-        let mut map = self.0.lock().await;
+        let mut map = self.inner.lock().await;
+        prune_rate_map(&mut map, now, LOGIN_RATE_WINDOW, self.max_keys);
         let entry = map.entry(username.to_owned()).or_default();
         entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
         entry.push(now);
         if let Some(addr) = ip.filter(|s| !s.is_empty() && *s != "direct") {
+            prune_rate_map(&mut map, now, LOGIN_RATE_WINDOW, self.max_keys);
             let ip_key = format!("ip:{addr}");
             let ip_entry = map.entry(ip_key).or_default();
             ip_entry.retain(|&ts| now.duration_since(ts) < LOGIN_RATE_WINDOW);
@@ -94,17 +156,43 @@ impl LoginLimiter {
     }
 
     pub async fn clear(&self, username: &str) {
-        self.0.lock().await.remove(username);
+        self.inner.lock().await.remove(username);
     }
 }
 
-#[derive(Default, Clone)]
-pub struct PublicRateLimiter(Arc<Mutex<HashMap<String, Vec<Instant>>>>);
+#[derive(Clone)]
+pub struct PublicRateLimiter {
+    inner: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    max_keys: usize,
+}
+
+impl Default for PublicRateLimiter {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            max_keys: MAX_RATE_LIMITER_KEYS,
+        }
+    }
+}
 
 impl PublicRateLimiter {
+    #[cfg(test)]
+    pub fn with_max_keys_for_test(max_keys: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            max_keys: max_keys.max(2),
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn tracked_keys_for_test(&self) -> usize {
+        self.inner.lock().await.len()
+    }
+
     pub async fn check(&self, key: &str) -> Result<(), Code> {
         let now = Instant::now();
-        let mut map = self.0.lock().await;
+        let mut map = self.inner.lock().await;
+        prune_rate_map(&mut map, now, PUBLIC_SHARE_RATE_WINDOW, self.max_keys);
         let entry = map.entry(key.to_owned()).or_default();
         entry.retain(|&ts| now.duration_since(ts) < PUBLIC_SHARE_RATE_WINDOW);
         if entry.len() >= PUBLIC_SHARE_RATE_LIMIT {

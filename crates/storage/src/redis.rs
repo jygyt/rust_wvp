@@ -3,11 +3,21 @@
 
 use crate::cluster::DeviceLease;
 use sa_token_adapter::storage::*;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::Mutex,
 };
+
+const REDIS_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const REDIS_MAX_IDLE_CONNS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisConfig {
@@ -137,14 +147,34 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+struct RedisConn {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl RedisConn {
+    async fn send_and_read(&mut self, cmd: &[&str]) -> StorageResult<Resp> {
+        tokio::time::timeout(REDIS_IO_TIMEOUT, async {
+            write_cmd(&mut self.writer, cmd).await?;
+            read_resp(&mut self.reader).await
+        })
+        .await
+        .map_err(|_| StorageError::OperationFailed("Redis command timed out".into()))?
+    }
+}
+
 #[derive(Clone)]
 pub struct RedisStore {
     pub cfg: RedisConfig,
+    pool: Arc<Mutex<Vec<RedisConn>>>,
 }
 
 impl RedisStore {
     pub fn new(cfg: RedisConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            pool: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     pub async fn ping(&self) -> StorageResult<()> {
@@ -158,34 +188,67 @@ impl RedisStore {
         format!("{}{k}", self.cfg.prefix)
     }
 
-    async fn exec(&self, args: &[&str]) -> StorageResult<Resp> {
-        let stream = TcpStream::connect(&self.cfg.addr)
+    async fn connect_fresh(&self) -> StorageResult<RedisConn> {
+        let stream = tokio::time::timeout(REDIS_IO_TIMEOUT, TcpStream::connect(&self.cfg.addr))
             .await
+            .map_err(|_| StorageError::OperationFailed("Redis connect timed out".into()))?
             .map_err(|e| StorageError::OperationFailed(e.to_string()))?;
-        let (rh, mut wh) = stream.into_split();
-        let mut reader = BufReader::new(rh);
-
-        let mut send_and_read = async |cmd: &[&str]| -> StorageResult<Resp> {
-            write_cmd(&mut wh, cmd).await?;
-            read_resp(&mut reader).await
+        let _ = stream.set_nodelay(true);
+        let (rh, wh) = stream.into_split();
+        let mut conn = RedisConn {
+            reader: BufReader::new(rh),
+            writer: wh,
         };
-
         if let Some(ref pw) = self.cfg.password
-            && let Resp::Error(e) = send_and_read(&["AUTH", pw]).await?
+            && let Resp::Error(e) = conn.send_and_read(&["AUTH", pw]).await?
         {
             return Err(StorageError::OperationFailed(e));
         }
         if self.cfg.db != 0 {
             let db_s = self.cfg.db.to_string();
-            if let Resp::Error(e) = send_and_read(&["SELECT", &db_s]).await? {
+            if let Resp::Error(e) = conn.send_and_read(&["SELECT", &db_s]).await? {
                 return Err(StorageError::OperationFailed(e));
             }
         }
-        let resp = send_and_read(args).await?;
-        if let Resp::Error(e) = resp {
-            return Err(StorageError::OperationFailed(e));
+        Ok(conn)
+    }
+
+    async fn return_conn(&self, conn: RedisConn) {
+        let mut idle = self.pool.lock().await;
+        if idle.len() < REDIS_MAX_IDLE_CONNS {
+            idle.push(conn);
         }
-        Ok(resp)
+    }
+
+    async fn exec(&self, args: &[&str]) -> StorageResult<Resp> {
+        let pooled = self.pool.lock().await.pop();
+        if let Some(mut conn) = pooled {
+            match conn.send_and_read(args).await {
+                Ok(Resp::Error(e)) => {
+                    self.return_conn(conn).await;
+                    return Err(StorageError::OperationFailed(e));
+                }
+                Ok(resp) => {
+                    self.return_conn(conn).await;
+                    return Ok(resp);
+                }
+                Err(_) => {
+                    // Pooled connection went stale/EOF; fall through to reconnect once.
+                }
+            }
+        }
+        let mut conn = self.connect_fresh().await?;
+        match conn.send_and_read(args).await {
+            Ok(Resp::Error(e)) => {
+                self.return_conn(conn).await;
+                Err(StorageError::OperationFailed(e))
+            }
+            Ok(resp) => {
+                self.return_conn(conn).await;
+                Ok(resp)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn acquire_lease(
@@ -599,6 +662,79 @@ mod tests {
             .await
             .unwrap();
         assert!(l2.lease_epoch > l1.lease_epoch);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn redis_store_reuses_pooled_connections_and_recovers_from_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let drop_after = Arc::new(AtomicUsize::new(6));
+        let drop_srv = drop_after.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_no = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let max_cmds = if conn_no == 1 {
+                    drop_srv.load(Ordering::SeqCst)
+                } else {
+                    100
+                };
+                tokio::spawn(async move {
+                    let (rh, mut wh) = sock.into_split();
+                    let mut reader = BufReader::new(rh);
+                    let mut handled = 0usize;
+                    while let Some(cmd) = read_cmd(&mut reader).await {
+                        handled += 1;
+                        let op = cmd[0].to_ascii_uppercase();
+                        let reply = match op.as_str() {
+                            "AUTH" | "SELECT" | "SET" => "+OK\r\n",
+                            "PING" => "+PONG\r\n",
+                            "GET" => "$5\r\nhello\r\n",
+                            _ => "+OK\r\n",
+                        };
+                        if wh.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if handled >= max_cmds {
+                            // Force-close TCP socket to simulate server idle eviction / restart.
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let store = RedisStore::new(RedisConfig {
+            addr: addr.to_string(),
+            password: Some("pw".into()),
+            db: 1,
+            prefix: "wvp:".into(),
+        });
+        // Connection 1 handles AUTH + SELECT + 4 commands (6 total) on a SINGLE TCP connection!
+        store.ping().await.unwrap();
+        store.set("k1", "v1", None).await.unwrap();
+        assert_eq!(store.get("k1").await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(store.get("k1").await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "pooled RedisStore must reuse a single TCP connection"
+        );
+
+        // Give server a moment to drop socket 1; next call MUST transparently reconnect once and succeed!
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(store.get("k1").await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        // Subsequent calls reuse connection 2!
+        store.ping().await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
         srv.abort();
     }

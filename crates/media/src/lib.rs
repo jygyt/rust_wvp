@@ -3,6 +3,48 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 pub use wvp_core::RtpMode;
+
+fn build_probe_client() -> Option<Client> {
+    Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()
+}
+
+fn build_media_client() -> Option<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(4))
+        .no_proxy()
+        .redirect(Policy::none())
+        .build()
+        .ok()
+}
+
+fn shared_probe_client() -> Option<Client> {
+    #[cfg(test)]
+    {
+        build_probe_client()
+    }
+    #[cfg(not(test))]
+    {
+        static CLIENT: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(build_probe_client).clone()
+    }
+}
+
+fn shared_media_client() -> Option<Client> {
+    #[cfg(test)]
+    {
+        build_media_client()
+    }
+    #[cfg(not(test))]
+    {
+        static CLIENT: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(build_media_client).clone()
+    }
+}
 fn yes() -> bool {
     true
 }
@@ -91,12 +133,7 @@ async fn probe(cfg: Config) -> Health {
         return result;
     }
     url.set_path("/index/api/getServerConfig");
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(8))
-        .build()
-    else {
+    let Some(client) = shared_probe_client() else {
         return result;
     };
     let reply = client
@@ -174,12 +211,7 @@ impl Media {
             return None;
         }
         let ip = cfg.rtp_ip.or_else(|| base.host_str()?.parse().ok())?;
-        let client = Client::builder()
-            .timeout(Duration::from_secs(4))
-            .no_proxy()
-            .redirect(Policy::none())
-            .build()
-            .ok()?;
+        let client = shared_media_client()?;
         let play_base = base.clone();
         Some(Self {
             node_id: String::new(),

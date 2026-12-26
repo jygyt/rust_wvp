@@ -36,8 +36,12 @@ impl Settings {
         }
     }
     fn persist(&self, cfg: &Config) -> Result<(), Code> {
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(self.path.parent().unwrap()).map_err(internal)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(internal)?;
         serde_json::to_writer_pretty(&mut tmp, cfg).map_err(internal)?;
         tmp.flush().map_err(internal)?;
         tmp.as_file().sync_all().map_err(internal)?;

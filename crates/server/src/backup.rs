@@ -92,17 +92,60 @@ fn manifest_path_for(backup_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn sha256_file(path: &Path) -> Result<(String, u64), String> {
-    let bytes = fs::read(path).map_err(|e| format!("read backup file failed: {e}"))?;
-    let size = bytes.len() as u64;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok((hex, size))
+pub(crate) async fn sha256_file(path: PathBuf) -> Result<(String, u64), String> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file =
+            fs::File::open(&path).map_err(|e| format!("open backup file failed: {e}"))?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("read backup file failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        let hex: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok((hex, total))
+    })
+    .await
+    .map_err(|e| format!("sha256 task failed: {e}"))?
+}
+
+async fn write_bytes_async(path: PathBuf, content: String, label: &'static str) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        fs::write(&path, content).map_err(|e| format!("{label} failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("{label} task failed: {e}"))?
+}
+
+async fn copy_file_async(src: PathBuf, dst: PathBuf, label: &'static str) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        fs::copy(&src, &dst)
+            .map(|_| ())
+            .map_err(|e| format!("{label} failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("{label} task failed: {e}"))?
+}
+
+async fn read_string_async(path: PathBuf, label: &'static str) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        fs::read_to_string(&path).map_err(|e| format!("{label} failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("{label} task failed: {e}"))?
 }
 
 pub async fn count_tables(db: &DbPool) -> Result<BTreeMap<String, i64>, String> {
@@ -165,7 +208,7 @@ pub async fn create_sqlite_backup(db: &DbPool, out_path: &Path) -> Result<Backup
     let table_counts = count_tables(&snap_pool).await?;
     snap_pool.close().await;
 
-    let (sha256, size_bytes) = sha256_file(out_path)?;
+    let (sha256, size_bytes) = sha256_file(out_path.to_path_buf()).await?;
     let epoch = now_epoch();
     let manifest = BackupManifest {
         file: out_path
@@ -185,8 +228,7 @@ pub async fn create_sqlite_backup(db: &DbPool, out_path: &Path) -> Result<Backup
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("serialize manifest failed: {e}"))?;
-    fs::write(manifest_path_for(out_path), manifest_json)
-        .map_err(|e| format!("write manifest failed: {e}"))?;
+    write_bytes_async(manifest_path_for(out_path), manifest_json, "write manifest").await?;
     Ok(manifest)
 }
 
@@ -249,9 +291,9 @@ pub async fn create_pg_logical_backup(
     });
     let body = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("serialize pg snapshot failed: {e}"))?;
-    fs::write(out_path, body).map_err(|e| format!("write pg snapshot failed: {e}"))?;
+    write_bytes_async(out_path.to_path_buf(), body, "write pg snapshot").await?;
 
-    let (sha256, size_bytes) = sha256_file(out_path)?;
+    let (sha256, size_bytes) = sha256_file(out_path.to_path_buf()).await?;
     let out_str = out_path.to_string_lossy().replace('\\', "/");
     let manifest = BackupManifest {
         file: out_path
@@ -271,8 +313,7 @@ pub async fn create_pg_logical_backup(
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("serialize manifest failed: {e}"))?;
-    fs::write(manifest_path_for(out_path), manifest_json)
-        .map_err(|e| format!("write manifest failed: {e}"))?;
+    write_bytes_async(manifest_path_for(out_path), manifest_json, "write manifest").await?;
     Ok(manifest)
 }
 
@@ -285,11 +326,10 @@ pub async fn verify_and_drill_restore(backup_path: &Path) -> Result<RestoreDrill
         .and_then(|n| n.to_str())
         .unwrap_or("backup")
         .to_owned();
-    let (sha256, _) = sha256_file(backup_path)?;
+    let (sha256, _) = sha256_file(backup_path.to_path_buf()).await?;
     let manifest_file = manifest_path_for(backup_path);
     let saved_manifest: Option<BackupManifest> = if manifest_file.is_file() {
-        let raw = fs::read_to_string(&manifest_file)
-            .map_err(|e| format!("read manifest failed: {e}"))?;
+        let raw = read_string_async(manifest_file, "read manifest").await?;
         Some(
             serde_json::from_str(&raw)
                 .map_err(|e| format!("parse manifest failed: {e}"))?,
@@ -317,8 +357,7 @@ pub async fn verify_and_drill_restore(backup_path: &Path) -> Result<RestoreDrill
     }
 
     if backup_path.extension().and_then(|e| e.to_str()) == Some("json") {
-        let raw = fs::read_to_string(backup_path)
-            .map_err(|e| format!("read logical snapshot failed: {e}"))?;
+        let raw = read_string_async(backup_path.to_path_buf(), "read logical snapshot").await?;
         let parsed: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(e) => {
@@ -397,8 +436,12 @@ pub async fn verify_and_drill_restore(backup_path: &Path) -> Result<RestoreDrill
     // verify SELECT 1 and full table-count parity against saved manifest.
     let drill_dir = tempfile::tempdir().map_err(|e| format!("create drill tempdir failed: {e}"))?;
     let drill_db_path = drill_dir.path().join("drill_restored.db");
-    fs::copy(backup_path, &drill_db_path)
-        .map_err(|e| format!("copy backup to drill path failed: {e}"))?;
+    copy_file_async(
+        backup_path.to_path_buf(),
+        drill_db_path.clone(),
+        "copy backup to drill path",
+    )
+    .await?;
     let drill_pool = match DbPool::connect(&sqlite_url_for_path(&drill_db_path, false)).await {
         Ok(p) => p,
         Err(e) => {
@@ -477,8 +520,12 @@ pub async fn restore_sqlite_backup(
         let mut bak = target_path.as_os_str().to_os_string();
         bak.push(format!(".pre-restore-{}.bak", now_epoch()));
         let bak_path = PathBuf::from(bak);
-        fs::copy(target_path, &bak_path)
-            .map_err(|e| format!("create pre-restore safety copy failed: {e}"))?;
+        copy_file_async(
+            target_path.to_path_buf(),
+            bak_path.clone(),
+            "create pre-restore safety copy",
+        )
+        .await?;
         Some(bak_path.to_string_lossy().replace('\\', "/"))
     } else {
         None
@@ -494,7 +541,12 @@ pub async fn restore_sqlite_backup(
         }
     }
 
-    fs::copy(backup_path, target_path).map_err(|e| format!("copy backup to target failed: {e}"))?;
+    copy_file_async(
+        backup_path.to_path_buf(),
+        target_path.to_path_buf(),
+        "copy backup to target",
+    )
+    .await?;
     let (integrity_ok, fk_ok) = check_sqlite_integrity(target_path).await?;
     if !integrity_ok || !fk_ok {
         return Err("post-restore integrity check failed".into());
@@ -654,7 +706,10 @@ pub async fn storage_status(State(a): State<App>, h: HeaderMap) -> Result<Json<V
         "mvcc".into()
     };
     let table_counts = count_tables(&a.db).await.map_err(internal)?;
-    let backups = list_backups_in_dir(&a.backup_dir);
+    let backup_dir_c = a.backup_dir.clone();
+    let backups = tokio::task::spawn_blocking(move || list_backups_in_dir(&backup_dir_c))
+        .await
+        .map_err(internal)?;
     Ok(Json(json!({
         "database": a.db_kind,
         "session_backend": a.session_kind,
