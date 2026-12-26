@@ -13,6 +13,7 @@ mod jt808_gw;
 mod live;
 mod media_pool;
 mod onvif_gw;
+mod ops_tasks;
 mod record;
 mod s3_archive;
 mod security;
@@ -421,7 +422,27 @@ async fn batch_device_config(
         }
     }
     let updated = updated_ids.len();
+    let batch_details: Vec<Value> = p
+        .device_ids
+        .iter()
+        .map(|did| {
+            json!({
+                "device_id": did,
+                "result": if updated_ids.contains(did.as_str()) { "updated" } else { "unchanged" }
+            })
+        })
+        .collect();
     tx.commit().await.map_err(internal)?;
+    ops_tasks::record_ops_task(
+        &a.db,
+        "batch_device_config",
+        "批量修改设备配置",
+        &actor,
+        updated,
+        p.device_ids.len().saturating_sub(updated),
+        &batch_details,
+    )
+    .await;
     audit::record(
         &a.db,
         &actor,
@@ -1483,6 +1504,12 @@ fn router(a: App) -> Router {
             "/api/v1/cloud-records/{id}/file",
             get(cloud_record::serve_file),
         )
+        .route(
+            "/api/v1/cloud-records/timeline",
+            get(ops_tasks::multi_cloud_timeline),
+        )
+        .route("/api/v1/tasks", get(ops_tasks::list_tasks))
+        .route("/api/v1/tasks/batch-ops", post(ops_tasks::run_batch_ops))
         .route(
             "/api/v1/cloud-records/s3/config",
             get(s3_archive::get_config).post(s3_archive::save_config),

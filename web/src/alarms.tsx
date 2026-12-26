@@ -98,6 +98,12 @@ async function alarmApi<T>(path: string, data?: unknown): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+export type AlarmRecordJump = {
+  channelId: string;
+  alarmTime?: string;
+  recordId?: string;
+};
+
 export function Alarms({
   devices,
   canAdd,
@@ -106,7 +112,7 @@ export function Alarms({
 }: {
   devices: DeviceLite[];
   canAdd: boolean;
-  onOpenRecords: () => void;
+  onOpenRecords: (target?: AlarmRecordJump) => void;
   onRefreshDevices: () => void;
 }) {
   const [rows, setRows] = useState<AlarmRow[] | null>(null);
@@ -431,6 +437,22 @@ export function Alarms({
                       </td>
                       <td>
                         <div className="ov-row-actions">
+                          {(row.channel_id || row.record_id) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              title="定位到该告警通道与发生时间回放录像"
+                              onClick={() =>
+                                onOpenRecords({
+                                  channelId: row.channel_id,
+                                  alarmTime: row.alarm_time,
+                                  recordId: row.record_id || undefined,
+                                })
+                              }
+                            >
+                              <Film size={12} /> 回放
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"
@@ -534,15 +556,19 @@ export function Alarms({
             )}
             <div className="flex flex-wrap gap-2 justify-between pt-2">
               <div className="flex gap-2">
-                {detail.record_id && (
+                {(detail.channel_id || detail.record_id) && (
                   <Button
                     variant="outline"
                     onClick={() => {
                       dialog.current?.close();
-                      onOpenRecords();
+                      onOpenRecords({
+                        channelId: detail.channel_id,
+                        alarmTime: detail.alarm_time,
+                        recordId: detail.record_id || undefined,
+                      });
                     }}
                   >
-                    <Film size={14} /> 前往录像回放
+                    <Film size={14} /> 定位回放（{detail.alarm_time || "当前通道"}）
                   </Button>
                 )}
               </div>

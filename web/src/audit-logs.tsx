@@ -49,6 +49,7 @@ export const ACTION_LABELS: Record<string, string> = {
   "wall.preset.save": "保存监控墙预案",
   "wall.preset.restore": "恢复监控墙预案",
   "wall.preset.delete": "删除监控墙预案",
+  "ops.task.run": "执行批量运维任务",
   "talk.stop": "结束语音对讲",
   "record.playback.start": "发起录像回放",
   "record.playback.control": "回放流控(INFO)",

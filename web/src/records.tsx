@@ -145,14 +145,37 @@ const dlStatusLabel: Record<string, string> = {
   failed: "失败",
 };
 
+export type RecordJumpTarget = {
+  channelId: string;
+  alarmTime?: string;
+  recordId?: string;
+  nonce: number;
+};
+
+type MultiTrackRow = {
+  channel_id: string;
+  channel_name: string;
+  segments: {
+    id: string;
+    file_name: string;
+    file_size: number;
+    start_time: number;
+    end_time: number;
+    duration: number;
+    storage_kind: string;
+  }[];
+};
+
 export function Records({
   devices,
   channels,
   canManagePlans = false,
+  jumpTarget = null,
 }: {
   devices: DeviceLite[];
   channels: Channel[];
   canManagePlans?: boolean;
+  jumpTarget?: RecordJumpTarget | null;
 }) {
   const today = useMemo(() => {
     const start = new Date();
@@ -206,6 +229,67 @@ export function Records({
   const [dlSpeed, setDlSpeed] = useState("4");
   const [downloads, setDownloads] = useState<DownloadTask[]>([]);
   const [dlBusy, setDlBusy] = useState(false);
+
+  // Alarm jump anchor & multi-channel synchronized timeline state
+  const [alarmAnchorEpoch, setAlarmAnchorEpoch] = useState<number | null>(null);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [multiTracks, setMultiTracks] = useState<MultiTrackRow[]>([]);
+  const [multiOpen, setMultiOpen] = useState(false);
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    if (jumpTarget.channelId) {
+      setSelectedId(jumpTarget.channelId);
+    }
+    if (jumpTarget.alarmTime) {
+      const normalized = jumpTarget.alarmTime.trim().replace(" ", "T");
+      const parsed = Date.parse(normalized);
+      if (!Number.isNaN(parsed)) {
+        const anchorSec = Math.floor(parsed / 1000);
+        setAlarmAnchorEpoch(anchorSec);
+        setStartTime(toLocalInput(new Date((anchorSec - 300) * 1000)));
+        setEndTime(toLocalInput(new Date((anchorSec + 600) * 1000)));
+      }
+    } else {
+      setAlarmAnchorEpoch(null);
+    }
+    if (jumpTarget.recordId) {
+      setSourceTab("cloud");
+      setCloudActiveId(jumpTarget.recordId);
+      setNotice(`已定位至告警关联云端录像（${jumpTarget.alarmTime || "自动选中"}）`);
+    } else {
+      setSourceTab("device");
+      setNotice(`已定位至告警通道与时间窗（${jumpTarget.alarmTime || "当前时段"}），点击「检索录像」即可回放`);
+    }
+    setError("");
+  }, [jumpTarget]);
+
+  const loadMultiTimeline = useCallback(async () => {
+    if (!multiOpen || compareIds.length === 0) {
+      setMultiTracks([]);
+      return;
+    }
+    const s = parseInputEpoch(startTime);
+    const e = parseInputEpoch(endTime);
+    try {
+      const qs = new URLSearchParams({
+        channel_ids: compareIds.join(","),
+        start: String(s),
+        end: String(e),
+      });
+      const r = await fetch(`/api/v1/cloud-records/timeline?${qs.toString()}`);
+      if (r.ok) {
+        const j = (await r.json()) as { tracks?: MultiTrackRow[] };
+        setMultiTracks(j.tracks ?? []);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [multiOpen, compareIds, startTime, endTime]);
+
+  useEffect(() => {
+    void loadMultiTimeline();
+  }, [loadMultiTimeline]);
 
   useEffect(() => {
     if (!selectedId && channels.length) setSelectedId(channels[0].id);
@@ -1205,6 +1289,19 @@ export function Records({
                         />
                       );
                     })}
+                {alarmAnchorEpoch !== null &&
+                  alarmAnchorEpoch >= winStart &&
+                  alarmAnchorEpoch <= winEnd && (
+                    <div
+                      className="rec-needle"
+                      style={{
+                        left: `${((alarmAnchorEpoch - winStart) / winSpan) * 100}%`,
+                        background: "var(--destructive)",
+                        width: 3,
+                      }}
+                      title={`告警发生时间：${fmtEpoch(alarmAnchorEpoch)}`}
+                    />
+                  )}
                 {sourceTab === "device" && pbRange && (
                   <div
                     className="rec-needle"
@@ -1228,6 +1325,128 @@ export function Records({
                   </span>
                 ))}
               </div>
+
+              <div className="mt-2 pt-2 border-t flex flex-wrap items-center gap-2 text-xs">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={multiOpen ? "default" : "outline"}
+                  onClick={() => {
+                    const next = !multiOpen;
+                    setMultiOpen(next);
+                    if (next && compareIds.length === 0) {
+                      setCompareIds(channels.slice(0, 4).map((c) => c.id));
+                    }
+                  }}
+                >
+                  {multiOpen ? "收起多路时间轴" : "多路时间轴对比（最多 4 路）"}
+                </Button>
+                {multiOpen &&
+                  channels.slice(0, 8).map((c) => {
+                    const active = compareIds.includes(c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className="session-tag"
+                        style={{
+                          cursor: "pointer",
+                          border: active
+                            ? "1px solid var(--primary)"
+                            : "1px solid var(--border)",
+                          opacity: active ? 1 : 0.65,
+                        }}
+                        onClick={() => {
+                          setCompareIds((prev) =>
+                            prev.includes(c.id)
+                              ? prev.filter((x) => x !== c.id)
+                              : prev.length < 4
+                                ? [...prev, c.id]
+                                : prev,
+                          );
+                        }}
+                      >
+                        {c.name}
+                      </button>
+                    );
+                  })}
+              </div>
+
+              {multiOpen && (
+                <div className="mt-2 flex flex-col gap-1.5">
+                  {multiTracks.length === 0 ? (
+                    <span className="text-xs text-muted-foreground">
+                      所选通道在当前时间窗暂无多路云端录像片段。
+                    </span>
+                  ) : (
+                    multiTracks.map((tr) => (
+                      <div
+                        key={tr.channel_id}
+                        className="grid items-center gap-2"
+                        style={{ gridTemplateColumns: "120px minmax(0, 1fr)" }}
+                      >
+                        <button
+                          type="button"
+                          className="text-left text-xs truncate hover:underline"
+                          title={`切换到 ${tr.channel_name}`}
+                          onClick={() => {
+                            setSelectedId(tr.channel_id);
+                            setSourceTab("cloud");
+                          }}
+                        >
+                          {tr.channel_name}
+                        </button>
+                        <div className="rec-timeline" style={{ height: 18 }}>
+                          {tr.segments.map((seg) => {
+                            const left = Math.max(
+                              0,
+                              Math.min(
+                                100,
+                                ((seg.start_time - winStart) / winSpan) * 100,
+                              ),
+                            );
+                            const right = Math.max(
+                              left,
+                              Math.min(
+                                100,
+                                ((seg.end_time - winStart) / winSpan) * 100,
+                              ),
+                            );
+                            return (
+                              <div
+                                key={seg.id}
+                                className="rec-seg"
+                                style={{
+                                  left: `${left}%`,
+                                  width: `${Math.max(0.8, right - left)}%`,
+                                }}
+                                title={`${tr.channel_name} · ${seg.file_name} (${fmtEpoch(seg.start_time)})`}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  setSelectedId(tr.channel_id);
+                                  setSourceTab("cloud");
+                                  setCloudActiveId(seg.id);
+                                }}
+                              />
+                            );
+                          })}
+                          {alarmAnchorEpoch !== null &&
+                            alarmAnchorEpoch >= winStart &&
+                            alarmAnchorEpoch <= winEnd && (
+                              <div
+                                className="rec-needle"
+                                style={{
+                                  left: `${((alarmAnchorEpoch - winStart) / winSpan) * 100}%`,
+                                  background: "var(--destructive)",
+                                }}
+                              />
+                            )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
 
             {sourceTab === "cloud" ? (

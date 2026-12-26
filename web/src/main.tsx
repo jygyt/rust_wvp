@@ -66,6 +66,9 @@ const SecurityPanel = lazy(() =>
 const AiDrawer = lazy(() =>
   import("./ai-drawer").then((m) => ({ default: m.AiDrawer })),
 );
+const TaskCenter = lazy(() =>
+  import("./tasks").then((m) => ({ default: m.TaskCenter })),
+);
 
 import {
   Scan,
@@ -112,6 +115,7 @@ import {
   ChevronRight,
   Activity,
   Trash2,
+  ListChecks,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -463,6 +467,7 @@ const VALID_TABS = new Set([
   "map",
   "media",
   "cascade",
+  "tasks",
   "access",
   "audit",
   "security",
@@ -508,6 +513,12 @@ function Devices({
     [onvifOpen, setOnvifOpen] = useState(false),
     [aiOpen, setAiOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
+    [recordJump, setRecordJump] = useState<{
+      channelId: string;
+      alarmTime?: string;
+      recordId?: string;
+      nonce: number;
+    } | null>(null),
     [testId, setTestId] = useState<string | null>(null),
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
@@ -1079,6 +1090,13 @@ function Devices({
       icon: Network,
       subtitle: "多上级平台注册互联、通道编号映射与网闸端口适配",
     },
+    {
+      id: "tasks",
+      label: "任务中心",
+      group: "系统与安全",
+      icon: ListChecks,
+      subtitle: "集中追踪批量运维、录像下载与 S3 归档任务进度与明细",
+    },
     ...(canUsers
       ? [
           {
@@ -1532,6 +1550,7 @@ function Devices({
                 devices={rows ?? []}
                 channels={channels}
                 canManagePlans={canAdd}
+                jumpTarget={recordJump}
               />
             ) : tab === "live" && canPlay ? (
               <>
@@ -1555,8 +1574,19 @@ function Devices({
               <Alarms
                 devices={rows ?? []}
                 canAdd={canAdd}
-                onOpenRecords={() => view("records")}
+                onOpenRecords={(target) => {
+                  if (target) {
+                    setRecordJump({ ...target, nonce: Date.now() });
+                  }
+                  view("records");
+                }}
                 onRefreshDevices={() => void load()}
+              />
+            ) : tab === "tasks" ? (
+              <TaskCenter
+                devices={rows ?? []}
+                canAdd={canAdd}
+                canUsers={canUsers}
               />
             ) : tab === "map" ? (
               <OfflineMap
@@ -1785,6 +1815,62 @@ function Devices({
                           }
                         >
                           应用传输
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={batchBusy}
+                          onClick={() => {
+                            setBatchBusy(true);
+                            void api<{ succeeded: number; failed: number }>(
+                              "tasks/batch-ops",
+                              {
+                                kind: "catalog_sync",
+                                device_ids: Array.from(selectedIds),
+                              },
+                            )
+                              .then((r) => {
+                                setFeedbackKind("success");
+                                notice(
+                                  `批量同步目录已提交：成功入队 ${r.succeeded} 台，离线/跳过 ${r.failed} 台（可在「任务中心」查看明细）`,
+                                );
+                              })
+                              .catch((e) => {
+                                setFeedbackKind("error");
+                                notice((e as Error).message);
+                              })
+                              .finally(() => setBatchBusy(false));
+                          }}
+                        >
+                          批量同步目录
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={batchBusy}
+                          onClick={() => {
+                            setBatchBusy(true);
+                            void api<{ succeeded: number; failed: number }>(
+                              "tasks/batch-ops",
+                              {
+                                kind: "subscribe_alarm",
+                                device_ids: Array.from(selectedIds),
+                              },
+                            )
+                              .then((r) => {
+                                setFeedbackKind("success");
+                                notice(
+                                  `批量订阅告警已提交：成功 ${r.succeeded} 台，离线/跳过 ${r.failed} 台`,
+                                );
+                              })
+                              .catch((e) => {
+                                setFeedbackKind("error");
+                                notice((e as Error).message);
+                              })
+                              .finally(() => setBatchBusy(false));
+                          }}
+                        >
+                          批量订阅告警
                         </Button>
                         <Button
                           size="sm"

@@ -7696,6 +7696,190 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
 }
 
 #[tokio::test]
+async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("p16.db").display()
+    ))
+    .await
+    .unwrap();
+
+    // 1. Setup admin, 2 devices & 2 channels with cloud records
+    let r = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(r.status(), 204);
+    let admin_cookie = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let d1 = "34020000001320000101";
+    let d2 = "34020000001320000102";
+    for (id, name) in [(d1, "一区摄像机"), (d2, "二区摄像机")] {
+        assert_eq!(
+            call(&app, "devices", &admin_cookie, Some(json!({"id": id, "name": name})))
+                .await
+                .status(),
+            201
+        );
+    }
+    let c1_res = call(
+        &app,
+        "channels",
+        &admin_cookie,
+        Some(json!({"device_id": d1, "code": "34020000001310000101", "name": "一区通道"})),
+    )
+    .await;
+    let ch1 = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(c1_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2_res = call(
+        &app,
+        "channels",
+        &admin_cookie,
+        Some(json!({"device_id": d2, "code": "34020000001310000102", "name": "二区通道"})),
+    )
+    .await;
+    let ch2 = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(c2_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed cloud records for both channels
+    for (rid, cid, st) in [("r1", &ch1, 1700000100i64), ("r2", &ch2, 1700000200i64)] {
+        sqlx::query(
+            "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,120,'local')",
+        )
+        .bind(rid)
+        .bind(cid)
+        .bind(format!("wvp_{rid}"))
+        .bind(format!("{rid}.mp4"))
+        .bind(format!("data/records/{rid}.mp4"))
+        .bind(4096i64)
+        .bind(st)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+
+    // Create restricted operator who only has scope on d1 / ch1
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({
+                "name": "zone1",
+                "description": "仅一区",
+                "actions": ["device:list", "device:add", "live:play"],
+                "scopes": [format!("device:{d1}"), ch1]
+            })),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "users",
+            &admin_cookie,
+            Some(json!({"username": "op1", "password": "Op1Password12345", "roles": ["zone1"]})),
+        )
+        .await
+        .status(),
+        201
+    );
+    let op_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "op1", "password": "Op1Password12345"})),
+    )
+    .await;
+    let op_cookie = op_login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 2. Operator runs batch-ops on [d1, d2]: d1 is authorized (offline), d2 MUST be recorded as denied!
+    let bo_res = call(
+        &app,
+        "tasks/batch-ops",
+        &op_cookie,
+        Some(json!({"kind": "catalog_sync", "device_ids": [d1, d2]})),
+    )
+    .await;
+    assert_eq!(bo_res.status(), 200);
+    let bo: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bo_res.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bo["total"], 2);
+    assert_eq!(bo["details"][0]["result"], "offline");
+    assert_eq!(bo["details"][1]["result"], "denied");
+
+    // 3. Task Center lists persisted ops_task
+    let tc_res = call(&app, "tasks", &op_cookie, None).await;
+    assert_eq!(tc_res.status(), 200);
+    let tc: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tc_res.into_body(), 16 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tc["ops_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(tc["ops_tasks"][0]["kind"], "catalog_sync");
+
+    // 4. Multi-channel timeline returns ONLY ch1 for op1 (ch2 filtered out by RBAC!), and BOTH for admin
+    let tl_op = call(
+        &app,
+        &format!("cloud-records/timeline?channel_ids={ch1},{ch2}&start=1700000000&end=1700001000"),
+        &op_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(tl_op.status(), 200);
+    let tl_op_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tl_op.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tl_op_json["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(tl_op_json["tracks"][0]["channel_id"], ch1);
+    assert_eq!(tl_op_json["tracks"][0]["segments"].as_array().unwrap().len(), 1);
+
+    let tl_adm = call(
+        &app,
+        &format!("cloud-records/timeline?channel_ids={ch1},{ch2}&start=1700000000&end=1700001000"),
+        &admin_cookie,
+        None,
+    )
+    .await;
+    let tl_adm_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tl_adm.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tl_adm_json["tracks"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn runtime_storage_refuses_fallback_without_exposing_urls() {
     assert!(store::parse_storage_config(None, None, Some("postgres")).is_err());
     let cfg = store::parse_storage_config(None, None, None).unwrap();
