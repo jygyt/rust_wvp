@@ -4,9 +4,11 @@ import {
   ChevronRight,
   FolderTree,
   Network,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -78,6 +80,22 @@ function findNode(
   return null;
 }
 
+type CascadePlatformLite = {
+  id: string;
+  name: string;
+  server_id: string;
+  status: string;
+  enabled: boolean;
+};
+
+function generateGb20Code(civil = "") {
+  const prefix = /^[0-9]{6,8}$/.test(civil.trim())
+    ? civil.trim().padEnd(10, "0")
+    : "3402000000";
+  const seq = String(Math.floor(100000 + Math.random() * 899999));
+  return `${prefix}1310${seq}`;
+}
+
 export function Catalog({
   devices,
   channels,
@@ -111,6 +129,7 @@ export function Catalog({
   const pageReqRef = useRef(0);
 
   const addRef = useRef<HTMLDialogElement>(null);
+  const editRef = useRef<HTMLDialogElement>(null);
   const [mDevice, setMDevice] = useState("");
   const [mCode, setMCode] = useState("");
   const [mName, setMName] = useState("");
@@ -118,6 +137,21 @@ export function Catalog({
   const [mCivil, setMCivil] = useState("");
   const [mGroup, setMGroup] = useState("");
   const [mStatus, setMStatus] = useState("ON");
+
+  const [editCh, setEditCh] = useState<Channel | null>(null);
+  const [eCode, setECode] = useState("");
+  const [eName, setEName] = useState("");
+  const [eParent, setEParent] = useState("");
+  const [eCivil, setECivil] = useState("");
+  const [eGroup, setEGroup] = useState("");
+  const [eStatus, setEStatus] = useState("ON");
+  const [ePlatforms, setEPlatforms] = useState<CascadePlatformLite[]>([]);
+  const [eSelectedPids, setESelectedPids] = useState<Set<string>>(new Set());
+  const [ePushCatalog, setEPushCatalog] = useState(true);
+  const [eLoadingCascade, setELoadingCascade] = useState(false);
+  const [eErr, setEErr] = useState("");
+  const [eBusy, setEBusy] = useState(false);
+  const [editNotice, setEditNotice] = useState("");
   const [mErr, setMErr] = useState("");
   const [mBusy, setMBusy] = useState(false);
 
@@ -266,6 +300,105 @@ export function Catalog({
     });
   }
 
+  async function openEditGb(c: Channel) {
+    setEditCh(c);
+    setECode(c.code || "");
+    setEName(c.name || "");
+    setEParent(c.parent || c.device || "");
+    setECivil(c.civil_code || "");
+    setEGroup(c.business_group || "");
+    setEStatus(c.status || "ON");
+    setEPushCatalog(true);
+    setEErr("");
+    setEPlatforms([]);
+    setESelectedPids(new Set());
+    setELoadingCascade(true);
+    editRef.current?.showModal();
+    try {
+      const [pRes, bRes] = await Promise.all([
+        fetch("/api/v1/cascade/platforms"),
+        fetch(`/api/v1/channels/${encodeURIComponent(c.id)}/cascade-bindings`),
+      ]);
+      if (pRes.ok) {
+        const list = (await pRes.json()) as CascadePlatformLite[];
+        setEPlatforms(Array.isArray(list) ? list : []);
+      }
+      if (bRes.ok) {
+        const data = (await bRes.json()) as {
+          bindings?: { platform_id: string }[];
+        };
+        setESelectedPids(
+          new Set((data.bindings ?? []).map((b) => b.platform_id)),
+        );
+      }
+    } catch {
+      /* ignore optional cascade load failure */
+    } finally {
+      setELoadingCascade(false);
+    }
+  }
+
+  function toggleEditPlatform(pid: string) {
+    setESelectedPids((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  }
+
+  async function submitEditGb(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editCh) return;
+    setEBusy(true);
+    setEErr("");
+    try {
+      const res = await fetch(
+        `/api/v1/channels/${encodeURIComponent(editCh.id)}/update`,
+        {
+          method: "POST",
+          headers: { "X-WVP": "1", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: eName.trim(),
+            code: eCode.trim(),
+            parent: eParent.trim(),
+            civil_code: eCivil.trim(),
+            business_group: eGroup.trim(),
+            status: eStatus,
+            cascade_platform_ids: Array.from(eSelectedPids),
+            push_catalog: ePushCatalog,
+          }),
+        },
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw Error(
+          body?.error ||
+            (res.status === 409
+              ? "20 位国标编码在当前设备或所选上级平台中已存在冲突"
+              : res.status === 403
+                ? "当前账户没有编辑该通道国标属性的权限"
+                : "保存失败，请检查 20 位数字国标编码与输入项"),
+        );
+      }
+      const boundN = eSelectedPids.size;
+      setEditNotice(
+        boundN > 0
+          ? `已保存通道「${eName.trim()}」（国标号 ${eCode.trim()}），并绑定至 ${boundN} 个上级国标平台${ePushCatalog ? "且已触发目录推送" : ""}。`
+          : `已保存通道「${eName.trim()}」的国标编码（${eCode.trim()}）与分组属性。`,
+      );
+      editRef.current?.close();
+      setEditCh(null);
+      reload?.();
+    } catch (ex) {
+      setEErr((ex as Error).message);
+    } finally {
+      setEBusy(false);
+    }
+  }
+
   function openManual() {
     setMErr("");
     if (!mDevice && devices.length) setMDevice(devices[0].id);
@@ -397,6 +530,19 @@ export function Catalog({
             )}
           </div>
         </div>
+        {editNotice && (
+          <div className="px-4 py-2 text-xs bg-[var(--surface-subtle)] border-b border-[var(--border)] flex items-center justify-between gap-2">
+            <span>{editNotice}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭提示"
+              onClick={() => setEditNotice("")}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
         <div
           className="scroll"
           ref={virt.containerRef}
@@ -521,6 +667,17 @@ export function Catalog({
                         >
                           预览
                         </Button>
+                        {canSync && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            title="编辑 20 位国标编码、行政区划/分组并一键向上级国标平台注册"
+                            onClick={() => void openEditGb(c)}
+                          >
+                            <Pencil size={12} />
+                            编辑国标
+                          </Button>
+                        )}
                         {canPlay && share && (
                           <Button
                             size="sm"
@@ -705,6 +862,206 @@ export function Catalog({
           <Button className="mt-6 w-full" disabled={mBusy || !devices.length}>
             {mBusy ? "保存中…" : "保存通道"}
           </Button>
+        </form>
+      </dialog>
+
+      <dialog
+        ref={editRef}
+        aria-label="编辑通道国标属性与向上注册"
+        style={{ width: "min(94vw, 560px)" }}
+      >
+        <form onSubmit={(e) => void submitEditGb(e)}>
+          <div className="row">
+            <div>
+              <h1>编辑通道国标属性与向上注册</h1>
+              <small className="text-muted-foreground">
+                支持将 ONVIF、推拉流、车载 808、厂商 SDK 等任意通道规范为 20 位国标编码并注册到上级平台
+              </small>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭"
+              onClick={() => editRef.current?.close()}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          {editCh && (
+            <div className="text-xs text-muted-foreground flex items-center gap-2 mt-2 mb-1">
+              <span>接入来源：</span>
+              <span className="session-tag">
+                {editCh.source_type === "onvif"
+                  ? "ONVIF"
+                  : editCh.source_type === "proxy"
+                    ? "拉流代理"
+                    : editCh.source_type === "push"
+                      ? "推流通道"
+                      : editCh.source_type === "jt808"
+                        ? "车载 808"
+                        : editCh.source_type === "vendor"
+                          ? "厂商 SDK"
+                          : editCh.source_type === "manual"
+                            ? "手工"
+                            : "国标 28181"}
+              </span>
+              <span className="mono">{editCh.id}</span>
+            </div>
+          )}
+          <label>
+            20 位国标通道编码
+            <div className="flex items-center gap-2 mt-1">
+              <Input
+                required
+                className="mono flex-1"
+                pattern="[0-9]{20}"
+                maxLength={20}
+                inputMode="numeric"
+                value={eCode}
+                onChange={(e) => setECode(e.target.value)}
+                placeholder="20 位国标数字编号，例如 34020000001310000001"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                title="按当前行政区划前缀生成 20 位国标编码"
+                onClick={() => setECode(generateGb20Code(eCivil))}
+              >
+                <Sparkles size={13} />
+                生成国标号
+              </Button>
+            </div>
+          </label>
+          <label>
+            通道名称
+            <Input
+              required
+              maxLength={128}
+              value={eName}
+              onChange={(e) => setEName(e.target.value)}
+              placeholder="例如：前台主摄像机"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <label>
+              行政区划 CivilCode
+              <Input
+                className="mono"
+                maxLength={32}
+                value={eCivil}
+                onChange={(e) => setECivil(e.target.value)}
+                placeholder="例如：34020000"
+              />
+            </label>
+            <label>
+              业务分组 BusinessGroupID
+              <Input
+                className="mono"
+                maxLength={64}
+                value={eGroup}
+                onChange={(e) => setEGroup(e.target.value)}
+                placeholder="例如：BG-01"
+              />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label>
+              父节点 ParentID
+              <Input
+                className="mono"
+                maxLength={64}
+                value={eParent}
+                onChange={(e) => setEParent(e.target.value)}
+              />
+            </label>
+            <label>
+              目录状态
+              <Select
+                className="policy w-full mt-2"
+                value={eStatus}
+                onChange={(e) => setEStatus(e.target.value)}
+              >
+                <option value="ON">在线 ON</option>
+                <option value="OFF">离线 OFF</option>
+                <option value="UNKNOWN">未知</option>
+              </Select>
+            </label>
+          </div>
+
+          <div className="mt-3 p-3 rounded border border-[var(--border)] bg-[var(--surface-subtle)]">
+            <div className="text-xs font-medium mb-2 flex items-center justify-between">
+              <span>向上级国标平台注册（国标级联授权）</span>
+              <span className="mono text-[11px] text-muted-foreground">
+                已选 {eSelectedPids.size} 个平台
+              </span>
+            </div>
+            {eLoadingCascade ? (
+              <p className="text-xs text-muted-foreground">正在加载上级平台列表…</p>
+            ) : ePlatforms.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                尚未配置上级国标平台；保存国标编码后，可前往左侧「互联与媒体 → 国标级联」新增上级平台并授权此通道。
+              </p>
+            ) : (
+              <div className="flex flex-col gap-1.5 max-h-36 overflow-auto">
+                {ePlatforms.map((plat) => (
+                  <label
+                    key={plat.id}
+                    className="flex items-center gap-2 text-xs cursor-pointer m-0 py-1 px-1.5 rounded hover:bg-[var(--hover-bg)]"
+                  >
+                    <input
+                      type="checkbox"
+                      className="w-auto h-4 m-0 shrink-0"
+                      checked={eSelectedPids.has(plat.id)}
+                      onChange={() => toggleEditPlatform(plat.id)}
+                    />
+                    <span className="font-medium">{plat.name}</span>
+                    <span className="mono text-[11px] text-muted-foreground">
+                      {plat.server_id}
+                    </span>
+                    <span
+                      className={
+                        "presence ml-auto " +
+                        (plat.status === "online" ? "online" : "offline")
+                      }
+                    >
+                      {plat.status === "online" ? "在线" : "未在线"}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {ePlatforms.length > 0 && (
+              <label className="flex items-center gap-2 text-xs mt-2 pt-2 border-t border-[var(--border)] cursor-pointer m-0">
+                <input
+                  type="checkbox"
+                  className="w-auto h-4 m-0 shrink-0"
+                  checked={ePushCatalog}
+                  onChange={(e) => setEPushCatalog(e.target.checked)}
+                />
+                <span>保存后立即向上级平台推送 Catalog 目录变更</span>
+              </label>
+            )}
+          </div>
+
+          {eErr && (
+            <p className="drawer-err mt-3" role="alert">
+              {eErr}
+            </p>
+          )}
+          <div className="flex justify-end gap-2 mt-4">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => editRef.current?.close()}
+            >
+              取消
+            </Button>
+            <Button type="submit" size="sm" disabled={eBusy}>
+              {eBusy ? "保存并同步中…" : "保存国标配置"}
+            </Button>
+          </div>
         </form>
       </dialog>
     </div>

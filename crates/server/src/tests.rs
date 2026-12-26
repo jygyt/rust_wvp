@@ -8824,3 +8824,311 @@ async fn production_hardening_bounded_limiters_sip_eviction_and_streaming_sha256
     assert_eq!(got_len, data.len() as u64);
     assert_eq!(got_hex, expected_hex);
 }
+
+#[tokio::test]
+async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("onvif_gb_cas.db").display()
+    ))
+    .await
+    .unwrap();
+
+    // 1. Setup admin + restricted viewer user for RBAC check.
+    let setup = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password": "AdminPassword1234", "setup": true})),
+    )
+    .await;
+    assert_eq!(setup.status(), Code::NO_CONTENT);
+    let admin_cookie = cookie(&setup);
+
+    assert_eq!(
+        call(
+            &app,
+            "roles",
+            &admin_cookie,
+            Some(json!({"name": "readonly", "actions": ["device:list"], "scopes": ["*"]})),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            "users",
+            &admin_cookie,
+            Some(json!({"username": "ro_user", "password": "ViewerPassword123", "roles": ["readonly"]})),
+        )
+        .await
+        .status(),
+        Code::CREATED
+    );
+    let ro_login = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"username": "ro_user", "password": "ViewerPassword123"})),
+    )
+    .await;
+    let ro_cookie = cookie(&ro_login);
+
+    // 2. Seed an ONVIF device + channel + profile in DB.
+    let onvif_gb_dev = "82000000001320000001";
+    let onvif_ch_id = "ch-onvif-gb-1";
+    let onvif_stream = "wvp_onvif_cold1";
+    wvp_storage::db::query(
+        "INSERT INTO devices(id,name,source_type) VALUES(?,'ONVIF-海康','onvif')",
+    )
+    .bind(onvif_gb_dev)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO onvif_devices(id,name,xaddr,username,password,gb_device_id,status) VALUES('od-1','ONVIF-海康','http://127.0.0.1:9999/onvif/device_service','admin','pw123',?,'online')",
+    )
+    .bind(onvif_gb_dev)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES(?,?,'82000000001310000001','默认ONVIF通道',?,'','','onvif','ON',1)",
+    )
+    .bind(onvif_ch_id)
+    .bind(onvif_gb_dev)
+    .bind(onvif_gb_dev)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO onvif_profiles(id,onvif_device_id,channel_id,profile_token,name,rtsp_uri,stream_id) VALUES('op-1','od-1',?,'Profile_1','主码流','rtsp://127.0.0.1:554/Streaming/Channels/101',?)",
+    )
+    .bind(onvif_ch_id)
+    .bind(onvif_stream)
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    // 3. Spin up a mock ZLM server capturing addStreamProxy, startSendRtp, stopSendRtp, delStreamProxy.
+    let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel::<(String, String)>(32);
+    let zlm_app = Router::new().route(
+        "/index/api/{method}",
+        post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+            let zlm_tx = zlm_tx.clone();
+            async move {
+                let _ = zlm_tx.send((method.clone(), body)).await;
+                let payload = match method.as_str() {
+                    "addStreamProxy" => json!({"code": 0, "data": {"key": "__defaultVhost__/rtp/wvp_onvif_cold1"}}),
+                    "startSendRtp" => json!({"code": 0, "local_port": 31020}),
+                    _ => json!({"code": 0}),
+                };
+                Json(payload)
+            }
+        }),
+    );
+    let zlm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zlm_media = zlm::Media::local(zlm_listener.local_addr().unwrap());
+    let zlm_srv = tokio::spawn(async move { axum::serve(zlm_listener, zlm_app).await.unwrap() });
+    app.onvif.configure_media_for_test(zlm_media.clone()).await;
+    app.cascade.configure_for_test(zlm_media.clone()).await;
+
+    // 4. Spin up a mock UDP GB28181 Parent Platform that accepts REGISTER, receives Catalog Push,
+    //    and sends a COLD-START live INVITE for the custom 20-digit mapped ONVIF channel!
+    let parent_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let parent_addr = parent_sock.local_addr().unwrap();
+    let (cat_tx, mut cat_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (inv_tx, mut inv_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let p_sock_rx = parent_sock.clone();
+    let (child_peer_tx, mut child_peer_rx) = tokio::sync::mpsc::channel::<std::net::SocketAddr>(4);
+    let parent_task = tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            let Ok((n, from)) = p_sock_rx.recv_from(&mut buf).await else {
+                break;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if raw.starts_with("REGISTER ") {
+                let _ = child_peer_tx.try_send(from);
+                let msg = wvp_cascade::ParsedSip::parse(&raw).unwrap();
+                let resp = msg.response("200 OK", "Expires: 3600\r\n", "");
+                let _ = p_sock_rx.send_to(resp.as_bytes(), from).await;
+            } else if raw.starts_with("MESSAGE ") {
+                let msg = wvp_cascade::ParsedSip::parse(&raw).unwrap();
+                let resp = msg.response("200 OK", "", "");
+                let _ = p_sock_rx.send_to(resp.as_bytes(), from).await;
+                if raw.contains("<CmdType>Catalog</CmdType>") {
+                    let _ = cat_tx.send(raw).await;
+                }
+            } else if raw.starts_with("SIP/2.0 ") {
+                let _ = inv_tx.send(raw).await;
+            }
+        }
+    });
+
+    // Create parent cascade platform via API
+    let plat_res = call(
+        &app,
+        "cascade/platforms",
+        &admin_cookie,
+        Some(json!({
+            "name": "省厅上级国标平台",
+            "server_id": "34020000002000000999",
+            "server_domain": "3402000000",
+            "server_ip": "127.0.0.1",
+            "server_port": parent_addr.port(),
+            "local_id": "34020000002000000001",
+            "local_domain": "3402000000",
+            "password": "parent-secret-password",
+            "transport": "UDP",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(plat_res.status(), Code::CREATED);
+    let plat_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(plat_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    let plat_id = plat_json["id"].as_str().unwrap().to_owned();
+    let child_peer = tokio::time::timeout(std::time::Duration::from_secs(3), child_peer_rx.recv())
+        .await
+        .expect("cascade platform must register")
+        .unwrap();
+
+    // 5. RBAC check: readonly user cannot edit channel GB attributes (403).
+    let custom_gb_code = "34020000001310008888";
+    assert_eq!(
+        call(
+            &app,
+            &format!("channels/{onvif_ch_id}/update"),
+            &ro_cookie,
+            Some(json!({
+                "name": "越权修改",
+                "code": custom_gb_code,
+            })),
+        )
+        .await
+        .status(),
+        Code::FORBIDDEN
+    );
+
+    // 6. Admin edits the ONVIF channel's 20-digit GB code, name, civil_code, business_group
+    //    AND binds it to the parent platform with push_catalog=true in one call!
+    let upd = call(
+        &app,
+        &format!("channels/{onvif_ch_id}/update"),
+        &admin_cookie,
+        Some(json!({
+            "name": "大堂ONVIF转国标",
+            "code": custom_gb_code,
+            "civil_code": "34020200",
+            "business_group": "BG-HALL",
+            "cascade_platform_ids": [plat_id],
+            "push_catalog": true,
+        })),
+    )
+    .await;
+    assert_eq!(upd.status(), Code::OK);
+    let upd_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(upd.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(upd_json["code"], custom_gb_code);
+    assert_eq!(upd_json["name"], "大堂ONVIF转国标");
+    assert_eq!(upd_json["cascade_bound_count"], 1);
+
+    // Verify GET cascade-bindings returns the binding
+    let bind_res = call(
+        &app,
+        &format!("channels/{onvif_ch_id}/cascade-bindings"),
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(bind_res.status(), Code::OK);
+    let bind_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bind_res.into_body(), 4096).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bind_json["bindings"][0]["mapped_code"], custom_gb_code);
+
+    // Verify parent platform immediately received Catalog XML containing the edited 20-digit code & name!
+    let cat_xml = tokio::time::timeout(std::time::Duration::from_secs(3), cat_rx.recv())
+        .await
+        .expect("parent must receive pushed Catalog XML")
+        .unwrap();
+    assert!(cat_xml.contains(custom_gb_code), "{cat_xml}");
+    assert!(cat_xml.contains("大堂ONVIF转国标"), "{cat_xml}");
+    assert!(cat_xml.contains("<CivilCode>34020200</CivilCode>"), "{cat_xml}");
+
+    // 7. Parent sends COLD-START live INVITE (zero local viewers!) for the ONVIF channel's custom GB code!
+    let sdp = "v=0\r\no=34020000002000000999 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 39000 RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny=0200008888\r\n";
+    let invite = format!(
+        "INVITE sip:{custom_gb_code}@127.0.0.1:{} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{};branch=z9hG4bKcold1\r\nFrom: <sip:34020000002000000999@3402000000>;tag=ptag1\r\nTo: <sip:{custom_gb_code}@3402000000>\r\nCall-ID: cold-onvif-call-1\r\nCSeq: 1 INVITE\r\nContent-Type: APPLICATION/SDP\r\nContent-Length: {}\r\n\r\n{sdp}",
+        child_peer.port(),
+        parent_addr.port(),
+        sdp.len()
+    );
+    parent_sock.send_to(invite.as_bytes(), child_peer).await.unwrap();
+
+    let inv_resp = tokio::time::timeout(std::time::Duration::from_secs(3), inv_rx.recv())
+        .await
+        .expect("cascade must reply 200 OK to cold-start ONVIF INVITE")
+        .unwrap();
+    assert!(inv_resp.starts_with("SIP/2.0 200 OK"), "{inv_resp}");
+    assert!(inv_resp.contains("m=video 31020 RTP/AVP 96"), "{inv_resp}");
+
+    // Verify ZLM received BOTH addStreamProxy (with RTSP credentials) AND startSendRtp!
+    let mut zlm_calls = Vec::new();
+    for _ in 0..2 {
+        let item = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+            .await
+            .expect("expected ZLM calls for cold-start ONVIF cascade")
+            .unwrap();
+        zlm_calls.push(item);
+    }
+    assert!(
+        zlm_calls
+            .iter()
+            .any(|(m, b)| m == "addStreamProxy" && b.contains(onvif_stream)),
+        "{zlm_calls:?}"
+    );
+    assert!(
+        zlm_calls
+            .iter()
+            .any(|(m, b)| m == "startSendRtp" && b.contains(onvif_stream) && b.contains("ssrc=0200008888")),
+        "{zlm_calls:?}"
+    );
+
+    // 8. Parent sends BYE -> stops sendRtp AND tears down cold-started ONVIF proxy cleanly!
+    let bye = format!(
+        "BYE sip:{custom_gb_code}@127.0.0.1:{} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{};branch=z9hG4bKcold2\r\nFrom: <sip:34020000002000000999@3402000000>;tag=ptag1\r\nTo: <sip:{custom_gb_code}@3402000000>;tag=wvp\r\nCall-ID: cold-onvif-call-1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n",
+        child_peer.port(),
+        parent_addr.port(),
+    );
+    parent_sock.send_to(bye.as_bytes(), child_peer).await.unwrap();
+    let mut teardown_calls = Vec::new();
+    for _ in 0..2 {
+        if let Ok(Some(item)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv()).await
+        {
+            teardown_calls.push(item);
+        }
+    }
+    assert!(
+        teardown_calls.iter().any(|(m, _)| m == "stopSendRtp"),
+        "{teardown_calls:?}"
+    );
+    assert!(
+        teardown_calls.iter().any(|(m, _)| m == "delStreamProxy"),
+        "{teardown_calls:?}"
+    );
+
+    app.cascade.shutdown_all().await;
+    parent_task.abort();
+    zlm_srv.abort();
+}

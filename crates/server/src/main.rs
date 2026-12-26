@@ -970,6 +970,303 @@ async fn add_channel(
         })),
     ))
 }
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct UpdateChannelInput {
+    name: String,
+    code: String,
+    #[serde(default)]
+    civil_code: String,
+    #[serde(default)]
+    business_group: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    cascade_platform_ids: Option<Vec<String>>,
+    #[serde(default = "default_true")]
+    push_catalog: bool,
+}
+
+async fn channel_cascade_bindings(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, Code> {
+    authorize(&a, &h, "device:list", &id).await?;
+    let rows = wvp_storage::db::query(
+        "SELECT cc.platform_id,p.name AS platform_name,p.status AS platform_status,cc.mapped_code,cc.mapped_name,cc.civil_code FROM cascade_channels cc JOIN cascade_platforms p ON p.id=cc.platform_id WHERE cc.channel_id=? ORDER BY p.name",
+    )
+    .bind(&id)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    Ok(Json(json!({
+        "channel_id": id,
+        "bindings": rows.into_iter().map(|r| json!({
+            "platform_id": r.get::<String, _>("platform_id"),
+            "platform_name": r.get::<String, _>("platform_name"),
+            "platform_status": r.get::<String, _>("platform_status"),
+            "mapped_code": r.get::<String, _>("mapped_code"),
+            "mapped_name": r.get::<String, _>("mapped_name"),
+            "civil_code": r.get::<String, _>("civil_code"),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+async fn update_channel(
+    State(a): State<App>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(p): Json<UpdateChannelInput>,
+) -> Result<Json<Value>, (Code, Json<Value>)> {
+    let err = |code: Code, msg: &str| (code, Json(json!({ "error": msg })));
+    let actor = authorize(&a, &h, "device:add", &id)
+        .await
+        .map_err(|c| err(c, "当前账户没有编辑通道国标属性的权限"))?;
+
+    let name = p.name.trim();
+    let code = p.code.trim();
+    let civil = p.civil_code.trim();
+    let group = p.business_group.trim();
+    if code.len() != 20
+        || !code.bytes().all(|b| b.is_ascii_digit())
+        || !(1..=128).contains(&name.chars().count())
+        || civil.chars().count() > 32
+        || group.chars().count() > 64
+        || p.parent.as_deref().is_some_and(|v| v.trim().chars().count() > 64)
+    {
+        return Err(err(
+            Code::BAD_REQUEST,
+            "请填写合法的 20 位数字国标编号与通道名称",
+        ));
+    }
+
+    let existing: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
+        "SELECT device_id,code,source_type,parent,status FROM channels WHERE channel_id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(|e| err(internal(e), "查询通道失败"))?;
+    let Some((device_id, _old_code, source_type, old_parent, old_status)) = existing else {
+        return Err(err(Code::NOT_FOUND, "通道不存在"));
+    };
+
+    let parent = match p.parent.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_owned(),
+        _ => old_parent,
+    };
+    let status = match p.status.as_deref().map(str::trim) {
+        Some("ON") => "ON".to_owned(),
+        Some("OFF") => "OFF".to_owned(),
+        Some("UNKNOWN") => "UNKNOWN".to_owned(),
+        Some("") | None => old_status,
+        _ => return Err(err(Code::BAD_REQUEST, "无效通道状态")),
+    };
+
+    let mut tx = a
+        .db
+        .begin()
+        .await
+        .map_err(|e| err(internal(e), "开启数据库事务失败"))?;
+
+    let code_clash: bool = wvp_storage::db::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE device_id=? AND code=? AND channel_id<>?)",
+    )
+    .bind(&device_id)
+    .bind(code)
+    .bind(&id)
+    .fetch_one(&mut tx)
+    .await
+    .map_err(|e| err(internal(e), "检查通道编码冲突失败"))?;
+    if code_clash {
+        return Err(err(
+            Code::CONFLICT,
+            "同设备下已存在相同的 20 位国标编码，请更换编号",
+        ));
+    }
+
+    if source_type == "proxy" {
+        let proxy_clash: bool = wvp_storage::db::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM stream_proxies WHERE gb_code=? AND channel_id<>?)",
+        )
+        .bind(code)
+        .bind(&id)
+        .fetch_one(&mut tx)
+        .await
+        .map_err(|e| err(internal(e), "检查拉流代理国标编码冲突失败"))?;
+        if proxy_clash {
+            return Err(err(
+                Code::CONFLICT,
+                "该 20 位国标编码已被其他拉流代理占用",
+            ));
+        }
+        wvp_storage::db::query(
+            "UPDATE stream_proxies SET gb_code=?,name=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+        )
+        .bind(code)
+        .bind(name)
+        .bind(&id)
+        .execute(&mut tx)
+        .await
+        .map_err(|e| err(internal(e), "同步拉流代理国标编码失败"))?;
+    } else if source_type == "push" {
+        let push_clash: bool = wvp_storage::db::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM push_streams WHERE gb_code=? AND channel_id<>?)",
+        )
+        .bind(code)
+        .bind(&id)
+        .fetch_one(&mut tx)
+        .await
+        .map_err(|e| err(internal(e), "检查推流通道国标编码冲突失败"))?;
+        if push_clash {
+            return Err(err(
+                Code::CONFLICT,
+                "该 20 位国标编码已被其他推流通道占用",
+            ));
+        }
+        wvp_storage::db::query(
+            "UPDATE push_streams SET gb_code=?,name=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+        )
+        .bind(code)
+        .bind(name)
+        .bind(&id)
+        .execute(&mut tx)
+        .await
+        .map_err(|e| err(internal(e), "同步推流通道国标编码失败"))?;
+    }
+
+    wvp_storage::db::query(
+        "UPDATE channels SET code=?,name=?,parent=?,civil_code=?,business_group=?,status=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+    )
+    .bind(code)
+    .bind(name)
+    .bind(&parent)
+    .bind(civil)
+    .bind(group)
+    .bind(&status)
+    .bind(&id)
+    .execute(&mut tx)
+    .await
+    .map_err(|e| err(internal(e), "更新通道国标属性失败"))?;
+
+    let mut affected_platforms: Vec<String> = Vec::new();
+    let mut bound_count: Option<usize> = None;
+    if let Some(raw_pids) = p.cascade_platform_ids {
+        let mut unique_pids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for pid in raw_pids {
+            let t = pid.trim().to_owned();
+            if !t.is_empty() && seen.insert(t.clone()) {
+                let exists: bool = wvp_storage::db::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM cascade_platforms WHERE id=?)",
+                )
+                .bind(&t)
+                .fetch_one(&mut tx)
+                .await
+                .map_err(|e| err(internal(e), "校验上级平台失败"))?;
+                if !exists {
+                    return Err(err(Code::BAD_REQUEST, "指定的上级国标平台不存在"));
+                }
+                let mapped_clash: bool = wvp_storage::db::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM cascade_channels WHERE platform_id=? AND mapped_code=? AND channel_id<>?)",
+                )
+                .bind(&t)
+                .bind(code)
+                .bind(&id)
+                .fetch_one(&mut tx)
+                .await
+                .map_err(|e| err(internal(e), "检查上级平台映射编号冲突失败"))?;
+                if mapped_clash {
+                    return Err(err(
+                        Code::CONFLICT,
+                        "所选上级平台中该 20 位国标编码已被其他通道占用",
+                    ));
+                }
+                unique_pids.push(t);
+            }
+        }
+        let prev_pids: Vec<String> = wvp_storage::db::query_scalar(
+            "SELECT platform_id FROM cascade_channels WHERE channel_id=?",
+        )
+        .bind(&id)
+        .fetch_all(&mut tx)
+        .await
+        .map_err(|e| err(internal(e), "读取已有级联绑定失败"))?;
+        wvp_storage::db::query("DELETE FROM cascade_channels WHERE channel_id=?")
+            .bind(&id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| err(internal(e), "更新级联通道授权失败"))?;
+        for pid in &unique_pids {
+            let map_id = format!("{:016x}", rand::random::<u64>());
+            wvp_storage::db::query(
+                "INSERT INTO cascade_channels(id,platform_id,channel_id,mapped_code,mapped_name,parent_group,civil_code) VALUES(?,?,?,?,?,'',?)",
+            )
+            .bind(&map_id)
+            .bind(pid)
+            .bind(&id)
+            .bind(code)
+            .bind(name)
+            .bind(civil)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| err(internal(e), "写入级联通道映射失败"))?;
+        }
+        bound_count = Some(unique_pids.len());
+        let mut notify_set = std::collections::HashSet::new();
+        for pid in prev_pids.into_iter().chain(unique_pids) {
+            if notify_set.insert(pid.clone()) {
+                affected_platforms.push(pid);
+            }
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| err(internal(e), "提交通道国标变更失败"))?;
+
+    if p.push_catalog && !affected_platforms.is_empty() {
+        a.cascade
+            .push_catalog_for_platforms(&affected_platforms)
+            .await;
+    }
+
+    audit::record(
+        &a.db,
+        &actor,
+        "channel.gb.update",
+        &id,
+        &format!(
+            "source={} code={} cascade_platforms={}",
+            source_type,
+            code,
+            bound_count.map_or_else(|| "unchanged".into(), |n| n.to_string())
+        ),
+    )
+    .await;
+    a.events
+        .publish_channels_changed(&device_id, Some(&id), "update");
+
+    Ok(Json(json!({
+        "id": id,
+        "device": device_id,
+        "code": code,
+        "name": name,
+        "parent": parent,
+        "civil_code": civil,
+        "business_group": group,
+        "source_type": source_type,
+        "status": status,
+        "cascade_bound_count": bound_count,
+    })))
+}
+
 async fn sync_info(
     State(a): State<App>,
     h: HeaderMap,
@@ -1844,6 +2141,11 @@ fn router(a: App) -> Router {
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me/password", post(auth::change_my_password))
         .route("/api/v1/channels", get(channels).post(add_channel))
+        .route("/api/v1/channels/{id}/update", post(update_channel))
+        .route(
+            "/api/v1/channels/{id}/cascade-bindings",
+            get(channel_cascade_bindings),
+        )
         .route("/api/v1/channels/tree", get(channels_tree))
         .route("/api/v1/sync/state", get(sync_state))
         .route("/api/v1/devices/{id}/catalog", post(sync_catalog))

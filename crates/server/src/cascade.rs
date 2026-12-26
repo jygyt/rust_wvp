@@ -147,6 +147,7 @@ struct ActivePush {
     src_port: Option<u16>,
     media: Media,
     pin_reason: Option<String>,
+    cold_source_kind: Option<&'static str>,
     pb_tx: Option<mpsc::Sender<PbCtrl>>,
     last_info: String,
     started_at: i64,
@@ -166,6 +167,7 @@ pub struct CascadePool(Arc<Mutex<Inner>>);
 
 #[derive(Clone)]
 struct WorkerCtx {
+    app: App,
     db: DbPool,
     presence: sip::Shared,
     live: LivePool,
@@ -216,6 +218,7 @@ impl CascadePool {
         let (tx, rx) = mpsc::channel(32);
         self.0.lock().await.workers.insert(cfg.id.clone(), tx);
         let ctx = WorkerCtx {
+            app: a.clone(),
             db: a.db.clone(),
             presence: a.presence.clone(),
             live: a.live.clone(),
@@ -224,6 +227,19 @@ impl CascadePool {
             cascade: self.clone(),
         };
         tokio::spawn(run_platform_worker(cfg, ctx, rx));
+    }
+
+    pub async fn push_catalog_for_platforms(&self, platform_ids: &[String]) {
+        let txs: Vec<mpsc::Sender<WorkerCmd>> = {
+            let inner = self.0.lock().await;
+            platform_ids
+                .iter()
+                .filter_map(|pid| inner.workers.get(pid).cloned())
+                .collect()
+        };
+        for tx in txs {
+            let _ = tx.send(WorkerCmd::PushCatalog).await;
+        }
     }
 
     async fn stop_worker(&self, platform_id: &str) {
@@ -275,6 +291,27 @@ impl CascadePool {
         }
         if let Some(tx) = session.pb_tx {
             let _ = tx.send(PbCtrl::Stop).await;
+        }
+        if let Some(kind) = session.cold_source_kind {
+            let still_used = {
+                let inner = self.0.lock().await;
+                inner
+                    .sessions
+                    .values()
+                    .any(|s| s.stream_id == session.stream_id)
+            };
+            if !still_used && live.channel_for_stream(&session.stream_id).await.is_none() {
+                match kind {
+                    "onvif" | "vendor" => {
+                        let proxy = format!("__defaultVhost__/rtp/{}", session.stream_id);
+                        let _ = session.media.del_stream_proxy(&proxy).await;
+                    }
+                    "jt808" => {
+                        let _ = session.media.close(&session.stream_id).await;
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Some(port) = session.src_port {
             self.0
@@ -1067,6 +1104,7 @@ async fn handle_parent_invite(
                 src_port,
                 media,
                 pin_reason: None,
+                cold_source_kind: None,
                 pb_tx: Some(pb_tx),
                 last_info: String::new(),
                 started_at: now_epoch(),
@@ -1086,13 +1124,18 @@ async fn handle_parent_invite(
         return msg.response("200 OK", &extra, &ans_sdp);
     }
 
-    // Live Play: reuse existing local source stream if already active, otherwise start and pin it!
+    // Live Play: reuse existing local source stream if already active, otherwise cold-start by source_type!
     let pin_reason = format!("cascade:{}:{call_id}", cfg.id);
-    let source = if let Some(existing) = ctx
+    let mut active_pin: Option<String> = None;
+    let mut cold_source_kind: Option<&'static str> = None;
+    let mut live_teardown_tx: Option<mpsc::Sender<PbCtrl>> = None;
+
+    let source: (String, Media) = if let Some(existing) = ctx
         .live
         .pin_source_media(&channel_id, Profile::Main, &pin_reason)
         .await
     {
+        active_pin = Some(pin_reason.clone());
         existing
     } else if source_type == "proxy" {
         let Ok((st, m, _)) = ctx.streams.ensure_proxy_for_live(&ctx.db, &channel_id).await else {
@@ -1104,8 +1147,68 @@ async fn handle_parent_invite(
             return msg.response("480 Temporarily Unavailable", "", "");
         };
         (st, m)
+    } else if source_type == "onvif" {
+        let Ok((st, m)) = ctx.app.onvif.ensure_stream_for_live(&ctx.app, &channel_id).await else {
+            return msg.response("480 Temporarily Unavailable", "", "");
+        };
+        cold_source_kind = Some("onvif");
+        (st, m)
+    } else if source_type == "vendor" {
+        let Ok((st, m)) = ctx.app.vendor.ensure_stream_for_live(&ctx.app, &channel_id).await else {
+            return msg.response("480 Temporarily Unavailable", "", "");
+        };
+        cold_source_kind = Some("vendor");
+        (st, m)
+    } else if source_type == "jt808" {
+        let Ok((st, m)) = ctx
+            .app
+            .jt808
+            .start_channel_live(&ctx.app, &channel_id, false)
+            .await
+        else {
+            return msg.response("480 Temporarily Unavailable", "", "");
+        };
+        cold_source_kind = Some("jt808");
+        (st, m)
     } else {
-        return msg.response("480 Temporarily Unavailable", "", "");
+        // Cold-start GB28181 / manual channel directly from device via SIP INVITE.
+        let Some(media) = ctx.cascade.resolve_media(ctx, zone).await else {
+            return msg.response("503 Service Unavailable", "", "");
+        };
+        let live_stream = format!("wvp_clv_{}", rand_hex16());
+        let down_ssrc = format!("020000{:04}", rand::random::<u16>() % 10000);
+        let Some(rtp_port) = media.open(&live_stream, &down_ssrc).await else {
+            return msg.response("503 Service Unavailable", "", "");
+        };
+        let Some(mut dialog) =
+            sip::Dialog::create(&ctx.presence, &device_id, &ch_code, &live_stream).await
+        else {
+            let _ = media.close(&live_stream).await;
+            return msg.response("480 Temporarily Unavailable", "", "");
+        };
+        let outcome = dialog
+            .invite(media.ip, rtp_port, &down_ssrc, media.rtp_mode, false)
+            .await;
+        if !outcome.established {
+            let _ = dialog.finish(false, true).await;
+            let _ = media.close(&live_stream).await;
+            return msg.response("480 Temporarily Unavailable", "", "");
+        }
+        let (stop_tx, mut stop_rx) = mpsc::channel::<PbCtrl>(4);
+        let close_media = media.clone();
+        let close_stream = live_stream.clone();
+        tokio::spawn(async move {
+            while let Some(ctrl) = stop_rx.recv().await {
+                if matches!(ctrl, PbCtrl::Stop) {
+                    break;
+                }
+            }
+            let _ = dialog.finish(true, true).await;
+            let _ = close_media.close(&close_stream).await;
+        });
+        live_teardown_tx = Some(stop_tx);
+        cold_source_kind = Some("gb28181");
+        (live_stream, media)
     };
 
     let (stream_id, media) = source;
@@ -1120,9 +1223,12 @@ async fn handle_parent_invite(
         )
         .await
     else {
-        ctx.live
-            .unpin_source(&channel_id, Profile::Main, &pin_reason)
-            .await;
+        if let Some(ref r) = active_pin {
+            ctx.live.unpin_source(&channel_id, Profile::Main, r).await;
+        }
+        if let Some(tx) = live_teardown_tx {
+            let _ = tx.send(PbCtrl::Stop).await;
+        }
         return msg.response("502 Bad Gateway", "", "");
     };
 
@@ -1143,8 +1249,9 @@ async fn handle_parent_invite(
             dst_port: sdp.dst_port,
             src_port,
             media,
-            pin_reason: Some(pin_reason),
-            pb_tx: None,
+            pin_reason: active_pin,
+            cold_source_kind,
+            pb_tx: live_teardown_tx,
             last_info: String::new(),
             started_at: now_epoch(),
         },
