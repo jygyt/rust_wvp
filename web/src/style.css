@@ -1446,6 +1446,27 @@
     max-height: 62vh;
   }
 
+  .catalog th:last-child,
+  .catalog td:last-child {
+    position: sticky;
+    right: 0;
+    box-shadow: -1px 0 0 var(--border);
+  }
+
+  .catalog th:last-child {
+    z-index: 3;
+    background: var(--surface-subtle);
+  }
+
+  .catalog td:last-child {
+    z-index: 1;
+    background: var(--card);
+  }
+
+  .catalog tbody tr:hover td:last-child {
+    background: var(--hover-bg);
+  }
+
   .catalog footer.row {
     padding: var(--space-2) var(--space-4);
     border-top: 1px solid var(--border);

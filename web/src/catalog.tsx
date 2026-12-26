@@ -614,7 +614,7 @@ export function Catalog({
                           className="text-muted-foreground shrink-0"
                         />
                         <span
-                          className="font-medium truncate max-w-[230px]"
+                          className="font-medium truncate max-w-[180px]"
                           title={c.name}
                         >
                           {c.name}
@@ -644,7 +644,7 @@ export function Catalog({
                     </td>
                     <td className="text-xs">
                       <span
-                        className="block truncate max-w-[160px]"
+                        className="block truncate max-w-[130px]"
                         title={`${devDisplay} (${c.device})`}
                       >
                         {devDisplay}

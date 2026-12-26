@@ -147,7 +147,7 @@ sequenceDiagram
 前端位于 [web/](../web/)，基于 **React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + shadcn/ui**，严格遵循 [.ui-craft/brief.md](../.ui-craft/brief.md) 与 [.ui-craft/tokens.md](../.ui-craft/tokens.md) 的 Dense Dashboard 规范：
 
 - **按路由懒加载**：实时监控、录像回放（含 `mpegts.js`）、电子地图、权限管理、安全国密、任务中心与 AI 助手均按路由独立分包，保证首屏秒开。
-- **大列表与增量对账**：设备与通道列表统一使用服务端分页、无依赖虚拟滚动窗口（`useVirtualSlice`）与 `/api/v1/events` 单调序号 `seq` SSE 增量更新；SSE 断线重连后自动调用 `GET /api/v1/sync/state` 比对摘要并按需全量校准。
+- **大列表、全站统一分页与增量对账**：设备（GB/T 28181 / ONVIF / JT/T 808 / 厂商 SDK）、通道目录、推拉流、国标级联、告警中心、审计日志、云端录像、下载任务、用户账户等全站数据接口统一采用向后兼容的服务端分页（传 `page`/`page_size` 时返回 `{ items, total, page, page_size, counts? }`），前端复用统一 `<PaginationBar>` 组件、固定右侧操作列、无依赖虚拟滚动窗口（`useVirtualSlice`）与 `/api/v1/events` 单调序号 `seq` SSE 增量更新；SSE 断线重连后自动调用 `GET /api/v1/sync/state` 比对摘要并按需全量校准；运行概览、侧栏与监控/回放通道栏严格统一四协议设备在线计数与父设备联动通道在线口径。
 - **统一交互与可访问性**：全局命令面板（`Ctrl+K` / `⌘K`）、键盘行导航（`J`/`K`/`Enter`/`Esc`）、原生 Top-Layer `<Select>` 与统一 `ConfirmDialogHost`（零 `window.confirm()`）、页面不可见时自动暂停后台轮询（`useVisibleInterval`）。
 
 ---

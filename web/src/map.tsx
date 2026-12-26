@@ -106,6 +106,11 @@ async function mapApi<T>(path: string, data?: unknown): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+function toLocalDtMinute(d: Date) {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function OfflineMap({
   devices,
   canAdd,
@@ -133,12 +138,12 @@ export function OfflineMap({
   const [startDate, setStartDate] = useState(() => {
     const d = new Date();
     d.setHours(0, 0, 0, 0);
-    return d.toISOString().slice(0, 16);
+    return toLocalDtMinute(d);
   });
   const [endDate, setEndDate] = useState(() => {
     const d = new Date();
-    d.setHours(23, 59, 59, 0);
-    return d.toISOString().slice(0, 16);
+    d.setHours(23, 59, 0, 0);
+    return toLocalDtMinute(d);
   });
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -271,8 +276,8 @@ export function OfflineMap({
     setNotice("");
     setPlaying(false);
     try {
-      const s = Math.floor(Date.parse(startDate + "Z") / 1000);
-      const e = Math.floor(Date.parse(endDate + "Z") / 1000);
+      const s = Math.floor(Date.parse(startDate) / 1000);
+      const e = Math.floor(Date.parse(endDate) / 1000);
       const qs = new URLSearchParams({ device_id: id });
       if (!Number.isNaN(s)) qs.set("start", String(s));
       if (!Number.isNaN(e)) qs.set("end", String(e));
