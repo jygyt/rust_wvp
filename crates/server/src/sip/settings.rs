@@ -63,6 +63,10 @@ pub struct Change {
     platform_id: String,
     realm: String,
     #[serde(default)]
+    default_password: Option<String>,
+    #[serde(default)]
+    clear_default_password: bool,
+    #[serde(default)]
     passwords: HashMap<String, String>,
 }
 pub async fn get_config(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
@@ -77,6 +81,7 @@ pub async fn get_config(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
                 "tcp": cfg.tcp,
                 "platform_id": cfg.platform_id,
                 "realm": cfg.realm,
+                "default_password_configured": cfg.has_default_password(),
                 "configured": cfg.passwords.keys().collect::<Vec<_>>(),
                 "running": running
             })
@@ -88,6 +93,7 @@ pub async fn get_config(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
                 "tcp": false,
                 "platform_id": "34020000002000000001",
                 "realm": "3402000000",
+                "default_password_configured": false,
                 "configured": [],
                 "running": running
             })
@@ -103,7 +109,26 @@ pub async fn save_config(
     let _guard = a.settings.lock.lock().await;
     let existing = a.settings.read().await?;
     let auto_sync_info = existing.as_ref().is_none_or(|cfg| cfg.auto_sync_info);
+    let prev_default_pw = existing.as_ref().and_then(|cfg| cfg.default_password.clone());
+    let prev_listen = existing.as_ref().map(|cfg| cfg.listen);
+    let prev_tcp = existing.as_ref().map(|cfg| cfg.tcp);
+    let prev_extern_ip = existing.as_ref().and_then(|cfg| cfg.extern_ip);
+    let prev_pid = existing.as_ref().map(|cfg| cfg.platform_id.clone());
+    let prev_realm = existing.as_ref().map(|cfg| cfg.realm.clone());
     let mut passwords = existing.map(|cfg| cfg.passwords).unwrap_or_default();
+    let default_password = if change.clear_default_password {
+        None
+    } else {
+        match change.default_password.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => {
+                if p.len() > 256 {
+                    return Err(Code::BAD_REQUEST);
+                }
+                Some(p.to_owned())
+            }
+            _ => prev_default_pw,
+        }
+    };
     for (id, password) in change.passwords {
         if !digits(&id, 20) || password.trim().is_empty() || password.len() > 256 {
             return Err(Code::BAD_REQUEST);
@@ -132,6 +157,7 @@ pub async fn save_config(
         realm: change.realm,
         tcp: change.tcp,
         auto_sync_info,
+        default_password,
         passwords,
     };
     cfg.validate().map_err(|_| Code::BAD_REQUEST)?;
@@ -159,15 +185,22 @@ pub async fn save_config(
     };
     a.settings.persist(&cfg)?;
     let detail = format!(
-        "listen={} extern_ip={} tcp={} configured={}",
+        "listen={} extern_ip={} tcp={} default_pw={} configured={}",
         cfg.listen,
         cfg.extern_ip
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "none".into()),
         cfg.tcp,
+        cfg.has_default_password(),
         cfg.passwords.len()
     );
     crate::audit::record(&a.db, &actor, "sip.config.save", &cfg.platform_id, &detail).await;
+    let needs_restart = running
+        && (prev_listen != Some(cfg.listen)
+            || prev_tcp != Some(cfg.tcp)
+            || prev_extern_ip != cfg.extern_ip
+            || prev_pid.as_deref() != Some(cfg.platform_id.as_str())
+            || prev_realm.as_deref() != Some(cfg.realm.as_str()));
     if let Some((socket, tcp)) = bound {
         let db = a.db.clone();
         let presence = a.presence.clone();
@@ -181,6 +214,14 @@ pub async fn save_config(
                 eprintln!("Recovered {n} orphaned live dialog(s)");
             }
         });
+    } else if running {
+        // Hot-reload passwords & default_password into the running Registrar with zero restart!
+        let mut state = a.presence.write().await;
+        state.live_passwords = cfg.passwords.clone();
+        state.live_default_password = cfg.default_password.clone();
+        for id in cfg.passwords.keys() {
+            state.devices.entry(id.clone()).or_insert(None);
+        }
     }
-    Ok(Json(json!({"restart":running})))
+    Ok(Json(json!({"restart": needs_restart})))
 }

@@ -75,6 +75,7 @@ async fn udp_registration() {
         extern_ip: None,
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
+        default_password: None,
         passwords: HashMap::from([(ID.into(), PW.into())]),
     };
     config.validate().unwrap();
@@ -178,6 +179,7 @@ async fn fixture() -> (Registrar, SqlitePool, Shared) {
         extern_ip: None,
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
+        default_password: None,
         passwords: HashMap::from([(ID.into(), PW.into())]),
     };
     let state = Shared::default();
@@ -353,6 +355,7 @@ pub(crate) async fn camera_on_db(
         extern_ip: None,
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
+        default_password: None,
         passwords: HashMap::from([(ID.into(), PW.into())]),
     };
     let state = Shared::default();
@@ -756,6 +759,7 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
         auto_sync_info: false,
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
+        default_password: None,
         passwords: [(ID.into(), "secret".into())].into_iter().collect(),
     };
     let mut service = Registrar::new(cfg, db.clone(), state.clone()).await;
@@ -849,6 +853,7 @@ async fn sip_digest_qop_auth_registration() {
         extern_ip: None,
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
+        default_password: None,
         passwords: HashMap::from([(ID.into(), PW.into())]),
     };
     let mut service = Registrar::new(config, db, state.clone()).await;
@@ -980,6 +985,7 @@ async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
         extern_ip: None,
         platform_id: "34020000002000000001".into(),
         realm: "3402000000".into(),
+        default_password: None,
         passwords: HashMap::new(),
     };
     let mut service = Registrar::new(config, db, state.clone()).await;
@@ -1103,4 +1109,93 @@ async fn udp_dialog_retransmits_bye_on_packet_loss() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn hikvision_register_compat_and_default_password_auto_enroll() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/hik.db?mode=rwc", dir.path().display());
+    let db = SqlitePool::connect(&url).await.unwrap();
+    wvp_storage::init_sqlite_schema(&db).await.unwrap();
+    let presence = Shared::default();
+    let cfg = Config {
+        listen: "127.0.0.1:5060".parse().unwrap(),
+        extern_ip: None,
+        tcp: true,
+        auto_sync_info: false,
+        platform_id: "34020000002000000001".into(),
+        realm: "3402000000".into(),
+        default_password: Some("12345678".into()),
+        passwords: HashMap::new(),
+    };
+    cfg.validate().unwrap();
+    let mut reg = Registrar::new(cfg, db.clone(), presence.clone()).await;
+
+    // 1. Hikvision-style REGISTER without `@` in Request-URI, extra User-Agent/Via headers & trailing NUL
+    let hik_id = "34020000001320000777";
+    let peer1 = Peer {
+        addr: "192.168.1.64:5060".parse().unwrap(),
+        connection: None,
+    };
+    let mut pkt1 = format!(
+        "REGISTER sip:3402000000 SIP/2.0\r\n\
+         Via: SIP/2.0/UDP 192.168.1.64:5060;rport;branch=z9hG4bK111\r\n\
+         Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK000\r\n\
+         From: <sip:{hik_id}@3402000000>;tag=hik1\r\n\
+         To: <sip:{hik_id}@3402000000>\r\n\
+         Call-ID: hik-call-1\r\n\
+         CSeq: 1 REGISTER\r\n\
+         Contact: <sip:{hik_id}@192.168.1.64:5060>\r\n\
+         User-Agent: IP Camera\r\n\
+         Max-Forwards: 70\r\n\
+         Expires: 3600\r\n\
+         Content-Length: 0\r\n\r\n"
+    )
+    .into_bytes();
+    pkt1.push(0); // trailing NUL padding seen on some IPCs
+    let resp1 = reg.process(&pkt1, peer1).await.expect("must challenge with 401");
+    assert!(resp1.starts_with("SIP/2.0 401 Unauthorized"), "{resp1}");
+    let www = resp1
+        .lines()
+        .find_map(|l| l.strip_prefix("WWW-Authenticate: "))
+        .unwrap();
+
+    // 2. Authenticated 2nd REGISTER from SAME IP but DIFFERENT ephemeral port (NAT/TCP reconnect)
+    //    and Authorization uri with `:5060` + lowercase algorithm=md5
+    let peer2 = Peer {
+        addr: "192.168.1.64:54321".parse().unwrap(),
+        connection: None,
+    };
+    let auth_uri = "sip:34020000002000000001@3402000000:5060";
+    let mut prompt = digest_auth::parse(www).unwrap();
+    let answer = prompt
+        .respond(&context(hik_id, "12345678", auth_uri))
+        .unwrap()
+        .to_header_string()
+        .replace("MD5", "md5");
+    let pkt2 = format!(
+        "REGISTER sip:127.0.0.1:5060 SIP/2.0\r\n\
+         Via: SIP/2.0/UDP 192.168.1.64:54321;rport;branch=z9hG4bK222\r\n\
+         From: <sip:{hik_id}@3402000000>;tag=hik1\r\n\
+         To: <sip:{hik_id}@3402000000>\r\n\
+         Call-ID: hik-call-1\r\n\
+         CSeq: 2 REGISTER\r\n\
+         Contact: <sip:{hik_id}@192.168.1.64:54321>\r\n\
+         Authorization: {answer}\r\n\
+         User-Agent: IP Camera\r\n\
+         Expires: 3600\r\n\
+         Content-Length: 0\r\n\r\n"
+    );
+    let resp2 = reg.process(pkt2.as_bytes(), peer2).await.expect("must reply 200 OK");
+    assert!(resp2.starts_with("SIP/2.0 200 OK"), "{resp2}");
+    assert_eq!(presence.read().await.status(hik_id), "online");
+
+    // 3. Auto-enrolled into SQLite devices table cleanly
+    let saved: Option<(String, String)> =
+        sqlx::query_as("SELECT id,source_type FROM devices WHERE id=?")
+            .bind(hik_id)
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+    assert_eq!(saved, Some((hik_id.to_owned(), "gb28181".to_owned())));
 }

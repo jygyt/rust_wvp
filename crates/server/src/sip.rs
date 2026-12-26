@@ -51,6 +51,9 @@ struct Config {
     auto_sync_info: bool,
     platform_id: String,
     realm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_password: Option<String>,
+    #[serde(default)]
     passwords: HashMap<String, String>,
 }
 fn digits(v: &str, n: usize) -> bool {
@@ -63,6 +66,11 @@ impl Config {
             self.listen.port(),
         )
     }
+    fn has_default_password(&self) -> bool {
+        self.default_password
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+    }
     fn validate(&self) -> std::io::Result<()> {
         if !digits(&self.platform_id, 20)
             || !digits(&self.realm, 10)
@@ -70,7 +78,7 @@ impl Config {
             || self
                 .extern_ip
                 .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
-            || self.passwords.is_empty()
+            || (self.passwords.is_empty() && !self.has_default_password())
             || self
                 .passwords
                 .iter()
@@ -120,6 +128,8 @@ pub struct Presence {
     alarm_ctx: Option<(crate::alarm::AlarmPool, crate::live::Pool)>,
     metrics: Option<wvp_core::obs::Metrics>,
     devices: HashMap<String, Option<Registration>>,
+    live_passwords: HashMap<String, String>,
+    live_default_password: Option<String>,
     traces: HashMap<String, VecDeque<TraceEntry>>,
 }
 impl Presence {
@@ -275,7 +285,17 @@ impl Presence {
     }
     pub fn status(&self, id: &str) -> &'static str {
         match self.devices.get(id) {
-            None => "unconfigured",
+            None => {
+                if self
+                    .live_default_password
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    "pending"
+                } else {
+                    "unconfigured"
+                }
+            }
             Some(None) => "pending",
             Some(Some(r)) if r.online(Instant::now()) => "online",
             _ => "offline",
@@ -396,6 +416,8 @@ impl Registrar {
             let mut state = presence.write().await;
             state.listening = Some((cfg.listen, cfg.tcp));
             state.devices = cfg.passwords.keys().map(|k| (k.clone(), None)).collect();
+            state.live_passwords = cfg.passwords.clone();
+            state.live_default_password = cfg.default_password.clone();
             state.sender = Some((
                 sender,
                 cfg.platform_id.clone(),
@@ -424,15 +446,52 @@ impl Registrar {
         }
         out
     }
+    fn request_uri_matches(&self, method: &str, uri: &str) -> bool {
+        let low = uri.trim().to_ascii_lowercase();
+        let Some(rest) = low.strip_prefix("sip:") else {
+            return false;
+        };
+        let rest_no_params = rest.split(';').next().unwrap_or(rest);
+        if let Some((user, _host)) = rest_no_params.split_once('@') {
+            return user == self.cfg.platform_id || (method == "REGISTER" && user == self.cfg.realm);
+        }
+        // Hikvision / Dahua cameras frequently send `REGISTER sip:<realm>` or `REGISTER sip:<ip>:5060` without `@`.
+        let host_only = rest_no_params.split(':').next().unwrap_or(rest_no_params);
+        if host_only == self.cfg.realm || host_only == self.cfg.platform_id {
+            return true;
+        }
+        if host_only == self.cfg.listen.ip().to_string() {
+            return true;
+        }
+        if let Some(ext) = self.cfg.extern_ip
+            && host_only == ext.to_string()
+        {
+            return true;
+        }
+        false
+    }
     async fn process_inner(&mut self, packet: &[u8], peer: Peer) -> Option<String> {
-        let req = Request::parse(packet)?;
-        if !req.headers["via"].starts_with(&format!("SIP/2.0/{} ", peer.protocol())) {
+        let Some(req) = Request::parse(packet) else {
+            let first_line = std::str::from_utf8(packet)
+                .ok()
+                .and_then(|s| s.lines().next())
+                .unwrap_or("<non-utf8>")
+                .chars()
+                .take(120)
+                .collect::<String>();
+            tracing::warn!(peer = %peer.addr, proto = peer.protocol(), first_line = %first_line, "sip_packet_parse_dropped");
+            return None;
+        };
+        let via_prefix = format!("sip/2.0/{} ", peer.protocol().to_ascii_lowercase());
+        if !req.headers["via"].to_ascii_lowercase().starts_with(&via_prefix) {
+            tracing::warn!(peer = %peer.addr, proto = peer.protocol(), "sip_via_protocol_mismatch");
             return None;
         }
         let id = req.id;
         let now = Instant::now();
         let reply = |code, fields: &str| req.response(peer, code, fields);
-        if req.uri.split_once('@')?.0 != format!("sip:{}", self.cfg.platform_id) {
+        if !self.request_uri_matches(req.method, req.uri) {
+            tracing::warn!(peer = %peer.addr, device = %id, method = %req.method, uri = %req.uri, expected = %self.cfg.platform_id, "sip_uri_not_found");
             return Some(reply("404 Not Found", ""));
         }
         if req.method == "INVITE" || req.method == "ACK" {
@@ -518,6 +577,21 @@ impl Registrar {
         {
             return Some(last.reply.clone());
         }
+        let (per_dev_pw, default_pw) = {
+            let state = self.presence.read().await;
+            (
+                state
+                    .live_passwords
+                    .get(id)
+                    .cloned()
+                    .or_else(|| self.cfg.passwords.get(id).cloned()),
+                state
+                    .live_default_password
+                    .clone()
+                    .or_else(|| self.cfg.default_password.clone())
+                    .filter(|s| !s.trim().is_empty()),
+            )
+        };
         let dev_flags: Option<(i64,)> =
             match sqlx::query_as("SELECT gb35114_enabled FROM devices WHERE id=?")
                 .bind(id)
@@ -527,24 +601,38 @@ impl Registrar {
                 Ok(r) => r,
                 Err(_) => return Some(reply("503 Service Unavailable", "")),
             };
-        let Some((gb35114_enabled,)) = dev_flags else {
-            return Some(reply("403 Forbidden", ""));
+        let (device_exists, gb35114_enabled) = match dev_flags {
+            Some((flag,)) => (true, flag),
+            None => (false, 0),
         };
-        let password = self.cfg.passwords.get(id);
-        if gb35114_enabled == 0 && password.is_none() {
+        let password = per_dev_pw.or(default_pw.clone());
+        let allow_auto_enroll = !device_exists && default_pw.is_some();
+        if !device_exists && !allow_auto_enroll {
+            tracing::warn!(peer = %peer.addr, device = %id, "sip_register_rejected_unknown_device");
             return Some(reply("403 Forbidden", ""));
         }
-        let contact = *req.headers.get("contact")?;
+        if gb35114_enabled == 0 && password.is_none() {
+            tracing::warn!(peer = %peer.addr, device = %id, "sip_register_rejected_no_password");
+            return Some(reply("403 Forbidden", ""));
+        }
+        let contact = req.headers.get("contact").copied().unwrap_or("*");
         let expires = contact
             .split(';')
-            .find_map(|s| s.trim().strip_prefix("expires="))
+            .find_map(|s| {
+                let t = s.trim();
+                t.strip_prefix("expires=")
+                    .or_else(|| t.strip_prefix("Expires="))
+            })
             .or(req.headers.get("expires").copied())
             .unwrap_or("3600");
-        let Ok(ttl) = expires.parse::<u32>() else {
+        let Ok(ttl) = expires.trim().parse::<u32>() else {
             return Some(reply("400 Bad Request", ""));
         };
         let ttl = ttl.min(3600);
-        if (contact != "*" || ttl != 0) && sip_user(contact) != Some(id) {
+        if (contact != "*" || ttl != 0)
+            && let Some(cu) = sip_user(contact)
+            && cu != id
+        {
             return Some(reply("400 Bad Request", ""));
         }
         let mut gb35114_reply_headers = String::new();
@@ -552,7 +640,7 @@ impl Registrar {
             if let (Some(auth_raw), Some(c)) =
                 (req.headers.get("authorization").copied(), self.challenges.get(id))
                 && c.until > now
-                && c.peer == peer
+                && c.peer.addr.ip() == peer.addr.ip()
             {
                 match verify_gb35114_register_auth(
                     &self.db,
@@ -575,7 +663,7 @@ impl Registrar {
                 false
             }
         } else {
-            let Some(password) = password else {
+            let Some(ref password) = password else {
                 return Some(reply("403 Forbidden", ""));
             };
             let auth = req
@@ -585,12 +673,12 @@ impl Registrar {
             match (auth, self.challenges.get(id)) {
                 (Some(mut a), Some(c))
                     if c.until > now
-                        && c.peer == peer
+                        && c.peer.addr.ip() == peer.addr.ip()
                         && a.nonce == c.nonce
                         && a.realm == self.cfg.realm
                         && a.username == id
-                        && a.uri == req.uri
-                        && a.algorithm.to_string() == "MD5"
+                        && a.uri.to_ascii_lowercase().starts_with("sip:")
+                        && a.algorithm.to_string().eq_ignore_ascii_case("MD5")
                         && (a.qop.is_none()
                             || (a.qop == Some(digest_auth::Qop::AUTH)
                                 && a.cnonce.is_some()
@@ -598,7 +686,8 @@ impl Registrar {
                         && !a.userhash =>
                 {
                     let expected = a.response.clone();
-                    a.digest(&context(id, password, req.uri));
+                    let digest_uri = a.uri.clone();
+                    a.digest(&context(id, password, &digest_uri));
                     bool::from(expected.as_bytes().ct_eq(a.response.as_bytes()))
                 }
                 _ => false,
@@ -606,6 +695,18 @@ impl Registrar {
         };
         let response = if valid {
             self.challenges.remove(id);
+            if allow_auto_enroll {
+                let auto_name = format!("国标设备-{}", &id[id.len().saturating_sub(6)..]);
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO devices(id,name,source_type) VALUES(?,?,'gb28181')",
+                )
+                .bind(id)
+                .bind(&auto_name)
+                .execute(&self.db)
+                .await;
+                tracing::info!(peer = %peer.addr, device = %id, name = %auto_name, "sip_device_auto_enrolled");
+            }
+            tracing::info!(peer = %peer.addr, proto = peer.protocol(), device = %id, ttl = ttl, "sip_register_ok");
             let mut state = self.presence.write().await;
             let changed = state
                 .devices
@@ -686,6 +787,7 @@ impl Registrar {
                     peer,
                 },
             );
+            tracing::info!(peer = %peer.addr, proto = peer.protocol(), device = %id, has_auth = req.headers.contains_key("authorization"), "sip_register_challenge_401");
             reply("401 Unauthorized", &fields)
         };
         self.replies.insert(
@@ -707,7 +809,12 @@ fn context<'a>(id: &'a str, password: &'a str, uri: &'a str) -> AuthContext<'a> 
 }
 fn sip_user(field: &str) -> Option<&str> {
     let uri = field.split_once('<').map_or(field, |(_, s)| s);
-    Some(uri.strip_prefix("sip:")?.split_once('@')?.0)
+    let uri = uri.split_once('>').map_or(uri, |(s, _)| s).trim();
+    let rest = uri
+        .strip_prefix("sip:")
+        .or_else(|| uri.strip_prefix("SIP:"))?;
+    let before_at = rest.split_once('@')?.0;
+    Some(before_at.trim())
 }
 struct Request<'a> {
     method: &'a str,
@@ -721,43 +828,81 @@ impl<'a> Request<'a> {
     fn parse(packet: &'a [u8]) -> Option<Self> {
         let offset = packet.windows(4).position(|b| b == b"\r\n\r\n")?;
         let head = std::str::from_utf8(&packet[..offset]).ok()?;
-        let raw = &packet[offset + 4..];
+        let mut raw = &packet[offset + 4..];
+        let mut lines = head.split("\r\n");
+        let start_line = lines.next()?.trim();
+        let mut parts = start_line.split_whitespace();
+        let method = parts.next()?;
+        let uri = parts.next()?;
+        let version = parts.next()?;
+        if !version.eq_ignore_ascii_case("SIP/2.0") || parts.next().is_some() {
+            return None;
+        }
+        if !matches!(method, "REGISTER" | "MESSAGE" | "NOTIFY" | "INVITE" | "ACK") {
+            return None;
+        }
+        let mut headers: HashMap<String, &'a str> = HashMap::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if line.contains(['\r', '\n', '\0']) {
+                return None;
+            }
+            let (name, v) = line.split_once(':')?;
+            let key = match name.trim().to_ascii_lowercase().as_str() {
+                "v" => "via".to_owned(),
+                "f" => "from".to_owned(),
+                "t" => "to".to_owned(),
+                "i" => "call-id".to_owned(),
+                "m" => "contact".to_owned(),
+                "l" => "content-length".to_owned(),
+                "c" => "content-type".to_owned(),
+                other => other.to_owned(),
+            };
+            let val = v.trim();
+            // Reject duplicate security-critical headers; allow multiple Via / Allow / Supported headers (common on Hikvision/proxy paths).
+            if headers.contains_key(&key) {
+                if matches!(
+                    key.as_str(),
+                    "from" | "to" | "call-id" | "cseq" | "content-length" | "authorization"
+                ) {
+                    return None;
+                }
+                continue;
+            }
+            headers.insert(key, val);
+        }
+        // Trim trailing NUL padding common in some IPC UDP stacks; clamp body to declared Content-Length when present.
+        while raw.ends_with(b"\0") {
+            raw = &raw[..raw.len() - 1];
+        }
+        if let Some(cl_raw) = headers.get("content-length") {
+            let declared = cl_raw.parse::<usize>().ok()?;
+            if raw.len() < declared {
+                return None;
+            }
+            if raw.len() > declared {
+                raw = &raw[..declared];
+            }
+        }
         let body = match std::str::from_utf8(raw) {
             Ok(s) => std::borrow::Cow::Borrowed(s),
             Err(_) => {
                 encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw)?
             }
         };
-        let mut lines = head.split("\r\n");
-        let (method, uri) = lines.next()?.strip_suffix(" SIP/2.0")?.split_once(' ')?;
-        if !matches!(method, "REGISTER" | "MESSAGE" | "NOTIFY" | "INVITE" | "ACK") {
-            return None;
-        }
-        // Preserve the exact request URI for Digest and the original header values for replies.
-        rsip::Request::try_from(packet).ok()?;
-        let mut headers = HashMap::new();
-        for line in lines {
-            if line.contains(['\r', '\n', '\0']) {
-                return None;
-            }
-            let (name, v) = line.split_once(':')?;
-            if headers
-                .insert(name.trim().to_ascii_lowercase(), v.trim())
-                .is_some()
-            {
-                return None;
-            }
-        }
-        if headers.get("content-length")?.parse::<usize>().ok()? != raw.len()
-            || headers.get("via")?.is_empty()
-            || headers.get("call-id")?.is_empty()
+        if headers.get("via").is_none_or(|v| v.is_empty())
+            || headers.get("call-id").is_none_or(|v| v.is_empty())
         {
             return None;
         }
-        let (seq, m) = headers.get("cseq")?.split_once(' ')?;
+        let mut cseq_parts = headers.get("cseq")?.split_whitespace();
+        let seq = cseq_parts.next()?;
+        let m = cseq_parts.next()?;
         let id = sip_user(headers.get("from")?)?;
         if !digits(id, 20)
-            || method != m.trim()
+            || method != m
             || (method == "REGISTER" && sip_user(headers.get("to")?)? != id)
         {
             return None;

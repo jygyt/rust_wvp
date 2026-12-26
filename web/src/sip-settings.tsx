@@ -10,6 +10,7 @@ type Config = {
   tcp: boolean;
   realm: string;
   platform_id: string;
+  default_password_configured?: boolean;
   running: boolean;
   configured: string[];
 };
@@ -81,9 +82,14 @@ export function SipSettings({
     if (!config) return;
     const data = new FormData(form);
     const id = String(data.get("device") || ""),
-      password = String(data.get("password") || "");
-    if (id && !password && !config.configured.includes(id)) {
-      fail("首次配置该设备时请输入 SIP 密码");
+      password = String(data.get("password") || ""),
+      defaultPassword = String(data.get("default_password") || "").trim(),
+      clearDefault = data.has("clear_default_password");
+    const hasDefault =
+      !clearDefault &&
+      (Boolean(defaultPassword) || Boolean(config.default_password_configured));
+    if (id && !password && !config.configured.includes(id) && !hasDefault) {
+      fail("首次配置该设备时请输入设备 SIP 密码，或先设置全局默认接入密码");
       return;
     }
     wait(true);
@@ -96,16 +102,22 @@ export function SipSettings({
         platform_id: data.get("platform"),
         realm: data.get("realm"),
         tcp: data.has("tcp"),
+        default_password: defaultPassword || undefined,
+        clear_default_password: clearDefault,
         passwords: password && id ? { [id]: password } : {},
       });
       const field = form.elements.namedItem(
         "password",
       ) as HTMLInputElement | null;
       if (field) field.value = "";
+      const defField = form.elements.namedItem(
+        "default_password",
+      ) as HTMLInputElement | null;
+      if (defField) defField.value = "";
       say(
         result.restart
-          ? "已保存，重启 Rust 服务后生效。"
-          : "已保存并启动 SIP 监听。",
+          ? "已保存（监听地址或平台参数变更，重启 Rust 服务后生效）。"
+          : "已保存并即时生效，SIP 5060 正在监听。",
       );
       set(await request<Config>());
       reload();
@@ -168,8 +180,8 @@ export function SipSettings({
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <p className="m-0!">
                 {config.running
-                  ? "监听中 · 修改监听地址后需重启服务"
-                  : "尚未监听 · 首次保存设备密码后自动启动"}
+                  ? "监听中 · 密码保存即时生效，仅改监听端口/平台参数需重启"
+                  : "尚未监听 · 设置全局默认密码或设备密码保存后立即启动 5060"}
               </p>
               <Button
                 type="button"
@@ -227,7 +239,27 @@ export function SipSettings({
               同时监听 TCP 和 UDP
             </label>
             <label>
-              设备
+              全局默认接入密码（配置后海康/大华等摄像机可直接自动注册入库）
+              <Input
+                type="password"
+                name="default_password"
+                autoComplete="new-password"
+                placeholder={
+                  config.default_password_configured
+                    ? "已配置全局默认密码（留空保留）"
+                    : "例如 12345678（留空仅允许下方手工登记设备接入）"
+                }
+                maxLength={256}
+              />
+            </label>
+            {config.default_password_configured && (
+              <label className="flex! gap-2 items-center">
+                <input type="checkbox" name="clear_default_password" />
+                清除全局默认密码（切回仅白名单设备接入）
+              </label>
+            )}
+            <label>
+              单设备独立密码（可选，优先于全局默认密码）
               <Select
                 name="device"
                 onChange={(e) => {
@@ -256,20 +288,19 @@ export function SipSettings({
                   type="password"
                   name="password"
                   autoComplete="new-password"
-                  placeholder="留空保留原密码"
-                  required={!config.configured.length}
+                  placeholder="留空保留原密码或沿用全局默认密码"
                   maxLength={256}
                 />
               </label>
             ) : (
-              <p>请先在设备列表登记设备。</p>
+              <p>未预先登记设备时，设置上方「全局默认接入密码」即可让摄像机自动注册入库。</p>
             )}
-            <p>只更新所选设备的密码。密码保存在本机 data/sip.json。</p>
+            <p>密码保存在本机 data/sip.json，保存后即时热生效。</p>
             <Button
               className="w-full mt-5"
-              disabled={busy || (!devices.length && !config.configured.length)}
+              disabled={busy}
             >
-              {busy ? "正在保存…" : config.running ? "保存配置" : "保存并启动"}
+              {busy ? "正在保存…" : config.running ? "保存配置" : "保存并启动 5060 监听"}
             </Button>
           </form>
         ) : (
