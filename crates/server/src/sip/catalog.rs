@@ -191,7 +191,17 @@ impl Registrar {
         };
         batch.done = true;
         batch.items.clear();
-        self.presence.write().await.sync.insert(id.into(), status);
+        let (ev_bus, dev_status, dev_transport) = {
+            let mut st = self.presence.write().await;
+            st.sync.insert(id.into(), status);
+            (st.events.clone(), st.status(id), st.transport(id))
+        };
+        if let Some(bus) = ev_bus {
+            bus.publish_device_changed(id, "catalog", Some(dev_status), dev_transport, Some(status));
+            if saved {
+                bus.publish_channels_changed(id, None, "sync");
+            }
+        }
         saved
     }
     pub(super) async fn receive_catalog(&mut self, id: &str, body: &str) -> Option<&'static str> {
@@ -326,6 +336,9 @@ impl Registrar {
         }
         if tx.commit().await.is_err() {
             return Some("500 Server Internal Error");
+        }
+        if let Some(bus) = self.presence.read().await.events.clone() {
+            bus.publish_channels_changed(id, None, "notify");
         }
         Some("200 OK")
     }

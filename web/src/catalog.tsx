@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { EmptyState } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
+import { useVirtualSlice } from "@/lib/use-virtual";
 export const phases = {
   idle: "未同步",
   queued: "排队中",
@@ -80,6 +81,7 @@ function findNode(
 export function Catalog({
   devices,
   channels,
+  syncRev = 0,
   sync,
   play,
   share,
@@ -92,6 +94,7 @@ export function Catalog({
   reload?: () => void;
   devices: Source[];
   channels: Channel[];
+  syncRev?: number;
   sync: (id: string) => Promise<void>;
   canSync?: boolean;
   canPlay?: boolean;
@@ -102,6 +105,10 @@ export function Catalog({
   const [selectedPath, setSelectedPath] = useState("");
   const [q, setQ] = useState("");
   const [page, go] = useState(0);
+  const [pageSize, setPageSize] = useState(50);
+  const [pageItems, setPageItems] = useState<Channel[] | null>(null);
+  const [pageTotal, setPageTotal] = useState(0);
+  const pageReqRef = useRef(0);
 
   const addRef = useRef<HTMLDialogElement>(null);
   const [mDevice, setMDevice] = useState("");
@@ -128,7 +135,7 @@ export function Catalog({
     return () => {
       active = false;
     };
-  }, [mode, channels.length]);
+  }, [mode, channels.length, syncRev]);
 
   const sources = useMemo(
     () => new Map(devices.map((d) => [d.id, d])),
@@ -146,23 +153,77 @@ export function Catalog({
       ? sources.get(selectedPath)
       : undefined;
 
-  const filtered = channels.filter((c) => {
-    if (selectedIds && !selectedIds.has(c.id)) return false;
-    const kw = q.trim().toLowerCase();
-    if (!kw) return true;
-    return (
-      c.name +
-      c.code +
-      (c.civil_code ?? "") +
-      (c.business_group ?? "") +
-      (sources.get(c.device)?.name ?? "")
-    )
-      .toLowerCase()
-      .includes(kw);
-  });
+  const serverFilterParams = useMemo(() => {
+    const qs = new URLSearchParams({
+      page: String(page + 1),
+      page_size: String(pageSize),
+    });
+    if (q.trim()) qs.set("q", q.trim());
+    if (selectedPath && !selectedPath.includes("/")) {
+      if (mode === "device") qs.set("device_id", selectedPath);
+      else if (mode === "civil" && selectedPath !== "未分区划")
+        qs.set("civil_code", selectedPath);
+      else if (mode === "group" && selectedPath !== "未分组")
+        qs.set("business_group", selectedPath);
+    }
+    return qs.toString();
+  }, [page, pageSize, q, mode, selectedPath]);
 
-  const pages = Math.max(1, Math.ceil(filtered.length / 25));
+  const useSubtreeClientFilter = Boolean(
+    selectedPath &&
+      (selectedPath.includes("/") ||
+        (mode === "civil" && selectedPath === "未分区划") ||
+        (mode === "group" && selectedPath === "未分组")),
+  );
+
+  useEffect(() => {
+    if (useSubtreeClientFilter) {
+      setPageItems(null);
+      return;
+    }
+    const seq = ++pageReqRef.current;
+    void fetch(`/api/v1/channels?${serverFilterParams}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { items?: Channel[]; total?: number } | null) => {
+        if (seq !== pageReqRef.current || !data || !Array.isArray(data.items))
+          return;
+        setPageItems(data.items);
+        setPageTotal(data.total ?? data.items.length);
+      })
+      .catch(() => {
+        if (seq === pageReqRef.current) setPageItems(null);
+      });
+  }, [serverFilterParams, useSubtreeClientFilter, syncRev, channels.length]);
+
+  const clientFiltered = useMemo(() => {
+    if (!useSubtreeClientFilter && pageItems !== null) return [];
+    return channels.filter((c) => {
+      if (selectedIds && !selectedIds.has(c.id)) return false;
+      const kw = q.trim().toLowerCase();
+      if (!kw) return true;
+      return (
+        c.name +
+        c.code +
+        (c.civil_code ?? "") +
+        (c.business_group ?? "") +
+        (sources.get(c.device)?.name ?? "")
+      )
+        .toLowerCase()
+        .includes(kw);
+    });
+  }, [useSubtreeClientFilter, pageItems, channels, selectedIds, q, sources]);
+
+  const totalCount =
+    !useSubtreeClientFilter && pageItems !== null
+      ? pageTotal
+      : clientFiltered.length;
+  const pages = Math.max(1, Math.ceil(totalCount / pageSize));
   const index = Math.min(page, pages - 1);
+  const visibleRows =
+    !useSubtreeClientFilter && pageItems !== null
+      ? pageItems
+      : clientFiltered.slice(index * pageSize, index * pageSize + pageSize);
+  const virt = useVirtualSlice(visibleRows.length, 44, 6);
 
   function toggleExpand(path: string) {
     setExpanded((old) => {
@@ -336,7 +397,11 @@ export function Catalog({
             )}
           </div>
         </div>
-        <div className="scroll">
+        <div
+          className="scroll"
+          ref={virt.containerRef}
+          onScroll={virt.onScroll}
+        >
           <table>
             <thead>
               <tr>
@@ -350,7 +415,15 @@ export function Catalog({
               </tr>
             </thead>
             <tbody>
-              {filtered.slice(index * 25, index * 25 + 25).map((c) => {
+              {virt.topSpacer > 0 && (
+                <tr aria-hidden="true">
+                  <td
+                    colSpan={7}
+                    style={{ height: virt.topSpacer, padding: 0, border: 0 }}
+                  />
+                </tr>
+              )}
+              {visibleRows.slice(virt.startIndex, virt.endIndex).map((c) => {
                 const source = sources.get(c.device);
                 const groupMeta = [c.civil_code, c.business_group]
                   .filter(Boolean)
@@ -462,10 +535,18 @@ export function Catalog({
                   </tr>
                 );
               })}
+              {virt.bottomSpacer > 0 && (
+                <tr aria-hidden="true">
+                  <td
+                    colSpan={7}
+                    style={{ height: virt.bottomSpacer, padding: 0, border: 0 }}
+                  />
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
-        {!filtered.length && (
+        {!visibleRows.length && (
           <EmptyState
             compact
             icon={<Cctv size={20} />}
@@ -493,8 +574,21 @@ export function Catalog({
           />
         )}
         <footer className="row">
-          <span>共 {filtered.length} 个通道</span>
+          <span className="mono">共 {totalCount} 个通道</span>
           <div className="flex items-center gap-2 ml-auto">
+            <Select
+              className="policy text-xs"
+              aria-label="通道每页条数"
+              value={String(pageSize)}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value) || 50);
+                go(0);
+              }}
+            >
+              <option value="25">25 条/页</option>
+              <option value="50">50 条/页</option>
+              <option value="100">100 条/页</option>
+            </Select>
             <Button
               size="sm"
               variant="outline"
@@ -503,7 +597,7 @@ export function Catalog({
             >
               上一页
             </Button>
-            <span>
+            <span className="mono text-xs">
               {index + 1} / {pages}
             </span>
             <Button

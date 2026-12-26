@@ -115,10 +115,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import {
   ConfirmDialogHost,
   confirmAction,
 } from "@/components/ui/confirm-dialog";
+import { useVirtualSlice } from "@/lib/use-virtual";
 
 type Me = {
   user: string | null;
@@ -531,9 +533,32 @@ function Devices({
     [shareChannelId, setShareChannelId] = useState<string | undefined>(
       undefined,
     ),
+    [devPage, setDevPage] = useState(1),
+    [devPageSize, setDevPageSize] = useState(50),
+    [devPageItems, setDevPageItems] = useState<Device[] | undefined>(undefined),
+    [devPageTotal, setDevPageTotal] = useState(0),
+    [devCounts, setDevCounts] = useState<{
+      total: number;
+      online: number;
+      offline: number;
+      pending: number;
+      unconfigured: number;
+      issues: number;
+    } | null>(null),
+    [channelsRev, setChannelsRev] = useState(0),
+    [sseState, setSseState] = useState<"connecting" | "live" | "reconnecting">(
+      "connecting",
+    ),
+    [syncSeq, setSyncSeq] = useState(0),
     [pwErr, setPwErr] = useState(""),
     [pwBusy, setPwBusy] = useState(false);
   const pwModal = useRef<HTMLDialogElement>(null);
+  const lastSyncRef = useRef<{ seq: number; checksum: string }>({
+    seq: 0,
+    checksum: "",
+  });
+  const hadDisconnectRef = useRef(false);
+  const pageReqRef = useRef(0);
 
   async function deleteDeviceRow(d: Device) {
     if (
@@ -632,9 +657,168 @@ function Devices({
     localStorage.setItem("wvp.sidebar", sidebarOpen ? "1" : "0");
   }, [sidebarOpen]);
 
+  async function loadDevicePage(
+    page = devPage,
+    pageSize = devPageSize,
+    keyword = q,
+    status = statusFilter,
+  ) {
+    const seq = ++pageReqRef.current;
+    try {
+      const qs = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+        q: keyword.trim(),
+        status,
+      });
+      const res = await api<{
+        items: Device[];
+        total: number;
+        page: number;
+        page_size: number;
+        seq?: number;
+        counts?: {
+          total: number;
+          online: number;
+          offline: number;
+          pending: number;
+          unconfigured: number;
+          issues: number;
+        };
+      }>("devices?" + qs.toString());
+      if (seq !== pageReqRef.current) return;
+      setDevPageItems(res.items);
+      setDevPageTotal(res.total);
+      if (res.counts) setDevCounts(res.counts);
+      if (typeof res.seq === "number") {
+        setSyncSeq(res.seq);
+        if (res.seq > lastSyncRef.current.seq) {
+          lastSyncRef.current.seq = res.seq;
+        }
+      }
+      fail("");
+      stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+    } catch (e) {
+      if (seq === pageReqRef.current) fail((e as Error).message);
+    }
+  }
+
+  async function verifyConsistencyAfterReconnect() {
+    try {
+      const state = await api<{
+        seq: number;
+        devices_total: number;
+        devices_online: number;
+        channels_total: number;
+        checksum: string;
+      }>("sync/state");
+      const prev = lastSyncRef.current;
+      const drifted =
+        !prev.checksum ||
+        prev.checksum !== state.checksum ||
+        state.seq > prev.seq;
+      lastSyncRef.current = { seq: state.seq, checksum: state.checksum };
+      setSyncSeq(state.seq);
+      if (drifted) {
+        void load();
+        void loadDevicePage();
+        setChannelsRev((n) => n + 1);
+      }
+    } catch {
+      void load();
+      void loadDevicePage();
+    }
+  }
+
+  const sseRefreshRef = useRef<() => void>(() => {});
+  sseRefreshRef.current = () => {
+    void loadDevicePage();
+    void load();
+  };
+  const sseVerifyRef = useRef<() => void>(() => {});
+  sseVerifyRef.current = () => {
+    void verifyConsistencyAfterReconnect();
+  };
+
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/v1/events");
+    es.addEventListener("connected", (ev) => {
+      setSseState("live");
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as { seq?: number };
+        if (typeof d.seq === "number") setSyncSeq(d.seq);
+      } catch {
+        /* ignore */
+      }
+      if (hadDisconnectRef.current) {
+        hadDisconnectRef.current = false;
+        sseVerifyRef.current();
+      } else {
+        void api<{ seq: number; checksum: string }>("sync/state")
+          .then((s) => {
+            lastSyncRef.current = { seq: s.seq, checksum: s.checksum };
+            setSyncSeq(s.seq);
+          })
+          .catch(() => {});
+      }
+    });
+    es.onerror = () => {
+      hadDisconnectRef.current = true;
+      setSseState("reconnecting");
+    };
+    es.addEventListener("resync", () => {
+      sseVerifyRef.current();
+    });
+    es.addEventListener("device_changed", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as {
+          seq?: number;
+          device_id: string;
+          action: string;
+          status?: Device["status"] | null;
+          transport?: string | null;
+          sync?: Device["sync"] | null;
+        };
+        if (typeof d.seq === "number") {
+          setSyncSeq(d.seq);
+          lastSyncRef.current.seq = Math.max(lastSyncRef.current.seq, d.seq);
+        }
+        if (d.action === "add" || d.action === "delete") {
+          sseRefreshRef.current();
+          return;
+        }
+        const patchList = (list: Device[] | undefined) =>
+          list?.map((row) =>
+            row.id !== d.device_id
+              ? row
+              : {
+                  ...row,
+                  status: d.status ?? row.status,
+                  transport: d.transport !== undefined ? d.transport : row.transport,
+                  sync: d.sync ?? row.sync,
+                },
+          );
+        set((prev) => patchList(prev));
+        setDevPageItems((prev) => patchList(prev));
+        stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      } catch {
+        /* ignore */
+      }
+    });
+    es.addEventListener("channels_changed", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as { seq?: number };
+        if (typeof d.seq === "number") {
+          setSyncSeq(d.seq);
+          lastSyncRef.current.seq = Math.max(lastSyncRef.current.seq, d.seq);
+        }
+      } catch {
+        /* ignore */
+      }
+      setChannelsRev((n) => n + 1);
+      if (needChannels) void load();
+    });
     es.addEventListener("alarm", (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent).data) as {
@@ -657,7 +841,7 @@ function Devices({
       }
     });
     return () => es.close();
-  }, []);
+  }, [needChannels]);
 
   const [updated, stamp] = useState("");
   const request = useRef(0);
@@ -678,6 +862,15 @@ function Devices({
       if (seq === request.current) fail((e as Error).message);
     }
   }
+
+  useEffect(() => {
+    setDevPage(1);
+  }, [q, statusFilter]);
+
+  useEffect(() => {
+    void loadDevicePage(devPage, devPageSize, q, statusFilter);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [devPage, devPageSize, q, statusFilter]);
 
   useEffect(() => {
     load();
@@ -708,9 +901,12 @@ function Devices({
     }
     window.addEventListener("keydown", key);
     function refresh() {
-      if (!document.hidden) void load();
+      if (!document.hidden) {
+        void load();
+        void loadDevicePage();
+      }
     }
-    const timer = setInterval(refresh, 10000);
+    const timer = setInterval(refresh, 20000);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       ++request.current;
@@ -721,21 +917,17 @@ function Devices({
   }, [needChannels]);
 
   const issueCount =
+    devCounts?.issues ??
     rows?.filter(
       (d) => d.status === "offline" || ["partial", "failed"].includes(d.sync),
-    ).length ?? 0;
-  const onlineCount = rows?.filter((d) => d.status === "online").length ?? 0;
+    ).length ??
+    0;
+  const onlineCount =
+    devCounts?.online ?? rows?.filter((d) => d.status === "online").length ?? 0;
 
-  const results = rows?.filter((d) => {
-    const matchText = (d.id + d.name)
-      .toLowerCase()
-      .includes(q.toLowerCase().trim());
-    if (!matchText) return false;
-    if (statusFilter === "all") return true;
-    if (statusFilter === "issues")
-      return d.status === "offline" || ["partial", "failed"].includes(d.sync);
-    return d.status === statusFilter;
-  });
+  const results = devPageItems;
+  const devTotalPages = Math.max(1, Math.ceil(devPageTotal / devPageSize));
+  const devVirt = useVirtualSlice(results?.length ?? 0, 44, 6);
 
   const testDevice = testId && rows?.find(d => d.id === testId);
   const diagDevice =
@@ -1393,6 +1585,7 @@ function Devices({
                 <Catalog
                   devices={rows ?? []}
                   channels={channels}
+                  syncRev={channelsRev}
                   sync={sync}
                   canSync={canAdd}
                   canPlay={canPlay}
@@ -1552,8 +1745,8 @@ function Devices({
                         <strong className="font-medium text-foreground">
                           已选 {selectedIds.size} 台设备
                         </strong>
-                        <select
-                          className="policy h-8 text-xs"
+                        <Select
+                          className="policy text-xs"
                           aria-label="批量目标网域"
                           value={batchZone}
                           onChange={(e) => setBatchZone(e.target.value)}
@@ -1562,7 +1755,7 @@ function Devices({
                           <option value="wan">公网 (wan)</option>
                           <option value="vpn">专网 (vpn)</option>
                           <option value="gatekeeper">网闸 (gatekeeper)</option>
-                        </select>
+                        </Select>
                         <Button
                           size="sm"
                           variant="outline"
@@ -1573,8 +1766,8 @@ function Devices({
                         >
                           应用网域
                         </Button>
-                        <select
-                          className="policy h-8 text-xs"
+                        <Select
+                          className="policy text-xs"
                           aria-label="批量传输模式"
                           value={batchRtp}
                           onChange={(e) => setBatchRtp(e.target.value)}
@@ -1582,7 +1775,7 @@ function Devices({
                           <option value="udp">UDP</option>
                           <option value="tcp_passive">TCP 被动</option>
                           <option value="tcp_active">TCP 主动</option>
-                        </select>
+                        </Select>
                         <Button
                           size="sm"
                           variant="outline"
@@ -1615,8 +1808,13 @@ function Devices({
                       </div>
                     )}
 
-                    {(!error || rows) && (
-                      <div className="scroll">
+                    {(!error || results) && (
+                      <div
+                        className="scroll"
+                        ref={devVirt.containerRef}
+                        onScroll={devVirt.onScroll}
+                        style={{ maxHeight: "62vh" }}
+                      >
                         <table>
                           <thead>
                             <tr>
@@ -1652,10 +1850,27 @@ function Devices({
                             </tr>
                           </thead>
                           <tbody>
-                            {!rows ? (
+                            {!results ? (
                               <TableSkeleton cols={canAdd ? 7 : 6} rows={4} />
                             ) : (
-                              results?.map((d, idx) => (
+                              <>
+                                {devVirt.topSpacer > 0 && (
+                                  <tr aria-hidden="true">
+                                    <td
+                                      colSpan={canAdd ? 7 : 6}
+                                      style={{
+                                        height: devVirt.topSpacer,
+                                        padding: 0,
+                                        border: 0,
+                                      }}
+                                    />
+                                  </tr>
+                                )}
+                                {results
+                                  .slice(devVirt.startIndex, devVirt.endIndex)
+                                  .map((d, relIdx) => {
+                                    const idx = devVirt.startIndex + relIdx;
+                                    return (
                                 <tr
                                   key={d.id}
                                   className={
@@ -1790,7 +2005,21 @@ function Devices({
                                     </div>
                                   </td>
                                 </tr>
-                              ))
+                                    );
+                                  })}
+                                {devVirt.bottomSpacer > 0 && (
+                                  <tr aria-hidden="true">
+                                    <td
+                                      colSpan={canAdd ? 7 : 6}
+                                      style={{
+                                        height: devVirt.bottomSpacer,
+                                        padding: 0,
+                                        border: 0,
+                                      }}
+                                    />
+                                  </tr>
+                                )}
+                              </>
                             )}
                           </tbody>
                         </table>
@@ -1800,22 +2029,23 @@ function Devices({
                     {!error && results?.length === 0 && (
                       <EmptyState
                         icon={<Server size={20} />}
-                        title={rows?.length ? "未找到匹配设备" : "暂无国标设备档案"}
+                        title={(devCounts?.total ?? rows?.length ?? 0) > 0 ? "未找到匹配设备" : "暂无国标设备档案"}
                         description={
-                          rows?.length
+                          (devCounts?.total ?? rows?.length ?? 0) > 0
                             ? "当前筛选条件没有匹配项，可清空筛选查看全部设备。"
                             : canAdd
                               ? "先登记设备档案，再在顶栏「SIP 设置」中配置接入密码即可上线。"
                               : "请联系管理员为您所在角色分配设备或通道范围。"
                         }
                         action={
-                          rows?.length ? (
+                          (devCounts?.total ?? rows?.length ?? 0) > 0 ? (
                             <Button
                               size="sm"
                               variant="outline"
                               onClick={() => {
                                 search("");
                                 setStatusFilter("all");
+                                setDevPage(1);
                               }}
                             >
                               清空筛选
@@ -1830,11 +2060,59 @@ function Devices({
                       />
                     )}
 
-                    <footer>
-                      <span>共 {results?.length ?? "—"} 台设备</span>
-                      <span className="hidden sm:inline">
-                        快捷键：J / K 切换行 · Enter 查看信令
+                    <footer className="flex flex-wrap items-center gap-3">
+                      <span className="mono">
+                        共 {devPageTotal} 台设备
+                        {devCounts && devCounts.total !== devPageTotal
+                          ? `（全部 ${devCounts.total} 台）`
+                          : ""}
                       </span>
+                      <span
+                        className="text-xs text-muted-foreground mono"
+                        title="通过 SSE 实时增量同步，断线重连自动执行一致性校验"
+                      >
+                        {sseState === "reconnecting"
+                          ? "增量连接重连中…"
+                          : sseState === "live"
+                            ? `实时增量 #${syncSeq}`
+                            : "连接增量通道…"}
+                      </span>
+                      <div className="flex items-center gap-2 ml-auto">
+                        <Select
+                          className="policy text-xs"
+                          aria-label="设备每页条数"
+                          value={String(devPageSize)}
+                          onChange={(e) => {
+                            setDevPageSize(Number(e.target.value) || 50);
+                            setDevPage(1);
+                          }}
+                        >
+                          <option value="25">25 条/页</option>
+                          <option value="50">50 条/页</option>
+                          <option value="100">100 条/页</option>
+                        </Select>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={devPage <= 1}
+                          onClick={() => setDevPage((p) => Math.max(1, p - 1))}
+                        >
+                          上一页
+                        </Button>
+                        <span className="mono text-xs">
+                          {devPage} / {devTotalPages}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={devPage >= devTotalPages}
+                          onClick={() =>
+                            setDevPage((p) => Math.min(devTotalPages, p + 1))
+                          }
+                        >
+                          下一页
+                        </Button>
+                      </div>
                     </footer>
                   </>
                 )}

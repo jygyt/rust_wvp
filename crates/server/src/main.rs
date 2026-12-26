@@ -141,6 +141,7 @@ async fn init_with_storage(
         let mut p = presence.write().await;
         p.attach_alarm_ctx(alarms.clone(), live.clone());
         p.attach_metrics(metrics.clone());
+        p.attach_events(events.clone());
     }
     let ffmpeg = transcode::FfmpegTranscodeWorker::from_env();
     let transcoder: Arc<dyn transcode::TranscodeWorker> = Arc::new(ffmpeg.clone());
@@ -212,6 +213,12 @@ struct ListPageQuery {
     q: String,
     #[serde(default)]
     zone: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    civil_code: String,
+    #[serde(default)]
+    business_group: String,
 }
 
 async fn devices(
@@ -231,12 +238,32 @@ async fn devices(
     let state = a.presence.read().await;
     let kw = pq.q.trim().to_ascii_lowercase();
     let zone_f = pq.zone.trim().to_ascii_lowercase();
+    let status_f = pq.status.trim().to_ascii_lowercase();
+    let mut cnt_total = 0usize;
+    let mut cnt_online = 0usize;
+    let mut cnt_offline = 0usize;
+    let mut cnt_pending = 0usize;
+    let mut cnt_unconfigured = 0usize;
+    let mut cnt_issues = 0usize;
     let mut items: Vec<Value> = rows
         .into_iter()
         .filter_map(|r| {
             let id: String = r.get("id");
             let name: String = r.get("name");
             let zone: String = r.get("network_zone");
+            let dev_status = state.status(&id);
+            let dev_sync = state.sync_status(&id);
+            cnt_total += 1;
+            match dev_status {
+                "online" => cnt_online += 1,
+                "offline" => cnt_offline += 1,
+                "pending" => cnt_pending += 1,
+                _ => cnt_unconfigured += 1,
+            }
+            let is_issue = dev_status == "offline" || matches!(dev_sync, "partial" | "failed");
+            if is_issue {
+                cnt_issues += 1;
+            }
             if !kw.is_empty()
                 && !id.to_ascii_lowercase().contains(&kw)
                 && !name.to_ascii_lowercase().contains(&kw)
@@ -246,13 +273,23 @@ async fn devices(
             if !zone_f.is_empty() && zone.to_ascii_lowercase() != zone_f {
                 return None;
             }
+            if !status_f.is_empty() && status_f != "all" {
+                let matched = if status_f == "issues" {
+                    is_issue
+                } else {
+                    dev_status == status_f
+                };
+                if !matched {
+                    return None;
+                }
+            }
             Some(json!({
                 "id": id,
                 "name": name,
                 "created": r.get::<String, _>("created"),
-                "status": state.status(&id),
+                "status": dev_status,
                 "transport": state.transport(&id),
-                "sync": state.sync_status(&id),
+                "sync": dev_sync,
                 "subscribed": state.is_subscribed(&id),
                 "alarm_subscribed": state.is_alarm_subscribed(&id),
                 "position_subscribed": state.is_position_subscribed(&id),
@@ -285,6 +322,15 @@ async fn devices(
             "total": total,
             "page": page,
             "page_size": page_size,
+            "seq": a.events.current_seq(),
+            "counts": {
+                "total": cnt_total,
+                "online": cnt_online,
+                "offline": cnt_offline,
+                "pending": cnt_pending,
+                "unconfigured": cnt_unconfigured,
+                "issues": cnt_issues,
+            }
         })));
     }
     Ok(Json(Value::Array(items)))
@@ -461,15 +507,32 @@ async fn channels(
     .await
     .map_err(internal)?;
     let kw = pq.q.trim().to_ascii_lowercase();
+    let status_f = pq.status.trim().to_ascii_uppercase();
+    let civil_f = pq.civil_code.trim();
+    let group_f = pq.business_group.trim();
     let mut items: Vec<Value> = rows
         .into_iter()
         .filter_map(|row| {
             let field = |k: &str| row.get::<String, _>(k);
             let name = field("name");
             let code = field("code");
+            let civil = field("civil_code");
+            let bg = field("business_group");
+            let status = field("status");
+            if !civil_f.is_empty() && !civil.starts_with(civil_f) {
+                return None;
+            }
+            if !group_f.is_empty() && bg != group_f {
+                return None;
+            }
+            if !status_f.is_empty() && status_f != "ALL" && status.to_ascii_uppercase() != status_f {
+                return None;
+            }
             if !kw.is_empty()
                 && !name.to_ascii_lowercase().contains(&kw)
                 && !code.to_ascii_lowercase().contains(&kw)
+                && !civil.to_ascii_lowercase().contains(&kw)
+                && !bg.to_ascii_lowercase().contains(&kw)
             {
                 return None;
             }
@@ -479,10 +542,10 @@ async fn channels(
                 "code": code,
                 "name": name,
                 "parent": field("parent"),
-                "civil_code": field("civil_code"),
-                "business_group": field("business_group"),
+                "civil_code": civil,
+                "business_group": bg,
                 "source_type": field("source_type"),
-                "status": field("status"),
+                "status": status,
                 "updated": field("updated")
             }))
         })
@@ -499,9 +562,55 @@ async fn channels(
             "total": total,
             "page": page,
             "page_size": page_size,
+            "seq": a.events.current_seq(),
         })));
     }
     Ok(Json(Value::Array(items)))
+}
+
+async fn sync_state(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    use sha2::{Digest, Sha256};
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let devs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT d.id,d.name FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.id ASC",
+    )
+    .bind(&user)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let chs: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT c.channel_id,c.status,c.name FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.channel_id ASC",
+    )
+    .bind(&user)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+
+    let mut hasher = Sha256::new();
+    let mut online = 0usize;
+    {
+        let st = a.presence.read().await;
+        for (id, name) in &devs {
+            let status = st.status(id);
+            let sync = st.sync_status(id);
+            if status == "online" {
+                online += 1;
+            }
+            hasher.update(format!("D:{id}:{status}:{sync}:{name}\n").as_bytes());
+        }
+    }
+    for (cid, status, name) in &chs {
+        hasher.update(format!("C:{cid}:{status}:{name}\n").as_bytes());
+    }
+    let digest = hasher.finalize();
+    let checksum: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Json(json!({
+        "seq": a.events.current_seq(),
+        "devices_total": devs.len(),
+        "devices_online": online,
+        "channels_total": chs.len(),
+        "checksum": checksum,
+    })))
 }
 #[derive(Deserialize)]
 struct TreeQuery {
@@ -761,6 +870,8 @@ async fn add_channel(
         &format!("device={} code={}", p.device_id, p.code),
     )
     .await;
+    a.events
+        .publish_channels_changed(&p.device_id, Some(&channel_id), "add");
     Ok((
         Code::CREATED,
         Json(json!({
@@ -895,6 +1006,12 @@ async fn update_device_config(
         }
     );
     audit::record(&a.db, &actor, "device.config.save", &id, &detail).await;
+    let (st, tr, sy) = {
+        let p = a.presence.read().await;
+        (p.status(&id), p.transport(&id), p.sync_status(&id))
+    };
+    a.events
+        .publish_device_changed(&id, "update", Some(st), tr, Some(sy));
     Ok(Code::OK)
 }
 async fn sync_catalog(
@@ -934,6 +1051,9 @@ async fn add(State(a): State<App>, h: HeaderMap, Json(d): Json<Device>) -> Resul
         Err(Code::CONFLICT)
     } else {
         audit::record(&a.db, &actor, "device.add", &d.id, &name).await;
+        let st = a.presence.read().await.status(&d.id);
+        a.events
+            .publish_device_changed(&d.id, "add", Some(st), None, Some("idle"));
         Ok(Code::CREATED)
     }
 }
@@ -981,6 +1101,9 @@ async fn delete_device(
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     drop(settings_guard);
+    a.events
+        .publish_device_changed(&id, "delete", None, None, None);
+    a.events.publish_channels_changed(&id, None, "delete");
     audit::record(&a.db, &actor, "device.delete", &id, &name).await;
     Ok(Code::NO_CONTENT)
 }
@@ -1613,6 +1736,7 @@ fn router(a: App) -> Router {
         .route("/api/v1/me/password", post(auth::change_my_password))
         .route("/api/v1/channels", get(channels).post(add_channel))
         .route("/api/v1/channels/tree", get(channels_tree))
+        .route("/api/v1/sync/state", get(sync_state))
         .route("/api/v1/devices/{id}/catalog", post(sync_catalog))
         .route("/api/v1/devices/{id}/config", post(update_device_config))
         .route("/api/v1/devices/{id}/delete", post(delete_device))

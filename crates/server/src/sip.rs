@@ -126,6 +126,7 @@ pub struct Presence {
     position_subscribed: HashMap<String, bool>,
     alarm_ctx: Option<(crate::alarm::AlarmPool, crate::live::Pool)>,
     metrics: Option<wvp_core::obs::Metrics>,
+    events: Option<crate::events::EventBus>,
     devices: HashMap<String, Option<Registration>>,
     live_passwords: HashMap<String, String>,
     live_default_password: Option<String>,
@@ -255,6 +256,9 @@ impl Presence {
     }
     pub fn attach_metrics(&mut self, metrics: wvp_core::obs::Metrics) {
         self.metrics = Some(metrics);
+    }
+    pub fn attach_events(&mut self, events: crate::events::EventBus) {
+        self.events = Some(events);
     }
     pub fn request_alarm_subscribe(&mut self, id: &str) -> bool {
         if self.status(id) != "online" {
@@ -734,6 +738,18 @@ impl Registrar {
                     last_message: None,
                 }),
             );
+            let ev_bus = state.events.clone();
+            let dev_sync = state.sync.get(id).copied().unwrap_or("idle");
+            drop(state);
+            if let Some(bus) = ev_bus {
+                bus.publish_device_changed(
+                    id,
+                    if ttl == 0 { "offline" } else { "register" },
+                    Some(if ttl == 0 { "offline" } else { "online" }),
+                    Some(peer.protocol()),
+                    Some(dev_sync),
+                );
+            }
             let peer_ver = req
                 .headers
                 .get("x-gb-ver")

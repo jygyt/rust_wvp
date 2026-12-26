@@ -7363,6 +7363,130 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
 }
 
 #[tokio::test]
+async fn p0_3_paginated_devices_channels_delta_sse_and_reconnect_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("p03.db").display()
+    ))
+    .await
+    .unwrap();
+
+    // 1. Setup admin
+    let res = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password":"AdminPassword1234","setup":true})),
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    let cookie = res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let mut sub = app.events.subscribe();
+
+    // 2. Capture initial sync/state checksum
+    let s0_res = call(&app, "sync/state", &cookie, None).await;
+    assert_eq!(s0_res.status(), 200);
+    let s0: Value = serde_json::from_slice(
+        &axum::body::to_bytes(s0_res.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s0["devices_total"], 0);
+    assert_eq!(s0["channels_total"], 0);
+
+    // 3. Add 3 devices & verify delta SSE events + monotonic seq + paginated counts/status filter
+    for idx in 1..=3 {
+        let id = format!("3402000000132000000{idx}");
+        assert_eq!(
+            call(
+                &app,
+                "devices",
+                &cookie,
+                Some(json!({"id": id, "name": format!("摄像头-{idx}")})),
+            )
+            .await
+            .status(),
+            201
+        );
+        let ev = sub.try_recv().expect("must emit device_changed");
+        assert_eq!(ev.kind, "device_changed");
+        assert_eq!(ev.payload["action"], "add");
+        assert!(ev.seq > 0);
+    }
+
+    // Add 3 channels on device 1 with civil_code & business_group
+    let d1 = "34020000001320000001";
+    for cidx in 1..=3 {
+        assert_eq!(
+            call(
+                &app,
+                "channels",
+                &cookie,
+                Some(json!({
+                    "device_id": d1,
+                    "code": format!("3402000000131000000{cidx}"),
+                    "name": format!("通道-{cidx}"),
+                    "civil_code": if cidx <= 2 { "340200" } else { "110100" },
+                    "business_group": "grp-a",
+                    "status": if cidx == 3 { "OFF" } else { "ON" }
+                })),
+            )
+            .await
+            .status(),
+            201
+        );
+    }
+
+    // Paginated devices response carries counts + seq + status filtering
+    let dp_res = call(&app, "devices?page=1&page_size=2&status=all", &cookie, None).await;
+    assert_eq!(dp_res.status(), 200);
+    let dp: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dp_res.into_body(), 16 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dp["total"], 3);
+    assert_eq!(dp["items"].as_array().unwrap().len(), 2);
+    assert_eq!(dp["counts"]["total"], 3);
+    assert!(dp["seq"].as_u64().unwrap() >= 3);
+
+    // Paginated channels response filters by civil_code + status and returns seq
+    let cp_res = call(
+        &app,
+        "channels?page=1&page_size=1&civil_code=340200&status=ON",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(cp_res.status(), 200);
+    let cp: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cp_res.into_body(), 16 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cp["total"], 2);
+    assert_eq!(cp["items"].as_array().unwrap().len(), 1);
+    assert!(cp["seq"].as_u64().unwrap() >= 3);
+
+    // Reconnect consistency check: checksum and counts MUST change after mutations
+    let s1_res = call(&app, "sync/state", &cookie, None).await;
+    assert_eq!(s1_res.status(), 200);
+    let s1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(s1_res.into_body(), 8192).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s1["devices_total"], 3);
+    assert_eq!(s1["channels_total"], 3);
+    assert_ne!(s1["checksum"], s0["checksum"]);
+    assert!(s1["seq"].as_u64().unwrap() > s0["seq"].as_u64().unwrap());
+}
+
+#[tokio::test]
 async fn runtime_storage_refuses_fallback_without_exposing_urls() {
     assert!(store::parse_storage_config(None, None, Some("postgres")).is_err());
     let cfg = store::parse_storage_config(None, None, None).unwrap();
