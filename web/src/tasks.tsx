@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   CloudUpload,
@@ -7,11 +7,18 @@ import {
   ListChecks,
   Play,
   RefreshCw,
+  Search,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import { Input } from "@/components/ui/input";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 import { useVisibleInterval } from "@/lib/use-interval";
 
 type DeviceLite = { id: string; name: string; status: string };
@@ -120,6 +127,10 @@ export function TaskCenter({
   const [data, setData] = useState<TasksPayload | null>(null);
   const [storage, setStorage] = useState<StorageStatusPayload | null>(null);
   const [viewTab, setViewTab] = useState<"ops" | "downloads" | "s3" | "backup">("ops");
+  const [q, setQ] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "running" | "failed" | "completed">("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [busy, setBusy] = useState(false);
   const [opBusy, setOpBusy] = useState("");
   const [error, setError] = useState("");
@@ -255,6 +266,80 @@ export function TaskCenter({
 
   const onlineCount = devices.filter((d) => d.status === "online").length;
 
+  const matchStatus = useCallback(
+    (st: string) => {
+      if (statusFilter === "all") return true;
+      if (statusFilter === "running") {
+        return ["running", "starting", "downloading", "pending", "retrying"].includes(st);
+      }
+      if (statusFilter === "failed") {
+        return ["failed", "partial", "cancelled"].includes(st);
+      }
+      return st === "completed";
+    },
+    [statusFilter],
+  );
+
+  const filteredOps = useMemo(() => {
+    const list = data?.ops_tasks ?? [];
+    const kw = q.trim().toLowerCase();
+    return list.filter(
+      (t) =>
+        matchStatus(t.status) &&
+        (!kw ||
+          (t.title + t.kind + t.id + t.actor).toLowerCase().includes(kw)),
+    );
+  }, [data, q, matchStatus]);
+
+  const filteredDownloads = useMemo(() => {
+    const list = data?.downloads ?? [];
+    const kw = q.trim().toLowerCase();
+    return list.filter(
+      (d) =>
+        matchStatus(d.status) &&
+        (!kw ||
+          (d.channel_name + d.channel_id + d.created_by + d.error)
+            .toLowerCase()
+            .includes(kw)),
+    );
+  }, [data, q, matchStatus]);
+
+  const filteredS3 = useMemo(() => {
+    const list = data?.s3_jobs ?? [];
+    const kw = q.trim().toLowerCase();
+    return list.filter(
+      (j) =>
+        matchStatus(j.status) &&
+        (!kw ||
+          (j.file_name + j.record_id + j.object_key + j.last_error)
+            .toLowerCase()
+            .includes(kw)),
+    );
+  }, [data, q, matchStatus]);
+
+  const filteredBackups = useMemo(() => {
+    const list = storage?.backups ?? [];
+    const kw = q.trim().toLowerCase();
+    if (!kw) return list;
+    return list.filter((b) =>
+      (b.file + b.database + b.sha256 + b.created_utc).toLowerCase().includes(kw),
+    );
+  }, [storage, q]);
+
+  const activeTotal =
+    viewTab === "ops"
+      ? filteredOps.length
+      : viewTab === "downloads"
+        ? filteredDownloads.length
+        : viewTab === "s3"
+          ? filteredS3.length
+          : filteredBackups.length;
+  const startIdx = (page - 1) * pageSize;
+  const pagedOps = filteredOps.slice(startIdx, startIdx + pageSize);
+  const pagedDownloads = filteredDownloads.slice(startIdx, startIdx + pageSize);
+  const pagedS3 = filteredS3.slice(startIdx, startIdx + pageSize);
+  const pagedBackups = filteredBackups.slice(startIdx, startIdx + pageSize);
+
   return (
     <section className="panel" aria-label="任务中心">
       <div className="filter-bar">
@@ -262,14 +347,20 @@ export function TaskCenter({
           <button
             type="button"
             aria-pressed={viewTab === "ops"}
-            onClick={() => setViewTab("ops")}
+            onClick={() => {
+              setViewTab("ops");
+              setPage(1);
+            }}
           >
             <ListChecks size={14} /> 批量运维 ({data?.summary.ops_count ?? "—"})
           </button>
           <button
             type="button"
             aria-pressed={viewTab === "downloads"}
-            onClick={() => setViewTab("downloads")}
+            onClick={() => {
+              setViewTab("downloads");
+              setPage(1);
+            }}
           >
             <Download size={14} /> 录像下载 ({data?.summary.downloads_count ?? "—"})
           </button>
@@ -278,20 +369,68 @@ export function TaskCenter({
               <button
                 type="button"
                 aria-pressed={viewTab === "s3"}
-                onClick={() => setViewTab("s3")}
+                onClick={() => {
+                  setViewTab("s3");
+                  setPage(1);
+                }}
               >
                 <CloudUpload size={14} /> S3 归档 ({data?.summary.s3_count ?? "—"})
               </button>
               <button
                 type="button"
                 aria-pressed={viewTab === "backup"}
-                onClick={() => setViewTab("backup")}
+                onClick={() => {
+                  setViewTab("backup");
+                  setPage(1);
+                }}
               >
                 <Database size={14} /> 存储与备份 ({storage?.backups.length ?? "—"})
               </button>
             </>
           )}
         </div>
+
+        <div className="search-box">
+          <Search size={14} />
+          <Input
+            aria-label="搜索任务或快照"
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
+            placeholder={
+              viewTab === "backup"
+                ? "搜索快照文件名或 SHA-256…"
+                : "搜索任务名称、通道、发起人或错误…"
+            }
+          />
+        </div>
+
+        {viewTab !== "backup" && (
+          <div className="filter-chips" role="group" aria-label="任务状态">
+            {(
+              [
+                ["all", "全部"],
+                ["running", "进行中"],
+                ["completed", "已完成"],
+                ["failed", "失败/部分"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={statusFilter === k}
+                onClick={() => {
+                  setStatusFilter(k);
+                  setPage(1);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 ml-auto">
           {canAdd && (
@@ -394,12 +533,12 @@ export function TaskCenter({
               {!data ? (
                 <TableSkeleton cols={7} rows={4} />
               ) : (
-                data.ops_tasks.map((t) => {
+                pagedOps.map((t) => {
                   const st = statusMap[t.status] ?? { label: t.status, cls: "unconfigured" };
                   const isOpen = expandedId === t.id;
                   return (
-                    <>
-                      <tr key={t.id}>
+                    <Fragment key={t.id}>
+                      <tr>
                         <td>
                           <div className="font-medium">{t.title}</div>
                           <div className="mono text-[11px] text-muted-foreground">
@@ -438,7 +577,7 @@ export function TaskCenter({
                         </td>
                       </tr>
                       {isOpen && (
-                        <tr key={`${t.id}-det`}>
+                        <tr>
                           <td colSpan={7} className="bg-[var(--surface-subtle)]">
                             <div className="flex flex-wrap gap-2 py-1 text-xs mono">
                               {(t.details ?? []).map((item, idx) => (
@@ -452,7 +591,7 @@ export function TaskCenter({
                           </td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   );
                 })
               )}
@@ -477,7 +616,7 @@ export function TaskCenter({
               {!data ? (
                 <TableSkeleton cols={7} rows={3} />
               ) : (
-                data.downloads.map((d) => {
+                pagedDownloads.map((d) => {
                   const st = statusMap[d.status] ?? { label: d.status, cls: "unconfigured" };
                   return (
                     <tr key={d.id}>
@@ -518,7 +657,7 @@ export function TaskCenter({
               {!data ? (
                 <TableSkeleton cols={6} rows={3} />
               ) : (
-                data.s3_jobs.map((j) => {
+                pagedS3.map((j) => {
                   const st = statusMap[j.status] ?? { label: j.status, cls: "unconfigured" };
                   return (
                     <tr key={j.record_id}>
@@ -589,7 +728,7 @@ export function TaskCenter({
                 {!storage ? (
                   <TableSkeleton cols={7} rows={3} />
                 ) : (
-                  storage.backups.map((b) => (
+                  pagedBackups.map((b) => (
                     <tr key={b.file}>
                       <td className="mono text-xs font-medium">{b.file}</td>
                       <td className="mono text-xs">{b.database.toUpperCase()}</td>
@@ -634,41 +773,78 @@ export function TaskCenter({
         )}
 
         {data &&
-          ((viewTab === "ops" && data.ops_tasks.length === 0) ||
-            (viewTab === "downloads" && data.downloads.length === 0) ||
-            (viewTab === "s3" && data.s3_jobs.length === 0)) && (
+          ((viewTab === "ops" && filteredOps.length === 0) ||
+            (viewTab === "downloads" && filteredDownloads.length === 0) ||
+            (viewTab === "s3" && filteredS3.length === 0)) && (
             <EmptyState
               compact
               icon={<ListChecks size={20} />}
-              title="暂无任务记录"
-              description="通过上方批量运维按钮、设备列表批量配置或录像下载发起任务后，将在此集中追踪进度与结果。"
+              title={
+                q || statusFilter !== "all" ? "未找到匹配的任务记录" : "暂无任务记录"
+              }
+              description={
+                q || statusFilter !== "all"
+                  ? "请调整搜索关键词或状态筛选条件。"
+                  : "通过上方批量运维按钮、设备列表批量配置或录像下载发起任务后，将在此集中追踪进度与结果。"
+              }
+              action={
+                q || statusFilter !== "all" ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setQ("");
+                      setStatusFilter("all");
+                      setPage(1);
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : undefined
+              }
             />
           )}
 
-        {viewTab === "backup" && storage && storage.backups.length === 0 && (
+        {viewTab === "backup" && storage && filteredBackups.length === 0 && (
           <EmptyState
             compact
             icon={<Database size={20} />}
-            title="暂无备份快照"
-            description="点击「在线备份快照」立即生成事务一致快照与 SHA-256 清单，支持随时发起隔离恢复演练。"
+            title={q ? "未找到匹配的备份快照" : "暂无备份快照"}
+            description={
+              q
+                ? "请清空搜索关键词查看全部快照。"
+                : "点击「在线备份快照」立即生成事务一致快照与 SHA-256 清单，支持随时发起隔离恢复演练。"
+            }
             action={
-              <Button size="sm" onClick={() => void triggerBackup()} disabled={Boolean(opBusy)}>
-                <Database size={13} />
-                立即创建首个快照
-              </Button>
+              q ? (
+                <Button size="sm" variant="outline" onClick={() => setQ("")}>
+                  清空搜索
+                </Button>
+              ) : (
+                <Button size="sm" onClick={() => void triggerBackup()} disabled={Boolean(opBusy)}>
+                  <Database size={13} />
+                  立即创建首个快照
+                </Button>
+              )
             }
           />
         )}
       </div>
 
-      <footer>
-        <span className="mono">
-          批量运维 {data?.summary.ops_count ?? "—"} · 下载{" "}
-          {data?.summary.downloads_count ?? "—"} · 进行中{" "}
-          {data?.summary.running ?? "—"} · 异常 {data?.summary.failed ?? "—"}
-        </span>
-        {updated && <span className="mono">上次更新 {updated}</span>}
-      </footer>
+      <PaginationBar
+        total={data || storage ? activeTotal : null}
+        unit={viewTab === "backup" ? "个快照" : "条记录"}
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+        extra={
+          `· 进行中 ${data?.summary.running ?? "—"} · 异常 ${data?.summary.failed ?? "—"}${updated ? ` · 上次更新 ${updated}` : ""}`
+        }
+      />
     </section>
   );
 }

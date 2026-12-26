@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
 };
 use serde::Deserialize;
@@ -911,17 +911,47 @@ pub async fn download_start(
     Ok((Code::CREATED, Json(res)))
 }
 
-pub async fn download_list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+#[derive(Deserialize, Default)]
+pub struct DownloadListQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+}
+
+pub async fn download_list(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<DownloadListQuery>,
+) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
     let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
     let (all_ch, allowed_ch) =
         auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT d.id,d.channel_id,c.name AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC LIMIT 100",
-    )
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
+    let paginated = q.page.is_some() || q.page_size.is_some();
+    let kw = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let status_f = q
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let sql = if paginated {
+        "SELECT d.id,d.channel_id,c.name AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC"
+    } else {
+        "SELECT d.id,d.channel_id,c.name AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC LIMIT 100"
+    };
+    let rows = wvp_storage::db::query(sql)
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
     let mut out = Vec::new();
     for r in rows {
         let ch: String = r.get("channel_id");
@@ -929,20 +959,50 @@ pub async fn download_list(State(a): State<App>, h: HeaderMap) -> Result<Json<Va
         if !is_mgr && creator != user && !(all_ch || allowed_ch.contains(&ch)) {
             continue;
         }
+        let ch_name = r.get::<Option<String>, _>("channel_name").unwrap_or_default();
+        let st: String = r.get("status");
+        let err: String = r.get("error");
+        if let Some(ref sf) = status_f
+            && st.to_ascii_lowercase() != *sf
+        {
+            continue;
+        }
+        if !kw.is_empty()
+            && !ch_name.to_ascii_lowercase().contains(&kw)
+            && !ch.to_ascii_lowercase().contains(&kw)
+            && !creator.to_ascii_lowercase().contains(&kw)
+            && !err.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
         out.push(json!({
             "id": r.get::<String, _>("id"),
             "channel_id": ch,
-            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
+            "channel_name": ch_name,
             "start_time": r.get::<String, _>("start_time"),
             "end_time": r.get::<String, _>("end_time"),
             "speed": r.get::<i64, _>("speed"),
-            "status": r.get::<String, _>("status"),
+            "status": st,
             "progress": r.get::<f64, _>("progress"),
             "file_size": r.get::<i64, _>("file_size"),
             "created_by": creator,
-            "error": r.get::<String, _>("error"),
+            "error": err,
             "created": r.get::<String, _>("created"),
         }));
+    }
+    if paginated {
+        let total = out.len();
+        let page_size = q.page_size.unwrap_or(25).clamp(1, 200);
+        let page = q.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

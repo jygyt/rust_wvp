@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { EmptyState } from "@/components/ui/primitives";
+import { EmptyState, PaginationBar } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 import { useVirtualSlice } from "@/lib/use-virtual";
@@ -29,6 +29,7 @@ export const phases = {
 export type Channel = {
   id: string;
   device: string;
+  device_name?: string;
   code: string;
   parent: string;
   civil_code?: string;
@@ -195,19 +196,14 @@ export function Catalog({
     if (q.trim()) qs.set("q", q.trim());
     if (selectedPath && !selectedPath.includes("/")) {
       if (mode === "device") qs.set("device_id", selectedPath);
-      else if (mode === "civil" && selectedPath !== "未分区划")
-        qs.set("civil_code", selectedPath);
-      else if (mode === "group" && selectedPath !== "未分组")
-        qs.set("business_group", selectedPath);
+      else if (mode === "civil") qs.set("civil_code", selectedPath);
+      else if (mode === "group") qs.set("business_group", selectedPath);
     }
     return qs.toString();
   }, [page, pageSize, q, mode, selectedPath]);
 
   const useSubtreeClientFilter = Boolean(
-    selectedPath &&
-      (selectedPath.includes("/") ||
-        (mode === "civil" && selectedPath === "未分区划") ||
-        (mode === "group" && selectedPath === "未分组")),
+    selectedPath && selectedPath.includes("/"),
   );
 
   useEffect(() => {
@@ -595,32 +591,51 @@ export function Catalog({
                     : statusText === "离线" || statusText === "设备未连接"
                       ? "offline"
                       : "unconfigured";
+                const devDisplay =
+                  c.source_type === "proxy"
+                    ? "拉流代理"
+                    : c.source_type === "push"
+                      ? "推流通道"
+                      : c.device_name ||
+                        source?.name ||
+                        (c.source_type === "jt808"
+                          ? `车载808 (${c.device})`
+                          : c.source_type === "onvif"
+                            ? `ONVIF (${c.device})`
+                            : c.source_type === "vendor"
+                              ? `厂商SDK (${c.device})`
+                              : c.device);
                 return (
                   <tr key={c.id}>
                     <td>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <Cctv
                           size={14}
                           className="text-muted-foreground shrink-0"
                         />
-                        <span className="font-medium">{c.name}</span>
+                        <span
+                          className="font-medium truncate max-w-[230px]"
+                          title={c.name}
+                        >
+                          {c.name}
+                        </span>
                         {c.source_type === "manual" && (
-                          <span className="session-tag">手工</span>
+                          <span className="session-tag shrink-0">手工</span>
                         )}
                         {c.source_type === "proxy" && (
-                          <span className="session-tag">代理</span>
+                          <span className="session-tag shrink-0">代理</span>
                         )}
                         {c.source_type === "push" && (
-                          <span className="session-tag">推流</span>
+                          <span className="session-tag shrink-0">推流</span>
                         )}
                         {c.source_type === "jt808" && (
-                          <span className="session-tag">部标808</span>
+                          <span className="session-tag shrink-0">部标808</span>
                         )}
                         {c.source_type === "onvif" && (
-                          <span className="session-tag">ONVIF</span>
+                          <span className="session-tag shrink-0">ONVIF</span>
                         )}
                         {c.source_type === "vendor" && (
-                          <span className="session-tag">厂商SDK</span>
+                          <span className="session-tag shrink-0">厂商SDK</span>
                         )}
                       </div>
                     </td>
@@ -628,20 +643,20 @@ export function Catalog({
                       {c.code}
                     </td>
                     <td className="text-xs">
-                      {c.source_type === "proxy"
-                        ? "拉流代理"
-                        : c.source_type === "push"
-                          ? "推流通道"
-                          : c.source_type === "jt808"
-                            ? `车载808 (${c.device})`
-                            : c.source_type === "onvif"
-                              ? `ONVIF (${c.device})`
-                              : c.source_type === "vendor"
-                                ? `厂商SDK (${c.device})`
-                                : (source?.name ?? c.device)}
+                      <span
+                        className="block truncate max-w-[160px]"
+                        title={`${devDisplay} (${c.device})`}
+                      >
+                        {devDisplay}
+                      </span>
                     </td>
                     <td className="mono text-xs text-muted-foreground">
-                      {groupMeta || "—"}
+                      <span
+                        className="block truncate max-w-[120px]"
+                        title={groupMeta || undefined}
+                      >
+                        {groupMeta || "—"}
+                      </span>
                     </td>
                     <td>
                       <span className={"presence " + statusCls}>
@@ -730,43 +745,17 @@ export function Catalog({
             }
           />
         )}
-        <footer className="row">
-          <span className="mono">共 {totalCount} 个通道</span>
-          <div className="flex items-center gap-2 ml-auto">
-            <Select
-              className="policy text-xs"
-              aria-label="通道每页条数"
-              value={String(pageSize)}
-              onChange={(e) => {
-                setPageSize(Number(e.target.value) || 50);
-                go(0);
-              }}
-            >
-              <option value="25">25 条/页</option>
-              <option value="50">50 条/页</option>
-              <option value="100">100 条/页</option>
-            </Select>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!index}
-              onClick={() => go(index - 1)}
-            >
-              上一页
-            </Button>
-            <span className="mono text-xs">
-              {index + 1} / {pages}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={index + 1 >= pages}
-              onClick={() => go(index + 1)}
-            >
-              下一页
-            </Button>
-          </div>
-        </footer>
+        <PaginationBar
+          total={totalCount}
+          unit="个通道"
+          page={index + 1}
+          pageSize={pageSize}
+          onPageChange={(p) => go(p - 1)}
+          onPageSizeChange={(sz) => {
+            setPageSize(sz);
+            go(0);
+          }}
+        />
       </section>
 
       <dialog ref={addRef} aria-label="手工补充通道">

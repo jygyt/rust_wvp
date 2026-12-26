@@ -2,7 +2,7 @@
 use crate::{App, Code, audit, auth, internal, zlm::Media};
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
 };
 use reqwest::Url;
@@ -525,7 +525,23 @@ impl StreamPool {
     }
 }
 
-pub async fn list_proxies(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+#[derive(Deserialize, Default)]
+pub struct StreamListQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+}
+
+pub async fn list_proxies(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(pq): Query<StreamListQuery>,
+) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
     let rows = wvp_storage::db::query(
@@ -534,32 +550,99 @@ pub async fn list_proxies(State(a): State<App>, h: HeaderMap) -> Result<Json<Val
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
+    let kw = pq
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let status_f = pq
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut cnt_total = 0usize;
+    let mut cnt_online = 0usize;
+    let mut cnt_pulling = 0usize;
+    let mut cnt_idle = 0usize;
+    let mut cnt_error = 0usize;
     let mut out = Vec::new();
     for r in rows {
         let ch: String = r.get("channel_id");
         if !(all_ch || allowed.contains(&ch)) {
             continue;
         }
+        let name: String = r.get("name");
+        let stream_id: String = r.get("stream_id");
         let raw_url: String = r.get("url");
+        let safe_url = redact_url(&raw_url);
+        let gb_code: String = r.get("gb_code");
+        let status: String = r.get("status");
+        cnt_total += 1;
+        match status.as_str() {
+            "online" => cnt_online += 1,
+            "pulling" | "reconnecting" => cnt_pulling += 1,
+            "idle" => cnt_idle += 1,
+            _ => cnt_error += 1,
+        }
+        if !kw.is_empty()
+            && !name.to_ascii_lowercase().contains(&kw)
+            && !stream_id.to_ascii_lowercase().contains(&kw)
+            && !safe_url.to_ascii_lowercase().contains(&kw)
+            && !gb_code.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
+        let status_ok = match status_f.as_str() {
+            "" | "all" => true,
+            "online" => status == "online",
+            "pulling" => status == "pulling" || status == "reconnecting",
+            "idle" => status == "idle",
+            "error" => status == "error" || status == "disabled",
+            other => status == other,
+        };
+        if !status_ok {
+            continue;
+        }
         out.push(json!({
             "id": r.get::<String, _>("id"),
             "channel_id": ch,
-            "name": r.get::<String, _>("name"),
-            "stream_id": r.get::<String, _>("stream_id"),
-            "url": redact_url(&raw_url),
+            "name": name,
+            "stream_id": stream_id,
+            "url": safe_url,
             "rtp_type": r.get::<i64, _>("rtp_type"),
             "enabled": r.get::<i64, _>("enabled") != 0,
             "on_demand": r.get::<i64, _>("on_demand") != 0,
             "enable_hls": r.get::<i64, _>("enable_hls") != 0,
             "enable_mp4": r.get::<i64, _>("enable_mp4") != 0,
-            "gb_code": r.get::<String, _>("gb_code"),
-            "status": r.get::<String, _>("status"),
+            "gb_code": gb_code,
+            "status": status,
             "retries": r.get::<i64, _>("retries"),
             "last_error": r.get::<String, _>("last_error"),
             "last_online": r.get::<Option<i64>, _>("last_online"),
             "created": r.get::<String, _>("created"),
             "updated": r.get::<String, _>("updated"),
         }));
+    }
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = out.len();
+        let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "total": cnt_total,
+                "online": cnt_online,
+                "pulling": cnt_pulling,
+                "idle": cnt_idle,
+                "error": cnt_error,
+            }
+        })));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -891,7 +974,11 @@ pub async fn delete_proxy(
     Ok(Code::NO_CONTENT)
 }
 
-pub async fn list_push(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+pub async fn list_push(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(pq): Query<StreamListQuery>,
+) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
     let rows = wvp_storage::db::query(
@@ -901,31 +988,96 @@ pub async fn list_push(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>
     .await
     .map_err(internal)?;
     let media = a.streams.resolve_media().await;
+    let kw = pq
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let status_f = pq
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut cnt_total = 0usize;
+    let mut cnt_online = 0usize;
+    let mut cnt_idle = 0usize;
+    let mut cnt_disabled = 0usize;
     let mut out = Vec::new();
     for r in rows {
         let ch: String = r.get("channel_id");
         if !(all_ch || allowed.contains(&ch)) {
             continue;
         }
+        let name: String = r.get("name");
+        let stream_name: String = r.get("stream_name");
         let stream_id: String = r.get("stream_id");
         let raw_key: String = r.get("publish_key");
+        let enabled = r.get::<i64, _>("enabled") != 0;
+        let online = r.get::<i64, _>("online") != 0;
+        let gb_code: String = r.get("gb_code");
+        cnt_total += 1;
+        if !enabled {
+            cnt_disabled += 1;
+        } else if online {
+            cnt_online += 1;
+        } else {
+            cnt_idle += 1;
+        }
+        if !kw.is_empty()
+            && !name.to_ascii_lowercase().contains(&kw)
+            && !stream_name.to_ascii_lowercase().contains(&kw)
+            && !stream_id.to_ascii_lowercase().contains(&kw)
+            && !gb_code.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
+        let status_ok = match status_f.as_str() {
+            "" | "all" => true,
+            "online" => enabled && online,
+            "idle" => enabled && !online,
+            "disabled" => !enabled,
+            _ => true,
+        };
+        if !status_ok {
+            continue;
+        }
         let (rtmp_tmpl, rtsp_tmpl) = push_urls(media.as_ref(), &stream_id, "<key>");
         out.push(json!({
             "id": r.get::<String, _>("id"),
             "channel_id": ch,
-            "name": r.get::<String, _>("name"),
-            "stream_name": r.get::<String, _>("stream_name"),
+            "name": name,
+            "stream_name": stream_name,
             "stream_id": stream_id,
             "key_preview": mask_key(&raw_key),
             "rtmp_url_template": rtmp_tmpl,
             "rtsp_url_template": rtsp_tmpl,
-            "enabled": r.get::<i64, _>("enabled") != 0,
-            "gb_code": r.get::<String, _>("gb_code"),
-            "online": r.get::<i64, _>("online") != 0,
+            "enabled": enabled,
+            "gb_code": gb_code,
+            "online": online,
             "last_publish": r.get::<Option<i64>, _>("last_publish"),
             "created": r.get::<String, _>("created"),
             "updated": r.get::<String, _>("updated"),
         }));
+    }
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = out.len();
+        let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "total": cnt_total,
+                "online": cnt_online,
+                "idle": cnt_idle,
+                "disabled": cnt_disabled,
+            }
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

@@ -642,6 +642,12 @@ pub struct RecordFilter {
     start: Option<i64>,
     #[serde(default)]
     end: Option<i64>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
 }
 
 pub async fn list_records(
@@ -657,27 +663,46 @@ pub async fn list_records(
     {
         return Err(Code::FORBIDDEN);
     }
-    let rows = wvp_storage::db::query(
-        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300",
-    )
-    .bind(q.channel_id.as_deref())
-    .bind(q.start)
-    .bind(q.end)
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
+    let paginated = q.page.is_some() || q.page_size.is_some();
+    let kw = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let sql = if paginated {
+        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC"
+    } else {
+        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300"
+    };
+    let rows = wvp_storage::db::query(sql)
+        .bind(q.channel_id.as_deref())
+        .bind(q.start)
+        .bind(q.end)
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
     let mut out = Vec::new();
     for r in rows {
         let ch: String = r.get("channel_id");
         if !(all_ch || allowed.contains(&ch)) {
             continue;
         }
+        let ch_name = r.get::<Option<String>, _>("channel_name").unwrap_or_default();
+        let file_name: String = r.get("file_name");
+        let stream_id: String = r.get("stream_id");
+        if !kw.is_empty()
+            && !file_name.to_ascii_lowercase().contains(&kw)
+            && !ch_name.to_ascii_lowercase().contains(&kw)
+            && !stream_id.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
         out.push(json!({
             "id": r.get::<String, _>("id"),
             "channel_id": ch,
-            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
-            "stream_id": r.get::<String, _>("stream_id"),
-            "file_name": r.get::<String, _>("file_name"),
+            "channel_name": ch_name,
+            "stream_id": stream_id,
+            "file_name": file_name,
             "file_size": r.get::<i64, _>("file_size"),
             "start_time": r.get::<i64, _>("start_time"),
             "duration": r.get::<i64, _>("duration"),
@@ -686,6 +711,20 @@ pub async fn list_records(
             "archive_status": r.get::<String, _>("archive_status"),
             "created": r.get::<String, _>("created"),
         }));
+    }
+    if paginated {
+        let total = out.len();
+        let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
+        let page = q.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

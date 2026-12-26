@@ -458,6 +458,12 @@ pub struct AlarmQuery {
     start: Option<i64>,
     #[serde(default)]
     end: Option<i64>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
 }
 
 pub async fn list_alarms(
@@ -467,17 +473,38 @@ pub async fn list_alarms(
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT al.id,al.device_id,d.name AS device_name,al.channel_id,c.name AS channel_name,al.channel_code,al.alarm_time,al.alarm_epoch,al.alarm_priority,al.alarm_method,al.alarm_type,al.description,al.longitude,al.latitude,al.status,al.confirmed_by,al.confirmed_at,al.snapshot_path,al.record_id,al.created FROM alarms al LEFT JOIN devices d ON d.id=al.device_id LEFT JOIN channels c ON c.channel_id=al.channel_id WHERE (?1 IS NULL OR al.status=?1) AND (?2 IS NULL OR al.device_id=?2) AND (?3 IS NULL OR al.alarm_priority=?3) AND (?4 IS NULL OR al.alarm_epoch>=?4) AND (?5 IS NULL OR al.alarm_epoch<=?5) ORDER BY al.alarm_epoch DESC, al.id DESC LIMIT 300",
-    )
-    .bind(q.status.as_deref().filter(|s| !s.is_empty()))
-    .bind(q.device_id.as_deref().filter(|s| !s.is_empty()))
-    .bind(q.priority.as_deref().filter(|s| !s.is_empty()))
-    .bind(q.start)
-    .bind(q.end)
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
+    let paginated = q.page.is_some() || q.page_size.is_some();
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let kw = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // When paginating, fetch all matching device/priority/time rows so status breakdown counts &
+    // total pagination count are 100% accurate instead of being truncated at 300.
+    let sql = if paginated {
+        "SELECT al.id,al.device_id,d.name AS device_name,al.channel_id,c.name AS channel_name,al.channel_code,al.alarm_time,al.alarm_epoch,al.alarm_priority,al.alarm_method,al.alarm_type,al.description,al.longitude,al.latitude,al.status,al.confirmed_by,al.confirmed_at,al.snapshot_path,al.record_id,al.created FROM alarms al LEFT JOIN devices d ON d.id=al.device_id LEFT JOIN channels c ON c.channel_id=al.channel_id WHERE (?1 IS NULL OR al.device_id=?1) AND (?2 IS NULL OR al.alarm_priority=?2) AND (?3 IS NULL OR al.alarm_epoch>=?3) AND (?4 IS NULL OR al.alarm_epoch<=?4) ORDER BY al.alarm_epoch DESC, al.id DESC"
+    } else {
+        "SELECT al.id,al.device_id,d.name AS device_name,al.channel_id,c.name AS channel_name,al.channel_code,al.alarm_time,al.alarm_epoch,al.alarm_priority,al.alarm_method,al.alarm_type,al.description,al.longitude,al.latitude,al.status,al.confirmed_by,al.confirmed_at,al.snapshot_path,al.record_id,al.created FROM alarms al LEFT JOIN devices d ON d.id=al.device_id LEFT JOIN channels c ON c.channel_id=al.channel_id WHERE (?1 IS NULL OR al.device_id=?1) AND (?2 IS NULL OR al.alarm_priority=?2) AND (?3 IS NULL OR al.alarm_epoch>=?3) AND (?4 IS NULL OR al.alarm_epoch<=?4) ORDER BY al.alarm_epoch DESC, al.id DESC LIMIT 300"
+    };
+    let rows = wvp_storage::db::query(sql)
+        .bind(q.device_id.as_deref().filter(|s| !s.is_empty()))
+        .bind(q.priority.as_deref().filter(|s| !s.is_empty()))
+        .bind(q.start)
+        .bind(q.end)
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
+
+    let mut cnt_all = 0usize;
+    let mut cnt_pending = 0usize;
+    let mut cnt_confirmed = 0usize;
+    let mut cnt_resolved = 0usize;
     let mut out = Vec::new();
     for r in rows {
         let ch: String = r.get("channel_id");
@@ -496,29 +523,77 @@ pub async fn list_alarms(
                 continue;
             }
         }
+        let dev_name = r.get::<Option<String>, _>("device_name").unwrap_or_default();
+        let ch_name = r.get::<Option<String>, _>("channel_name").unwrap_or_default();
+        let ch_code: String = r.get("channel_code");
+        let desc: String = r.get("description");
+        let alarm_type: String = r.get("alarm_type");
+        if !kw.is_empty()
+            && !dev.to_ascii_lowercase().contains(&kw)
+            && !dev_name.to_ascii_lowercase().contains(&kw)
+            && !ch_name.to_ascii_lowercase().contains(&kw)
+            && !ch_code.to_ascii_lowercase().contains(&kw)
+            && !desc.to_ascii_lowercase().contains(&kw)
+            && !alarm_type.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
+        let st: String = r.get("status");
+        cnt_all += 1;
+        match st.as_str() {
+            "pending" => cnt_pending += 1,
+            "confirmed" => cnt_confirmed += 1,
+            "resolved" => cnt_resolved += 1,
+            _ => {}
+        }
+        if let Some(sf) = status_filter
+            && st != sf
+        {
+            continue;
+        }
         let snap: String = r.get("snapshot_path");
         out.push(json!({
             "id": r.get::<String, _>("id"),
             "device_id": dev,
-            "device_name": r.get::<Option<String>, _>("device_name").unwrap_or_default(),
+            "device_name": dev_name,
             "channel_id": ch,
-            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
-            "channel_code": r.get::<String, _>("channel_code"),
+            "channel_name": ch_name,
+            "channel_code": ch_code,
             "alarm_time": r.get::<String, _>("alarm_time"),
             "alarm_epoch": r.get::<i64, _>("alarm_epoch"),
             "alarm_priority": r.get::<String, _>("alarm_priority"),
             "alarm_method": r.get::<String, _>("alarm_method"),
-            "alarm_type": r.get::<String, _>("alarm_type"),
-            "description": r.get::<String, _>("description"),
+            "alarm_type": alarm_type,
+            "description": desc,
             "longitude": r.get::<Option<f64>, _>("longitude"),
             "latitude": r.get::<Option<f64>, _>("latitude"),
-            "status": r.get::<String, _>("status"),
+            "status": st,
             "confirmed_by": r.get::<String, _>("confirmed_by"),
             "confirmed_at": r.get::<Option<i64>, _>("confirmed_at"),
             "has_snapshot": !snap.is_empty(),
             "record_id": r.get::<String, _>("record_id"),
             "created": r.get::<String, _>("created"),
         }));
+    }
+    if paginated {
+        let total = out.len();
+        let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
+        let page = q.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "all": cnt_all,
+                "pending": cnt_pending,
+                "confirmed": cnt_confirmed,
+                "resolved": cnt_resolved,
+            }
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

@@ -17,7 +17,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 import { confirmAction } from "@/components/ui/confirm-dialog";
@@ -132,6 +137,8 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
   const [q, setQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [zoneFilter, setZoneFilter] = useState("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [updated, setUpdated] = useState("");
@@ -219,6 +226,11 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
       return true;
     });
   }, [nodes, q, statusFilter, zoneFilter]);
+
+  const pagedNodes = useMemo(() => {
+    if (!filtered) return null;
+    return filtered.slice((page - 1) * pageSize, page * pageSize);
+  }, [filtered, page, pageSize]);
 
   function openNew() {
     setEditing(null);
@@ -512,7 +524,10 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
           <Input
             aria-label="搜索媒体节点"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
             placeholder="搜索节点名称、ID、管理地址或 RTP IP"
           />
         </div>
@@ -530,7 +545,10 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
               key={k}
               type="button"
               aria-pressed={statusFilter === k}
-              onClick={() => setStatusFilter(k)}
+              onClick={() => {
+                setStatusFilter(k);
+                setPage(1);
+              }}
             >
               {label}
             </button>
@@ -540,7 +558,10 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
           aria-label="按网络域筛选"
           className="policy text-xs"
           value={zoneFilter}
-          onChange={(e) => setZoneFilter(e.target.value)}
+          onChange={(e) => {
+            setZoneFilter(e.target.value);
+            setPage(1);
+          }}
         >
           <option value="all">全部网络域</option>
           <option value="lan">内网 LAN</option>
@@ -592,10 +613,10 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             </tr>
           </thead>
           <tbody>
-            {!filtered ? (
+            {!pagedNodes ? (
               <TableSkeleton cols={7} rows={3} />
             ) : (
-              filtered.map((n) => {
+              pagedNodes.map((n) => {
                   const st = statusMeta[n.status] ?? statusMeta.unknown;
                   return (
                     <tr key={n.id}>
@@ -735,10 +756,24 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         )}
       </div>
 
-      <footer>
-        共 {filtered?.length ?? "—"} 台媒体节点
-        {updated ? ` · 上次更新 ${updated}` : ""}
-      </footer>
+      <PaginationBar
+        total={filtered?.length ?? null}
+        unit="台媒体节点"
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+        extra={
+          nodes && filtered && nodes.length !== filtered.length
+            ? `（全部 ${nodes.length} 台${updated ? ` · 上次更新 ${updated}` : ""}）`
+            : updated
+              ? `· 上次更新 ${updated}`
+              : undefined
+        }
+      />
 
       <dialog
         ref={dialog}

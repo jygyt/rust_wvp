@@ -632,7 +632,8 @@ export function OfflineMap({
       )}
 
       <footer>
-        在线定位设备 {positions.length} 台
+        已定位设备 {positions.length} 台（在线{" "}
+        {positions.filter((p) => p.status === "online").length} 台）
         {!positions.length && "（设备通过 SIP MobilePosition 上报后自动显示）"}
       </footer>
 

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { KeyRound, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { KeyRound, Plus, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, TableSkeleton } from "@/components/ui/primitives";
+import { Banner, PaginationBar, TableSkeleton } from "@/components/ui/primitives";
 import { confirmAction } from "@/components/ui/confirm-dialog";
 
 type CertInfo = {
@@ -82,6 +82,55 @@ export function SecurityPanel({
   const [subject, setSubject] = useState("");
   const [ttlDays, setTtlDays] = useState("365");
   const [sgccXml, setSgccXml] = useState(SAMPLE_SGCC_XML);
+
+  const [certPage, setCertPage] = useState(1);
+  const [devQ, setDevQ] = useState("");
+  const [devPage, setDevPage] = useState(1);
+  const [resQ, setResQ] = useState("");
+  const [resPage, setResPage] = useState(1);
+  const secPageSize = 20;
+
+  const pagedCerts = useMemo(
+    () =>
+      (st?.device_certs ?? []).slice(
+        (certPage - 1) * secPageSize,
+        certPage * secPageSize,
+      ),
+    [st, certPage],
+  );
+  const filteredSecDevices = useMemo(() => {
+    const kw = devQ.trim().toLowerCase();
+    if (!kw) return devices;
+    return devices.filter((d) =>
+      (d.name + d.id).toLowerCase().includes(kw),
+    );
+  }, [devices, devQ]);
+  const pagedSecDevices = useMemo(
+    () =>
+      filteredSecDevices.slice(
+        (devPage - 1) * secPageSize,
+        devPage * secPageSize,
+      ),
+    [filteredSecDevices, devPage],
+  );
+  const filteredResources = useMemo(() => {
+    const list = resources ?? [];
+    const kw = resQ.trim().toLowerCase();
+    if (!kw) return list;
+    return list.filter((r) =>
+      (r.res_code + r.res_name + r.parent_code + r.res_type)
+        .toLowerCase()
+        .includes(kw),
+    );
+  }, [resources, resQ]);
+  const pagedResources = useMemo(
+    () =>
+      filteredResources.slice(
+        (resPage - 1) * secPageSize,
+        resPage * secPageSize,
+      ),
+    [filteredResources, resPage],
+  );
 
   const load = useCallback(async () => {
     try {
@@ -386,7 +435,7 @@ export function SecurityPanel({
                 </td>
               </tr>
             ) : (
-              st.device_certs.map((c) => (
+              pagedCerts.map((c) => (
                 <tr key={c.id}>
                   <td className="mono">{c.device_id}</td>
                   <td className="mono">{c.serial}</td>
@@ -419,9 +468,34 @@ export function SecurityPanel({
           </tbody>
         </table>
       </div>
+      {st && st.device_certs.length > secPageSize && (
+        <PaginationBar
+          asFooter={false}
+          total={st.device_certs.length}
+          unit="张设备证书"
+          page={certPage}
+          pageSize={secPageSize}
+          onPageChange={setCertPage}
+        />
+      )}
 
-      <div className="border-t px-4 py-2 text-sm font-medium">
-        设备级 GB 35114 / 国网 B 接口开关 ({devices.length})
+      <div className="border-t px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium">
+          设备级 GB 35114 / 国网 B 接口开关 ({filteredSecDevices.length}
+          {devQ.trim() ? ` / ${devices.length}` : ""})
+        </span>
+        <div className="search-box">
+          <Search size={14} />
+          <Input
+            aria-label="搜索国密开关设备"
+            value={devQ}
+            onChange={(e) => {
+              setDevQ(e.target.value);
+              setDevPage(1);
+            }}
+            placeholder="搜索设备名称或编号"
+          />
+        </div>
       </div>
       <div className="scroll">
         <table>
@@ -434,14 +508,14 @@ export function SecurityPanel({
             </tr>
           </thead>
           <tbody>
-            {devices.length === 0 ? (
+            {pagedSecDevices.length === 0 ? (
               <tr>
                 <td colSpan={4} className="rec-empty-cell">
-                  暂无国标设备。
+                  {devQ.trim() ? "未找到匹配国标设备。" : "暂无国标设备。"}
                 </td>
               </tr>
             ) : (
-              devices.map((d) => (
+              pagedSecDevices.map((d) => (
                 <tr key={d.id}>
                   <td className="font-medium">{d.name}</td>
                   <td className="mono">{d.id}</td>
@@ -475,22 +549,47 @@ export function SecurityPanel({
           </tbody>
         </table>
       </div>
+      {filteredSecDevices.length > secPageSize && (
+        <PaginationBar
+          asFooter={false}
+          total={filteredSecDevices.length}
+          unit="台国标设备"
+          page={devPage}
+          pageSize={secPageSize}
+          onPageChange={setDevPage}
+        />
+      )}
 
       <div className="border-t px-4 py-3 flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm font-medium">
-            国网 B 接口资源同步 ({resources?.length ?? "—"})
+            国网 B 接口资源同步 ({resources ? filteredResources.length : "—"}
+            {resQ.trim() && resources ? ` / ${resources.length}` : ""})
           </span>
-          {canAdd && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy === "sgcc"}
-              onClick={() => void syncSgcc()}
-            >
-              解析并同步 XML
-            </Button>
-          )}
+          <div className="flex items-center gap-2 ml-auto">
+            <div className="search-box">
+              <Search size={14} />
+              <Input
+                aria-label="搜索国网 B 接口资源"
+                value={resQ}
+                onChange={(e) => {
+                  setResQ(e.target.value);
+                  setResPage(1);
+                }}
+                placeholder="搜索资源编码或名称"
+              />
+            </div>
+            {canAdd && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy === "sgcc"}
+                onClick={() => void syncSgcc()}
+              >
+                解析并同步 XML
+              </Button>
+            )}
+          </div>
         </div>
         <textarea
           aria-label="国网 B 接口资源 XML"
@@ -513,14 +612,14 @@ export function SecurityPanel({
           <tbody>
             {!resources ? (
               <TableSkeleton cols={5} rows={2} />
-            ) : resources.length === 0 ? (
+            ) : pagedResources.length === 0 ? (
               <tr>
                 <td colSpan={5} className="rec-empty-cell">
-                  暂无国网 B 接口资源记录。
+                  {resQ.trim() ? "未找到匹配的国网 B 接口资源。" : "暂无国网 B 接口资源记录。"}
                 </td>
               </tr>
             ) : (
-              resources.map((r) => (
+              pagedResources.map((r) => (
                 <tr key={r.id}>
                   <td className="mono">{r.res_code}</td>
                   <td>{r.res_name}</td>
@@ -537,6 +636,16 @@ export function SecurityPanel({
           </tbody>
         </table>
       </div>
+      {resources && filteredResources.length > 0 && (
+        <PaginationBar
+          asFooter={false}
+          total={filteredResources.length}
+          unit="条国网 B 接口资源"
+          page={resPage}
+          pageSize={secPageSize}
+          onPageChange={setResPage}
+        />
+      )}
 
       <dialog ref={issueRef} aria-labelledby="gm-issue-title">
         <form onSubmit={(e) => void issueCert(e)}>

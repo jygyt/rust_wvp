@@ -15,7 +15,7 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, EmptyState } from "@/components/ui/primitives";
+import { Banner, EmptyState, PaginationBar } from "@/components/ui/primitives";
 
 type DeviceItem = { id: string; name: string };
 type RoleRow = {
@@ -93,6 +93,15 @@ export function AccessControl({
 }) {
   const [roles, setRoles] = useState<RoleRow[]>();
   const [users, setUsers] = useState<UserRow[]>();
+  const [userTotal, setUserTotal] = useState<number | null>(null);
+  const [userCounts, setUserCounts] = useState<{
+    total: number;
+    active: number;
+    disabled: number;
+  } | null>(null);
+  const [userPage, setUserPage] = useState(1);
+  const [userPageSize, setUserPageSize] = useState(25);
+  const [userStatus, setUserStatus] = useState<"all" | "active" | "disabled">("all");
   const [allChannels, setAllChannels] = useState<Channel[]>(channels);
   const [selected, setSelected] = useState("administrator");
   const [creatingRole, setCreatingRole] = useState(false);
@@ -102,6 +111,7 @@ export function AccessControl({
   const [draftScopes, setDraftScopes] = useState<string[]>(["*"]);
   const [scopeFilter, setScopeFilter] = useState("");
   const [userFilter, setUserFilter] = useState("");
+  const userReqSeq = useRef(0);
 
   const [busy, setBusy] = useState(false);
   const [savingRole, setSavingRole] = useState(false);
@@ -122,19 +132,50 @@ export function AccessControl({
     if (channels.length) setAllChannels(channels);
   }, [channels]);
 
+  async function loadUsersPage(
+    p = userPage,
+    ps = userPageSize,
+    kw = userFilter,
+    st = userStatus,
+  ) {
+    const seq = ++userReqSeq.current;
+    const qs = new URLSearchParams({
+      page: String(p),
+      page_size: String(ps),
+    });
+    if (kw.trim()) qs.set("q", kw.trim());
+    if (st !== "all") qs.set("status", st);
+    const res = await request<
+      | UserRow[]
+      | {
+          items: UserRow[];
+          total: number;
+          counts?: { total: number; active: number; disabled: number };
+        }
+    >("users?" + qs.toString());
+    if (seq !== userReqSeq.current) return;
+    if (Array.isArray(res)) {
+      setUsers(res);
+      setUserTotal(res.length);
+    } else {
+      setUsers(res.items);
+      setUserTotal(res.total);
+      if (res.counts) setUserCounts(res.counts);
+    }
+  }
+
   async function load(keepSelection = true) {
     setBusy(true);
     setError("");
     try {
-      const [r, u, ch] = await Promise.all([
+      const [r, ch] = await Promise.all([
         request<RoleRow[]>("roles"),
-        request<UserRow[]>("users"),
         channels.length
           ? Promise.resolve(channels)
           : request<Channel[]>("channels").catch(() => []),
       ]);
+      await loadUsersPage();
       setRoles(r);
-      setUsers(u);
       setAllChannels(ch);
       setStamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       if (!keepSelection || (!creatingRole && !r.some((x) => x.name === selected))) {
@@ -173,6 +214,13 @@ export function AccessControl({
   useEffect(() => {
     void load(false);
   }, []);
+
+  useEffect(() => {
+    void loadUsersPage(userPage, userPageSize, userFilter, userStatus).catch(
+      (e) => setError((e as Error).message),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userPage, userPageSize, userFilter, userStatus]);
 
   const activeRole = creatingRole
     ? null
@@ -254,12 +302,9 @@ export function AccessControl({
           ? `角色「${name}」已保存，已同步更新 ${affectedUsers.length} 个关联账户权限。`
           : `角色「${name}」已保存。`,
       );
-      const [r, u] = await Promise.all([
-        request<RoleRow[]>("roles"),
-        request<UserRow[]>("users"),
-      ]);
+      const r = await request<RoleRow[]>("roles");
       setRoles(r);
-      setUsers(u);
+      await loadUsersPage();
       const saved = r.find((x) => x.name === name);
       if (saved) applyRole(saved);
     } catch (e) {
@@ -364,11 +409,7 @@ export function AccessControl({
     );
   });
 
-  const filteredUsers = users?.filter((u) =>
-    (u.username + u.roles.join(" "))
-      .toLowerCase()
-      .includes(userFilter.trim().toLowerCase()),
-  );
+  const filteredUsers = users;
 
   return (
     <div className="rbac-wrap">
@@ -386,7 +427,7 @@ export function AccessControl({
       <div className="panel rbac-panel">
         <aside aria-label="角色列表">
           <div className="rbac-side-head">
-            <span>角色列表</span>
+            <span>角色列表 ({roles?.length ?? "—"})</span>
             <Button size="sm" variant="outline" onClick={startNewRole}>
               <Plus />
               新建角色
@@ -694,9 +735,34 @@ export function AccessControl({
             <Input
               aria-label="搜索用户账户"
               value={userFilter}
-              onChange={(e) => setUserFilter(e.target.value)}
+              onChange={(e) => {
+                setUserFilter(e.target.value);
+                setUserPage(1);
+              }}
               placeholder="搜索账户名或角色"
             />
+          </div>
+          <div className="filter-chips" role="group" aria-label="账户状态">
+            {(
+              [
+                ["all", "全部", userCounts?.total],
+                ["active", "正常", userCounts?.active],
+                ["disabled", "已禁用", userCounts?.disabled],
+              ] as const
+            ).map(([k, label, cnt]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={userStatus === k}
+                onClick={() => {
+                  setUserStatus(k);
+                  setUserPage(1);
+                }}
+              >
+                {label}
+                {cnt !== undefined ? ` (${cnt})` : ""}
+              </button>
+            ))}
           </div>
           <span className="ml-auto text-xs text-muted-foreground">
             {stamp ? `${stamp} 更新` : ""}
@@ -804,13 +870,31 @@ export function AccessControl({
             title="未找到匹配账户"
             description="请调整搜索词或清空筛选查看全部系统账户。"
             action={
-              <Button size="sm" variant="outline" onClick={() => setUserFilter("")}>
-                清空搜索
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setUserFilter("");
+                  setUserStatus("all");
+                  setUserPage(1);
+                }}
+              >
+                清空筛选
               </Button>
             }
           />
         )}
-        <footer>共 {filteredUsers?.length ?? "—"} 个账户</footer>
+        <PaginationBar
+          total={userTotal}
+          unit="个账户"
+          page={userPage}
+          pageSize={userPageSize}
+          onPageChange={setUserPage}
+          onPageSizeChange={(sz) => {
+            setUserPageSize(sz);
+            setUserPage(1);
+          }}
+        />
       </div>
 
       <dialog

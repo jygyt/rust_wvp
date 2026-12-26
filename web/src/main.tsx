@@ -13,6 +13,7 @@ import {
   Banner,
   EmptyState,
   PageHeader,
+  PaginationBar,
   TableSkeleton,
 } from "@/components/ui/primitives";
 
@@ -557,6 +558,7 @@ function Devices({
       issues: number;
       all_total?: number;
       all_online?: number;
+      all_offline?: number;
       by_protocol?: {
         gb28181: number;
         gb28181_online: number;
@@ -709,6 +711,7 @@ function Devices({
           issues: number;
           all_total?: number;
           all_online?: number;
+          all_offline?: number;
           by_protocol?: {
             gb28181: number;
             gb28181_online: number;
@@ -1543,8 +1546,8 @@ function Devices({
                 canPlay={canPlay}
                 canAdd={canAdd}
                 canSip={canSip}
-                onDrillDevices={(filter) => {
-                  setDeviceProto("gb28181");
+                onDrillDevices={(filter, proto) => {
+                  setDeviceProto(proto ?? "gb28181");
                   setStatusFilter(filter);
                   setSelectedDeviceIdx(0);
                   view("devices");
@@ -1663,7 +1666,10 @@ function Devices({
                     setShareChannelId(channel.id);
                     setShareOpen(true);
                   }}
-                  reload={() => void load()}
+                  reload={() => {
+                    setChannelsRev((n) => n + 1);
+                    void load();
+                  }}
                 />
               </>
             ) : (
@@ -1778,14 +1784,14 @@ function Devices({
                       >
                         {(
                           [
-                            ["all", "全部"],
-                            ["issues", "异常"],
-                            ["online", "在线"],
-                            ["offline", "离线"],
-                            ["pending", "等待注册"],
-                            ["unconfigured", "未配置"],
+                            ["all", "全部", devCounts?.total],
+                            ["issues", "异常", devCounts?.issues],
+                            ["online", "在线", devCounts?.online],
+                            ["offline", "离线", devCounts?.offline],
+                            ["pending", "等待注册", devCounts?.pending],
+                            ["unconfigured", "未配置", devCounts?.unconfigured],
                           ] as const
-                        ).map(([key, label]) => (
+                        ).map(([key, label, cnt]) => (
                           <button
                             key={key}
                             type="button"
@@ -1796,6 +1802,7 @@ function Devices({
                             }}
                           >
                             {label}
+                            {cnt !== undefined ? ` (${cnt})` : ""}
                           </button>
                         ))}
                       </div>
@@ -2200,60 +2207,34 @@ function Devices({
                       />
                     )}
 
-                    <footer className="flex flex-wrap items-center gap-3">
-                      <span className="mono">
-                        共 {devPageTotal} 台设备
-                        {devCounts && devCounts.total !== devPageTotal
-                          ? `（全部 ${devCounts.total} 台）`
-                          : ""}
-                      </span>
-                      <span
-                        className="text-xs text-muted-foreground mono"
-                        title="通过 SSE 实时增量同步，断线重连自动执行一致性校验"
-                      >
-                        {sseState === "reconnecting"
-                          ? "增量连接重连中…"
-                          : sseState === "live"
-                            ? `实时增量 #${syncSeq}`
-                            : "连接增量通道…"}
-                      </span>
-                      <div className="flex items-center gap-2 ml-auto">
-                        <Select
-                          className="policy text-xs"
-                          aria-label="设备每页条数"
-                          value={String(devPageSize)}
-                          onChange={(e) => {
-                            setDevPageSize(Number(e.target.value) || 50);
-                            setDevPage(1);
-                          }}
-                        >
-                          <option value="25">25 条/页</option>
-                          <option value="50">50 条/页</option>
-                          <option value="100">100 条/页</option>
-                        </Select>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={devPage <= 1}
-                          onClick={() => setDevPage((p) => Math.max(1, p - 1))}
-                        >
-                          上一页
-                        </Button>
-                        <span className="mono text-xs">
-                          {devPage} / {devTotalPages}
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={devPage >= devTotalPages}
-                          onClick={() =>
-                            setDevPage((p) => Math.min(devTotalPages, p + 1))
-                          }
-                        >
-                          下一页
-                        </Button>
-                      </div>
-                    </footer>
+                    <PaginationBar
+                      total={devPageTotal}
+                      unit="台设备"
+                      page={devPage}
+                      pageSize={devPageSize}
+                      onPageChange={setDevPage}
+                      onPageSizeChange={(sz) => {
+                        setDevPageSize(sz);
+                        setDevPage(1);
+                      }}
+                      extra={
+                        <>
+                          {devCounts && devCounts.total !== devPageTotal
+                            ? `（全部 ${devCounts.total} 台）`
+                            : ""}
+                          <span
+                            className="ml-2"
+                            title="通过 SSE 实时增量同步，断线重连自动执行一致性校验"
+                          >
+                            {sseState === "reconnecting"
+                              ? "增量连接重连中…"
+                              : sseState === "live"
+                                ? `实时增量 #${syncSeq}`
+                                : "连接增量通道…"}
+                          </span>
+                        </>
+                      }
+                    />
                   </>
                 )}
               </div>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -13,7 +13,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 import { useVisibleInterval } from "@/lib/use-interval";
@@ -116,6 +121,15 @@ export function Alarms({
   onRefreshDevices: () => void;
 }) {
   const [rows, setRows] = useState<AlarmRow[] | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
+  const [counts, setCounts] = useState<{
+    all: number;
+    pending: number;
+    confirmed: number;
+    resolved: number;
+  } | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
   const [statusFilter, setStatusFilter] = useState("all");
   const [deviceFilter, setDeviceFilter] = useState("");
   const [q, setQ] = useState("");
@@ -126,19 +140,39 @@ export function Alarms({
   const [updated, setUpdated] = useState("");
   const [busy, setBusy] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
+  const reqSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
-      const qs = new URLSearchParams();
+      const qs = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+      });
       if (statusFilter !== "all") qs.set("status", statusFilter);
       if (deviceFilter) qs.set("device_id", deviceFilter);
-      const data = await alarmApi<AlarmRow[]>(
-        "alarms" + (qs.toString() ? "?" + qs.toString() : ""),
-      );
-      setRows(data);
+      if (q.trim()) qs.set("q", q.trim());
+      const data = await alarmApi<
+        | AlarmRow[]
+        | {
+            items: AlarmRow[];
+            total: number;
+            counts?: {
+              all: number;
+              pending: number;
+              confirmed: number;
+              resolved: number;
+            };
+          }
+      >("alarms?" + qs.toString());
+      if (seq !== reqSeq.current) return;
+      const items = Array.isArray(data) ? data : data.items;
+      setRows(items);
+      setTotal(Array.isArray(data) ? data.length : data.total);
+      if (!Array.isArray(data) && data.counts) setCounts(data.counts);
       setSelected((prev) => {
         const keep = new Set<string>();
-        const ids = new Set(data.map((r) => r.id));
+        const ids = new Set(items.map((r) => r.id));
         prev.forEach((id) => {
           if (ids.has(id)) keep.add(id);
         });
@@ -147,32 +181,16 @@ export function Alarms({
       setError("");
       setUpdated(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     } catch (e) {
-      setError((e as Error).message);
+      if (seq === reqSeq.current) setError((e as Error).message);
     }
-  }, [statusFilter, deviceFilter]);
+  }, [page, pageSize, statusFilter, deviceFilter, q]);
 
   useEffect(() => {
     void load();
   }, [load]);
   useVisibleInterval(() => void load(), 10000);
 
-  const filtered = useMemo(() => {
-    if (!rows) return null;
-    const kw = q.trim().toLowerCase();
-    if (!kw) return rows;
-    return rows.filter((r) =>
-      (
-        r.device_id +
-        r.device_name +
-        r.channel_code +
-        r.channel_name +
-        r.description +
-        r.alarm_type
-      )
-        .toLowerCase()
-        .includes(kw),
-    );
-  }, [rows, q]);
+  const filtered = rows;
 
   const allChecked =
     !!filtered?.length && filtered.every((r) => selected.has(r.id));
@@ -251,7 +269,10 @@ export function Alarms({
           <Input
             aria-label="搜索告警内容或设备"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
             placeholder="搜索设备、通道或告警描述"
           />
         </div>
@@ -259,7 +280,10 @@ export function Alarms({
           aria-label="按设备筛选"
           className="policy text-xs"
           value={deviceFilter}
-          onChange={(e) => setDeviceFilter(e.target.value)}
+          onChange={(e) => {
+            setDeviceFilter(e.target.value);
+            setPage(1);
+          }}
         >
           <option value="">全部设备</option>
           {devices.map((d) => (
@@ -272,19 +296,23 @@ export function Alarms({
         <div className="filter-chips" role="group" aria-label="处置状态">
           {(
             [
-              ["all", "全部"],
-              ["pending", "待处置"],
-              ["confirmed", "已确认"],
-              ["resolved", "已解决"],
+              ["all", "全部", counts?.all],
+              ["pending", "待处置", counts?.pending],
+              ["confirmed", "已确认", counts?.confirmed],
+              ["resolved", "已解决", counts?.resolved],
             ] as const
-          ).map(([k, label]) => (
+          ).map(([k, label, cnt]) => (
             <button
               key={k}
               type="button"
               aria-pressed={statusFilter === k}
-              onClick={() => setStatusFilter(k)}
+              onClick={() => {
+                setStatusFilter(k);
+                setPage(1);
+              }}
             >
               {label}
+              {cnt !== undefined ? ` (${cnt})` : ""}
             </button>
           ))}
         </div>
@@ -484,14 +512,18 @@ export function Alarms({
           <EmptyState
             compact
             icon={<ShieldCheck size={20} />}
-            title={rows?.length ? "未找到匹配告警" : "当前无告警记录"}
+            title={
+              q || statusFilter !== "all" || deviceFilter
+                ? "未找到匹配告警"
+                : "当前无告警记录"
+            }
             description={
-              rows?.length
+              q || statusFilter !== "all" || deviceFilter
                 ? "请调整搜索关键词、设备或处置状态筛选。"
                 : "选择在线国标设备后可点击「订阅该设备告警」开始接收事件。"
             }
             action={
-              rows?.length ? (
+              q || statusFilter !== "all" || deviceFilter ? (
                 <Button
                   size="sm"
                   variant="outline"
@@ -499,6 +531,7 @@ export function Alarms({
                     setQ("");
                     setStatusFilter("all");
                     setDeviceFilter("");
+                    setPage(1);
                   }}
                 >
                   清空筛选
@@ -509,10 +542,24 @@ export function Alarms({
         )}
       </div>
 
-      <footer>
-        <span>共 {filtered?.length ?? "—"} 条告警</span>
-        {updated && <span>上次更新 {updated}</span>}
-      </footer>
+      <PaginationBar
+        total={total}
+        unit="条告警"
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+        extra={
+          counts && total !== null && counts.all !== total
+            ? `（总计 ${counts.all} 条${updated ? ` · 上次更新 ${updated}` : ""}）`
+            : updated
+              ? `· 上次更新 ${updated}`
+              : undefined
+        }
+      />
 
       <dialog ref={dialog} aria-label="告警详情与联动">
         <div className="row">

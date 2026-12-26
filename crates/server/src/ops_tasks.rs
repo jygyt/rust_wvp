@@ -53,19 +53,31 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
 
     let ops_rows = if is_mgr {
         wvp_storage::db::query(
-            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks ORDER BY created DESC, id DESC LIMIT 100",
+            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks ORDER BY created DESC, id DESC LIMIT 500",
         )
         .fetch_all(&a.db)
         .await
         .map_err(internal)?
     } else {
         wvp_storage::db::query(
-            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks WHERE actor=? ORDER BY created DESC, id DESC LIMIT 100",
+            "SELECT id,kind,title,actor,status,total,succeeded,failed,detail_json,created,finished_at FROM ops_tasks WHERE actor=? ORDER BY created DESC, id DESC LIMIT 500",
         )
         .bind(&user)
         .fetch_all(&a.db)
         .await
         .map_err(internal)?
+    };
+    let ops_total_count: i64 = if is_mgr {
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM ops_tasks")
+            .fetch_one(&a.db)
+            .await
+            .unwrap_or(ops_rows.len() as i64)
+    } else {
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM ops_tasks WHERE actor=?")
+            .bind(&user)
+            .fetch_one(&a.db)
+            .await
+            .unwrap_or(ops_rows.len() as i64)
     };
     let ops_tasks: Vec<Value> = ops_rows
         .into_iter()
@@ -89,7 +101,7 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         .collect();
 
     let dl_rows = wvp_storage::db::query(
-        "SELECT d.id,d.channel_id,COALESCE(c.name,d.channel_id) AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC LIMIT 50",
+        "SELECT d.id,d.channel_id,COALESCE(c.name,d.channel_id) AS channel_name,d.start_time,d.end_time,d.speed,d.status,d.progress,d.file_size,d.created_by,d.error,d.created FROM download_tasks d LEFT JOIN channels c ON c.channel_id=d.channel_id ORDER BY d.created DESC, d.id DESC LIMIT 500",
     )
     .fetch_all(&a.db)
     .await
@@ -121,13 +133,21 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
 
     let s3_rows = if is_mgr {
         wvp_storage::db::query(
-            "SELECT j.record_id,j.object_key,j.status,j.attempts,j.last_error,j.updated,COALESCE(c.file_name,'') AS file_name FROM s3_upload_jobs j LEFT JOIN cloud_records c ON c.id=j.record_id ORDER BY j.updated DESC LIMIT 50",
+            "SELECT j.record_id,j.object_key,j.status,j.attempts,j.last_error,j.updated,COALESCE(c.file_name,'') AS file_name FROM s3_upload_jobs j LEFT JOIN cloud_records c ON c.id=j.record_id ORDER BY j.updated DESC LIMIT 500",
         )
         .fetch_all(&a.db)
         .await
         .unwrap_or_default()
     } else {
         Vec::new()
+    };
+    let s3_total_count: i64 = if is_mgr {
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM s3_upload_jobs")
+            .fetch_one(&a.db)
+            .await
+            .unwrap_or(s3_rows.len() as i64)
+    } else {
+        0
     };
     let s3_jobs: Vec<Value> = s3_rows
         .into_iter()
@@ -171,9 +191,9 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         "downloads": downloads,
         "s3_jobs": s3_jobs,
         "summary": {
-            "ops_count": ops_tasks.len(),
+            "ops_count": ops_total_count,
             "downloads_count": downloads.len(),
-            "s3_count": s3_jobs.len(),
+            "s3_count": s3_total_count,
             "running": running,
             "failed": failed,
         }

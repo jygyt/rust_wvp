@@ -9301,3 +9301,289 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     assert_eq!(vd_json["total"], 1);
     assert_eq!(vd_json["items"][0]["device_code"], "HK-DEV-2");
 }
+
+#[tokio::test]
+async fn production_audit_pagination_search_and_exact_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = init(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("audit_page.db").display()
+    ))
+    .await
+    .unwrap();
+    let setup = call(
+        &app,
+        "login",
+        "",
+        Some(json!({"password": "AdminPassword1234", "setup": true})),
+    )
+    .await;
+    assert_eq!(setup.status(), Code::NO_CONTENT);
+    let admin_cookie = cookie(&setup);
+
+    // 1. Seed 1 offline GB28181 device (with a channel marked ON in DB) + 1 online ONVIF channel
+    //    and 1 offline ONVIF device to verify overview channel online accuracy & cross-protocol issues.
+    wvp_storage::db::query(
+        "INSERT INTO devices(id,name,source_type) VALUES('34020000001320000051','离线国标主机','gb28181')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES('ch-gb-off','34020000001320000051','34020000001310000051','前台通道','34020000001320000051','','','gb28181','ON',0)",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO devices(id,name,source_type) VALUES('82000000001320000052','海康ONVIF球机','onvif')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO onvif_devices(id,name,xaddr,manufacturer,model,gb_device_id,status) VALUES('onv-on','海康ONVIF球机','http://192.0.2.52/onvif/device_service','HIKVISION','DS-2CD','82000000001320000052','online')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO onvif_devices(id,name,xaddr,manufacturer,model,gb_device_id,status) VALUES('onv-off','离线ONVIF枪机','http://192.0.2.53/onvif/device_service','HIKVISION','DS-2CD','82000000001320000053','offline')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,source_type,status,revision) VALUES('ch-onv-on','82000000001320000052','82000000001310000052','海康主码流','82000000001320000052','340200','grp-a','onvif','ON',0)",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    // Overview: GB28181 parent is NOT SIP-online -> its 'ON' channel MUST count as offline, NOT online!
+    let ov_res = call(&app, "overview", &admin_cookie, None).await;
+    assert_eq!(ov_res.status(), Code::OK);
+    let ov: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ov_res.into_body(), 32768).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ov["channels"]["total"], 2);
+    assert_eq!(ov["channels"]["online"], 1);
+    assert_eq!(ov["channels"]["offline"], 1);
+    assert_eq!(ov["devices"]["all_total"], 3);
+    assert_eq!(ov["devices"]["all_online"], 1);
+    assert_eq!(ov["devices"]["all_offline"], 1);
+    let issues = ov["devices"]["issues"].as_array().unwrap();
+    assert!(
+        issues.iter().any(|it| it["protocol"] == "onvif" && it["name"] == "离线ONVIF枪机"),
+        "expected offline ONVIF device in overview issues: {issues:?}"
+    );
+
+    // 2. Channels: device_name populated, q matches device_name, civil_code=unassigned works!
+    let ch_unassigned = call(
+        &app,
+        "channels?civil_code=unassigned&page=1&page_size=10",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(ch_unassigned.status(), Code::OK);
+    let ch_u: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_unassigned.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ch_u["total"], 1);
+    assert_eq!(ch_u["items"][0]["id"], "ch-gb-off");
+    assert_eq!(ch_u["items"][0]["device_name"], "离线国标主机");
+
+    let ch_by_devname = call(
+        &app,
+        "channels?q=%E6%B5%B7%E5%BA%B7ONVIF&page=1&page_size=10",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(ch_by_devname.status(), Code::OK);
+    let ch_d: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_by_devname.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ch_d["total"], 1);
+    assert_eq!(ch_d["items"][0]["device_name"], "海康ONVIF球机");
+
+    // 3. Audit logs: server-side pagination + keyword search + accurate total
+    for i in 1..=5 {
+        crate::audit::record(
+            &app.db,
+            "admin",
+            "channel.gb.update",
+            &format!("ch-target-{i}"),
+            &format!("batch_marker_{i}"),
+        )
+        .await;
+    }
+    let au_res = call(
+        &app,
+        "audit-logs?page=2&page_size=2&q=batch_marker_",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(au_res.status(), Code::OK);
+    let au: Value = serde_json::from_slice(
+        &axum::body::to_bytes(au_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(au["total"], 5);
+    assert_eq!(au["page"], 2);
+    assert_eq!(au["items"].as_array().unwrap().len(), 2);
+
+    // 4. Alarms: server-side pagination + q + per-status counts
+    for (idx, st) in [(1, "pending"), (2, "pending"), (3, "confirmed"), (4, "resolved")] {
+        wvp_storage::db::query(
+            "INSERT INTO alarms(id,device_id,channel_id,channel_code,alarm_time,alarm_epoch,alarm_priority,alarm_method,alarm_type,description,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(format!("alm-pg-{idx}"))
+        .bind("34020000001320000051")
+        .bind("ch-gb-off")
+        .bind("34020000001310000051")
+        .bind(format!("2026-12-26T10:00:0{idx}"))
+        .bind(1_798_279_200 + idx)
+        .bind("1")
+        .bind("2")
+        .bind("1")
+        .bind(format!("perimeter_alert_{idx}"))
+        .bind(st)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    let al_res = call(
+        &app,
+        "alarms?page=1&page_size=1&status=pending&q=perimeter_alert",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(al_res.status(), Code::OK);
+    let al: Value = serde_json::from_slice(
+        &axum::body::to_bytes(al_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(al["total"], 2);
+    assert_eq!(al["items"].as_array().unwrap().len(), 1);
+    assert_eq!(al["counts"]["all"], 4);
+    assert_eq!(al["counts"]["pending"], 2);
+    assert_eq!(al["counts"]["confirmed"], 1);
+    assert_eq!(al["counts"]["resolved"], 1);
+
+    // 5. Cloud records & downloads server-side pagination
+    for idx in 1..=3 {
+        wvp_storage::db::query(
+            "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,?, 'local')",
+        )
+        .bind(format!("crec-{idx}"))
+        .bind("ch-onv-on")
+        .bind("wvp_test_rec")
+        .bind(format!("clip_{idx}.mp4"))
+        .bind(format!("/tmp/clip_{idx}.mp4"))
+        .bind(1024 * idx)
+        .bind(1_798_279_000 + idx * 60)
+        .bind(60)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        wvp_storage::db::query(
+            "INSERT INTO download_tasks(id,device_id,channel_id,stream_id,ssrc,start_time,end_time,speed,status,progress,file_size,created_by,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(format!("dl-{idx}"))
+        .bind("82000000001320000052")
+        .bind("ch-onv-on")
+        .bind(format!("wvp_dl_{idx}"))
+        .bind(format!("010000000{idx}"))
+        .bind("2026-12-26T00:00:00")
+        .bind("2026-12-26T01:00:00")
+        .bind(4)
+        .bind(if idx == 1 { "completed" } else { "failed" })
+        .bind(100)
+        .bind(2048)
+        .bind("admin")
+        .bind("")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    let cr_res = call(
+        &app,
+        "cloud-records?channel_id=ch-onv-on&q=clip_&page=1&page_size=2",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(cr_res.status(), Code::OK);
+    let cr: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cr_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cr["total"], 3);
+    assert_eq!(cr["items"].as_array().unwrap().len(), 2);
+
+    let dl_res = call(
+        &app,
+        "downloads?status=failed&page=1&page_size=1",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(dl_res.status(), Code::OK);
+    let dl: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dl_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dl["total"], 2);
+    assert_eq!(dl["items"].as_array().unwrap().len(), 1);
+
+    // 6. Streams, Cascade platforms, and Users pagination + counts
+    let pr_res = call(&app, "streams/proxies?page=1&page_size=10", &admin_cookie, None).await;
+    assert_eq!(pr_res.status(), Code::OK);
+    let pr: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pr_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pr["total"], 0);
+    assert_eq!(pr["counts"]["total"], 0);
+
+    let ps_res = call(&app, "streams/push?page=1&page_size=10", &admin_cookie, None).await;
+    assert_eq!(ps_res.status(), Code::OK);
+    let ps: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ps_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ps["total"], 0);
+    assert_eq!(ps["counts"]["total"], 0);
+
+    let ca_res = call(
+        &app,
+        "cascade/platforms?page=1&page_size=10",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(ca_res.status(), Code::OK);
+    let ca: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ca_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ca["total"], 0);
+    assert_eq!(ca["counts"]["total"], 0);
+
+    let us_res = call(&app, "users?page=1&page_size=10&q=admin", &admin_cookie, None).await;
+    assert_eq!(us_res.status(), Code::OK);
+    let us: Value = serde_json::from_slice(
+        &axum::body::to_bytes(us_res.into_body(), 16384).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(us["total"], 1);
+    assert_eq!(us["counts"]["active"], 1);
+    assert_eq!(us["items"][0]["username"], "admin");
+}

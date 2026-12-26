@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
   Link2,
   RefreshCw,
+  Search,
   ShieldOff,
   X,
 } from "lucide-react";
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import { EmptyState, PaginationBar, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 type ShareRow = {
@@ -93,6 +94,39 @@ export function ShareDialog({
   const [revoking, setRevoking] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [shareQ, setShareQ] = useState("");
+  const [shareFilter, setShareFilter] = useState<"all" | "active" | "inactive">("all");
+  const [sharePage, setSharePage] = useState(1);
+  const sharePageSize = 20;
+
+  const shareStats = useMemo(() => {
+    const list = rows ?? [];
+    const active = list.filter((r) => !r.revoked && !r.expired).length;
+    return { total: list.length, active, inactive: list.length - active };
+  }, [rows]);
+
+  const filteredShares = useMemo(() => {
+    if (!rows) return null;
+    const kw = shareQ.trim().toLowerCase();
+    return rows.filter((r) => {
+      const isAct = !r.revoked && !r.expired;
+      if (shareFilter === "active" && !isAct) return false;
+      if (shareFilter === "inactive" && isAct) return false;
+      if (!kw) return true;
+      return (r.channel_name + r.channel_id + r.label + r.created_by)
+        .toLowerCase()
+        .includes(kw);
+    });
+  }, [rows, shareQ, shareFilter]);
+
+  const pagedShares = useMemo(
+    () =>
+      filteredShares?.slice(
+        (sharePage - 1) * sharePageSize,
+        sharePage * sharePageSize,
+      ) ?? null,
+    [filteredShares, sharePage],
+  );
 
   useEffect(() => {
     setAllChannels(channels);
@@ -303,6 +337,42 @@ export function ShareDialog({
         </p>
       )}
 
+      <div className="flex flex-wrap items-center gap-2 mt-3">
+        <div className="search-box flex-1">
+          <Search size={14} />
+          <Input
+            aria-label="搜索分享链接"
+            value={shareQ}
+            onChange={(e) => {
+              setShareQ(e.target.value);
+              setSharePage(1);
+            }}
+            placeholder="搜索通道、备注或创建人…"
+          />
+        </div>
+        <div className="filter-chips" role="group" aria-label="分享状态">
+          {(
+            [
+              ["all", "全部", shareStats.total],
+              ["active", "有效", shareStats.active],
+              ["inactive", "已失效", shareStats.inactive],
+            ] as const
+          ).map(([k, lbl, cnt]) => (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={shareFilter === k}
+              onClick={() => {
+                setShareFilter(k);
+                setSharePage(1);
+              }}
+            >
+              {lbl} ({cnt})
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="scroll sessions-table">
         <table>
           <thead>
@@ -317,10 +387,10 @@ export function ShareDialog({
             </tr>
           </thead>
           <tbody>
-            {!rows ? (
+            {!pagedShares ? (
               <TableSkeleton cols={7} rows={2} />
             ) : (
-              rows.map((row) => {
+              pagedShares.map((row) => {
                 const active = !row.revoked && !row.expired;
                 return (
                   <tr key={row.id}>
@@ -364,15 +434,31 @@ export function ShareDialog({
             )}
           </tbody>
         </table>
-        {rows && rows.length === 0 && (
+        {filteredShares && filteredShares.length === 0 && (
           <EmptyState
             compact
             icon={<Link2 size={18} />}
-            title="当前没有分享链接"
-            description="在上方选择通道并设定有效期即可生成临时播放地址。"
+            title={
+              rows?.length ? "未找到匹配的分享链接" : "当前没有分享链接"
+            }
+            description={
+              rows?.length
+                ? "请调整搜索关键词或状态筛选。"
+                : "在上方选择通道并设定有效期即可生成临时播放地址。"
+            }
           />
         )}
       </div>
+      {filteredShares && filteredShares.length > sharePageSize && (
+        <PaginationBar
+          asFooter={false}
+          total={filteredShares.length}
+          unit="条分享链接"
+          page={sharePage}
+          pageSize={sharePageSize}
+          onPageChange={setSharePage}
+        />
+      )}
     </dialog>
   );
 }

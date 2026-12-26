@@ -19,7 +19,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -131,6 +136,23 @@ export function Streams({
   const [mode, setMode] = useState<"proxy" | "push">("proxy");
   const [proxies, setProxies] = useState<ProxyRow[] | null>(null);
   const [pushes, setPushes] = useState<PushRow[] | null>(null);
+  const [proxyTotal, setProxyTotal] = useState<number | null>(null);
+  const [pushTotal, setPushTotal] = useState<number | null>(null);
+  const [proxyCounts, setProxyCounts] = useState<{
+    total: number;
+    online: number;
+    pulling: number;
+    idle: number;
+    error: number;
+  } | null>(null);
+  const [pushCounts, setPushCounts] = useState<{
+    total: number;
+    online: number;
+    idle: number;
+    disabled: number;
+  } | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const [error, setError] = useState("");
@@ -138,6 +160,7 @@ export function Streams({
   const [updated, setUpdated] = useState("");
   const [busy, setBusy] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
+  const reqSeq = useRef(0);
 
   // Proxy create/edit modal state
   const proxyDialog = useRef<HTMLDialogElement>(null);
@@ -167,19 +190,75 @@ export function Streams({
   const [secretErr, setSecretErr] = useState("");
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
+      const pxQs = new URLSearchParams({
+        page: String(mode === "proxy" ? page : 1),
+        page_size: String(pageSize),
+      });
+      const psQs = new URLSearchParams({
+        page: String(mode === "push" ? page : 1),
+        page_size: String(pageSize),
+      });
+      if (mode === "proxy") {
+        if (q.trim()) pxQs.set("q", q.trim());
+        if (filter !== "all") pxQs.set("status", filter);
+      } else {
+        if (q.trim()) psQs.set("q", q.trim());
+        if (filter !== "all") psQs.set("status", filter);
+      }
       const [px, ps] = await Promise.all([
-        streamApi<ProxyRow[]>("streams/proxies"),
-        streamApi<PushRow[]>("streams/push"),
+        streamApi<
+          | ProxyRow[]
+          | {
+              items: ProxyRow[];
+              total: number;
+              counts?: {
+                total: number;
+                online: number;
+                pulling: number;
+                idle: number;
+                error: number;
+              };
+            }
+        >("streams/proxies?" + pxQs.toString()),
+        streamApi<
+          | PushRow[]
+          | {
+              items: PushRow[];
+              total: number;
+              counts?: {
+                total: number;
+                online: number;
+                idle: number;
+                disabled: number;
+              };
+            }
+        >("streams/push?" + psQs.toString()),
       ]);
-      setProxies(px);
-      setPushes(ps);
+      if (seq !== reqSeq.current) return;
+      if (Array.isArray(px)) {
+        setProxies(px);
+        setProxyTotal(px.length);
+      } else {
+        setProxies(px.items);
+        setProxyTotal(px.total);
+        if (px.counts) setProxyCounts(px.counts);
+      }
+      if (Array.isArray(ps)) {
+        setPushes(ps);
+        setPushTotal(ps.length);
+      } else {
+        setPushes(ps.items);
+        setPushTotal(ps.total);
+        if (ps.counts) setPushCounts(ps.counts);
+      }
       setError("");
       setUpdated(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     } catch (e) {
-      setError((e as Error).message);
+      if (seq === reqSeq.current) setError((e as Error).message);
     }
-  }, []);
+  }, [mode, page, pageSize, q, filter]);
 
   useEffect(() => {
     void load();
@@ -191,37 +270,8 @@ export function Streams({
     [channels],
   );
 
-  const filteredProxies = useMemo(() => {
-    if (!proxies) return null;
-    const kw = q.trim().toLowerCase();
-    return proxies.filter((row) => {
-      const hit = (row.name + row.stream_id + row.url + row.gb_code)
-        .toLowerCase()
-        .includes(kw);
-      if (!hit) return false;
-      if (filter === "all") return true;
-      if (filter === "online") return row.status === "online";
-      if (filter === "pulling")
-        return row.status === "pulling" || row.status === "reconnecting";
-      if (filter === "idle") return row.status === "idle";
-      return row.status === "error" || row.status === "disabled";
-    });
-  }, [proxies, q, filter]);
-
-  const filteredPushes = useMemo(() => {
-    if (!pushes) return null;
-    const kw = q.trim().toLowerCase();
-    return pushes.filter((row) => {
-      const hit = (row.name + row.stream_id + row.stream_name + row.gb_code)
-        .toLowerCase()
-        .includes(kw);
-      if (!hit) return false;
-      if (filter === "all") return true;
-      if (filter === "online") return row.online;
-      if (filter === "idle") return !row.online && row.enabled;
-      return !row.enabled;
-    });
-  }, [pushes, q, filter]);
+  const filteredProxies = proxies;
+  const filteredPushes = pushes;
 
   async function copyText(id: string, value: string) {
     try {
@@ -495,9 +545,10 @@ export function Streams({
             onClick={() => {
               setMode("proxy");
               setFilter("all");
+              setPage(1);
             }}
           >
-            <Video size={14} /> 拉流代理 ({proxies?.length ?? "—"})
+            <Video size={14} /> 拉流代理 ({proxyCounts?.total ?? proxyTotal ?? "—"})
           </button>
           <button
             type="button"
@@ -505,9 +556,10 @@ export function Streams({
             onClick={() => {
               setMode("push");
               setFilter("all");
+              setPage(1);
             }}
           >
-            <Radio size={14} /> 推流通道 ({pushes?.length ?? "—"})
+            <Radio size={14} /> 推流通道 ({pushCounts?.total ?? pushTotal ?? "—"})
           </button>
         </div>
 
@@ -516,7 +568,10 @@ export function Streams({
           <Input
             aria-label="搜索流名称、地址或国标编码"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
             placeholder="搜索名称、流标识、源地址或国标编码"
           />
         </div>
@@ -524,26 +579,30 @@ export function Streams({
         <div className="filter-chips" role="group" aria-label="状态筛选">
           {(mode === "proxy"
             ? ([
-                ["all", "全部"],
-                ["online", "在线"],
-                ["pulling", "拉流/重连"],
-                ["idle", "空闲"],
-                ["error", "异常/禁用"],
+                ["all", "全部", proxyCounts?.total],
+                ["online", "在线", proxyCounts?.online],
+                ["pulling", "拉流/重连", proxyCounts?.pulling],
+                ["idle", "空闲", proxyCounts?.idle],
+                ["error", "异常/禁用", proxyCounts?.error],
               ] as const)
             : ([
-                ["all", "全部"],
-                ["online", "推流中"],
-                ["idle", "等待推流"],
-                ["disabled", "已禁用"],
+                ["all", "全部", pushCounts?.total],
+                ["online", "推流中", pushCounts?.online],
+                ["idle", "等待推流", pushCounts?.idle],
+                ["disabled", "已禁用", pushCounts?.disabled],
               ] as const)
-          ).map(([k, label]) => (
+          ).map(([k, label, cnt]) => (
             <button
               key={k}
               type="button"
               aria-pressed={filter === k}
-              onClick={() => setFilter(k)}
+              onClick={() => {
+                setFilter(k);
+                setPage(1);
+              }}
             >
               {label}
+              {cnt !== undefined ? ` (${cnt})` : ""}
             </button>
           ))}
         </div>
@@ -717,20 +776,23 @@ export function Streams({
             <EmptyState
               compact
               icon={<Video size={20} />}
-              title={proxies?.length ? "未找到匹配的拉流代理" : "暂无拉流代理配置"}
+              title={
+                q || filter !== "all" ? "未找到匹配的拉流代理" : "暂无拉流代理配置"
+              }
               description={
-                proxies?.length
+                q || filter !== "all"
                   ? "请调整搜索关键词或状态筛选。"
                   : "配置 RTSP/RTMP 源地址后可支持按需拉流、断源重连并映射到统一通道。"
               }
               action={
-                proxies?.length ? (
+                q || filter !== "all" ? (
                   <Button
                     size="sm"
                     variant="outline"
                     onClick={() => {
                       setQ("");
                       setFilter("all");
+                      setPage(1);
                     }}
                   >
                     清空筛选
@@ -875,20 +937,23 @@ export function Streams({
             <EmptyState
               compact
               icon={<Radio size={20} />}
-              title={pushes?.length ? "未找到匹配的推流通道" : "暂无推流通道配置"}
+              title={
+                q || filter !== "all" ? "未找到匹配的推流通道" : "暂无推流通道配置"
+              }
               description={
-                pushes?.length
+                q || filter !== "all"
                   ? "请调整搜索关键词或状态筛选。"
                   : "创建推流通道以分配独立鉴权密钥并绑定国标编码。"
               }
               action={
-                pushes?.length ? (
+                q || filter !== "all" ? (
                   <Button
                     size="sm"
                     variant="outline"
                     onClick={() => {
                       setQ("");
                       setFilter("all");
+                      setPage(1);
                     }}
                   >
                     清空筛选
@@ -904,12 +969,18 @@ export function Streams({
         </div>
       )}
 
-      <footer>
-        {mode === "proxy"
-          ? `共 ${filteredProxies?.length ?? "—"} 路拉流代理`
-          : `共 ${filteredPushes?.length ?? "—"} 路推流通道`}
-        {updated ? ` · 上次更新 ${updated}` : ""}
-      </footer>
+      <PaginationBar
+        total={mode === "proxy" ? proxyTotal : pushTotal}
+        unit={mode === "proxy" ? "路拉流代理" : "路推流通道"}
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+        extra={updated ? `· 上次更新 ${updated}` : undefined}
+      />
 
       <dialog ref={proxyDialog} aria-label="拉流代理配置">
         <form onSubmit={submitProxy}>

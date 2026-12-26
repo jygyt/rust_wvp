@@ -1015,6 +1015,28 @@ export function Live({
                 aria-label="搜索视频通道"
               />
             </label>
+            <div className="side-list-meta">
+              <span>
+                在线{" "}
+                {
+                  channels.filter((c) => {
+                    const isExt = [
+                      "proxy",
+                      "push",
+                      "jt808",
+                      "onvif",
+                      "vendor",
+                    ].includes(c.source_type ?? "");
+                    const d = sources.get(c.device);
+                    return (
+                      c.status === "ON" && (isExt || d?.status === "online")
+                    );
+                  }).length
+                }{" "}
+                / {channels.length}
+              </span>
+              {q.trim() && <span>匹配 {filtered.length} 路</span>}
+            </div>
             {!filtered.length && (
               <p>
                 {q
@@ -1033,11 +1055,13 @@ export function Live({
               ].includes(c.source_type ?? "");
               const offline =
                 (!isExternal && d?.status !== "online") || c.status === "OFF";
+              const devLabel =
+                c.device_name || d?.name || c.source_type || c.device;
               return (
                 <button
                   key={c.id}
                   type="button"
-                  title={c.code}
+                  title={`${c.name} · ${c.code}`}
                   aria-pressed={current?.channel.id === c.id}
                   disabled={offline}
                   onClick={() => play(focus, c)}
@@ -1046,7 +1070,7 @@ export function Live({
                   <span>
                     {c.name}
                     <small>
-                      {d?.name ?? c.source_type ?? c.device} ·{" "}
+                      {devLabel} ·{" "}
                       {offline
                         ? "离线"
                         : c.status === "ON"

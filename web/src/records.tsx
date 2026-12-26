@@ -15,6 +15,7 @@ import {
 import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { PaginationBar } from "@/components/ui/primitives";
 import { S3StorageSettings } from "./s3-storage";
 
 import { Select } from "@/components/ui/select";
@@ -203,9 +204,18 @@ export function Records({
 
   // Cloud records & plans state
   const [cloudItems, setCloudItems] = useState<CloudRecordRow[]>([]);
+  const [cloudTotal, setCloudTotal] = useState(0);
+  const [cloudPage, setCloudPage] = useState(1);
+  const [cloudPageSize, setCloudPageSize] = useState(25);
+  const [cloudQ, setCloudQ] = useState("");
   const [cloudActiveId, setCloudActiveId] = useState("");
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [plans, setPlans] = useState<RecordPlanRow[]>([]);
+  const [planQ, setPlanQ] = useState("");
+  const [planPage, setPlanPage] = useState(1);
+  const [planPageSize, setPlanPageSize] = useState(25);
+  const [segPage, setSegPage] = useState(1);
+  const [segPageSize, setSegPageSize] = useState(25);
   const [planEnabled, setPlanEnabled] = useState(false);
   const [planProfile, setPlanProfile] = useState<"main" | "sub">("main");
   const [planStart, setPlanStart] = useState("00:00");
@@ -233,6 +243,9 @@ export function Records({
   // Downloads state
   const [dlSpeed, setDlSpeed] = useState("4");
   const [downloads, setDownloads] = useState<DownloadTask[]>([]);
+  const [dlTotal, setDlTotal] = useState(0);
+  const [dlPage, setDlPage] = useState(1);
+  const [dlPageSize, setDlPageSize] = useState(25);
   const [dlBusy, setDlBusy] = useState(false);
 
   // Alarm jump anchor & multi-channel synchronized timeline state
@@ -304,24 +317,73 @@ export function Records({
     () => new Map(devices.map((d) => [d.id, d])),
     [devices],
   );
+  const isChOnline = useCallback(
+    (c: Channel) => {
+      const isExt = ["proxy", "push", "jt808", "onvif", "vendor"].includes(
+        c.source_type ?? "",
+      );
+      if (isExt) return c.status === "ON";
+      return devMap.get(c.device)?.status === "online" && c.status !== "OFF";
+    },
+    [devMap],
+  );
   const filteredChannels = channels.filter((c) =>
-    (c.name + c.code + (devMap.get(c.device)?.name ?? ""))
+    (c.name + c.code + (c.device_name ?? "") + (devMap.get(c.device)?.name ?? ""))
       .toLowerCase()
       .includes(q.trim().toLowerCase()),
   );
+  const onlineChannelCount = useMemo(
+    () => channels.filter((c) => isChOnline(c)).length,
+    [channels, isChOnline],
+  );
   const activeChannel = channels.find((c) => c.id === selectedId) ?? null;
+
+  const filteredPlans = useMemo(() => {
+    const kw = planQ.trim().toLowerCase();
+    if (!kw) return plans;
+    return plans.filter((p) =>
+      (p.channel_name + p.channel_id).toLowerCase().includes(kw),
+    );
+  }, [plans, planQ]);
+  const pagedPlans = useMemo(
+    () =>
+      filteredPlans.slice(
+        (planPage - 1) * planPageSize,
+        planPage * planPageSize,
+      ),
+    [filteredPlans, planPage, planPageSize],
+  );
+  const pagedDeviceItems = useMemo(() => {
+    if (!items) return null;
+    return items.slice((segPage - 1) * segPageSize, segPage * segPageSize);
+  }, [items, segPage, segPageSize]);
 
   const loadDownloads = useCallback(async () => {
     setDlBusy(true);
     try {
-      const r = await fetch("/api/v1/downloads");
-      if (r.ok) setDownloads((await r.json()) as DownloadTask[]);
+      const qs = new URLSearchParams({
+        page: String(dlPage),
+        page_size: String(dlPageSize),
+      });
+      const r = await fetch(`/api/v1/downloads?${qs.toString()}`);
+      if (r.ok) {
+        const data = (await r.json()) as
+          | DownloadTask[]
+          | { items: DownloadTask[]; total: number };
+        if (Array.isArray(data)) {
+          setDownloads(data);
+          setDlTotal(data.length);
+        } else {
+          setDownloads(data.items);
+          setDlTotal(data.total);
+        }
+      }
     } catch {
       /* ignore */
     } finally {
       setDlBusy(false);
     }
-  }, []);
+  }, [dlPage, dlPageSize]);
 
   const loadStorage = useCallback(async () => {
     try {
@@ -335,16 +397,22 @@ export function Records({
   const loadCloudRecords = useCallback(async () => {
     if (!selectedId) {
       setCloudItems([]);
+      setCloudTotal(0);
       return;
     }
     setQuerying(true);
     setError("");
     try {
-      const params = new URLSearchParams({ channel_id: selectedId });
+      const params = new URLSearchParams({
+        channel_id: selectedId,
+        page: String(cloudPage),
+        page_size: String(cloudPageSize),
+      });
       const s = parseInputEpoch(startTime);
       const e = parseInputEpoch(endTime);
       if (s > 0) params.set("start", String(s));
       if (e > 0) params.set("end", String(e));
+      if (cloudQ.trim()) params.set("q", cloudQ.trim());
       const r = await fetch(`/api/v1/cloud-records?${params.toString()}`);
       if (!r.ok) {
         if (r.status === 401) location.reload();
@@ -352,12 +420,17 @@ export function Records({
           r.status === 403 ? "无权限查看此通道云端录像" : "加载云端录像失败",
         );
       }
-      const list = (await r.json()) as CloudRecordRow[];
+      const raw = (await r.json()) as
+        | CloudRecordRow[]
+        | { items: CloudRecordRow[]; total: number };
+      const list = Array.isArray(raw) ? raw : raw.items;
+      const tot = Array.isArray(raw) ? raw.length : raw.total;
       setCloudItems(list);
+      setCloudTotal(tot);
       setNotice(
-        list.length === 0
+        tot === 0
           ? "所选时间段暂无云端录像文件。"
-          : `共检索到 ${list.length} 个云端 MP4 录像文件。`,
+          : `共检索到 ${tot} 个云端 MP4 录像文件。`,
       );
       await loadStorage();
     } catch (e) {
@@ -365,7 +438,7 @@ export function Records({
     } finally {
       setQuerying(false);
     }
-  }, [selectedId, startTime, endTime, loadStorage]);
+  }, [selectedId, startTime, endTime, cloudPage, cloudPageSize, cloudQ, loadStorage]);
 
   const loadPlans = useCallback(async () => {
     try {
@@ -552,6 +625,7 @@ export function Records({
         partial: boolean;
       };
       setItems(data.items);
+      setSegPage(1);
       setPartial(data.partial);
       setNotice(
         data.items.length === 0
@@ -816,21 +890,32 @@ export function Records({
             onChange={(e) => setQ(e.target.value)}
           />
         </label>
+        <div className="side-list-meta">
+          <span>
+            在线 {onlineChannelCount} / {channels.length}
+          </span>
+          {q.trim() && <span>匹配 {filteredChannels.length} 路</span>}
+        </div>
         {!filteredChannels.length && (
           <p className="rec-empty-side">暂无匹配通道</p>
         )}
         {filteredChannels.map((c) => {
           const dev = devMap.get(c.device);
-          const online = dev?.status === "online";
+          const online = isChOnline(c);
+          const devLabel =
+            c.device_name || dev?.name || c.source_type || c.device;
           return (
             <button
               key={c.id}
               type="button"
+              title={`${c.name} · ${c.code}`}
               aria-pressed={selectedId === c.id}
               onClick={() => {
                 if (c.id !== selectedId) {
                   void stopPlayback(true);
                   setSelectedId(c.id);
+                  setCloudPage(1);
+                  setSegPage(1);
                   setItems(null);
                   setNotice("");
                   setError("");
@@ -841,7 +926,7 @@ export function Records({
               <span>
                 {c.name}
                 <small>
-                  {dev?.name ?? c.device} · {online ? "在线" : "离线"}
+                  {devLabel} · {online ? "在线" : "离线"}
                 </small>
               </span>
             </button>
@@ -1061,15 +1146,29 @@ export function Records({
 
             <div className="rec-box">
               <div className="rec-box-head">
-                <h3>已配置录像计划 ({plans.length})</h3>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void loadPlans()}
-                >
-                  <RefreshCw size={13} />
-                  刷新
-                </Button>
+                <h3>已配置录像计划 ({filteredPlans.length})</h3>
+                <div className="flex items-center gap-2 ml-auto">
+                  <div className="search-box">
+                    <Search size={14} />
+                    <Input
+                      aria-label="搜索录像计划通道"
+                      value={planQ}
+                      onChange={(e) => {
+                        setPlanQ(e.target.value);
+                        setPlanPage(1);
+                      }}
+                      placeholder="搜索通道名称或 ID"
+                    />
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void loadPlans()}
+                  >
+                    <RefreshCw size={13} />
+                    刷新
+                  </Button>
+                </div>
               </div>
               <div className="scroll">
                 <table>
@@ -1085,14 +1184,14 @@ export function Records({
                     </tr>
                   </thead>
                   <tbody>
-                    {plans.length === 0 ? (
+                    {pagedPlans.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="rec-empty-cell">
-                          暂无已配置的云端录像计划
+                          {planQ ? "未找到匹配的录像计划" : "暂无已配置的云端录像计划"}
                         </td>
                       </tr>
                     ) : (
-                      plans.map((p) => (
+                      pagedPlans.map((p) => (
                         <tr key={p.channel_id}>
                           <td>{p.channel_name || p.channel_id}</td>
                           <td>{p.enabled ? "已启用" : "停用"}</td>
@@ -1119,6 +1218,18 @@ export function Records({
                   </tbody>
                 </table>
               </div>
+              <PaginationBar
+                asFooter={false}
+                total={filteredPlans.length}
+                unit="条计划"
+                page={planPage}
+                pageSize={planPageSize}
+                onPageChange={setPlanPage}
+                onPageSizeChange={(sz) => {
+                  setPlanPageSize(sz);
+                  setPlanPage(1);
+                }}
+              />
             </div>
           </div>
         ) : (
@@ -1459,7 +1570,19 @@ export function Records({
               <div className="rec-tables">
                 <div className="rec-box">
                   <div className="rec-box-head">
-                    <h3>云端录像文件 ({cloudItems.length})</h3>
+                    <h3>云端录像文件 ({cloudTotal})</h3>
+                    <div className="search-box ml-auto">
+                      <Search size={14} />
+                      <Input
+                        aria-label="搜索云端录像文件名"
+                        value={cloudQ}
+                        onChange={(e) => {
+                          setCloudQ(e.target.value);
+                          setCloudPage(1);
+                        }}
+                        placeholder="搜索文件名或流标识"
+                      />
+                    </div>
                   </div>
                   <div className="scroll">
                     <table>
@@ -1477,7 +1600,9 @@ export function Records({
                         {cloudItems.length === 0 ? (
                           <tr>
                             <td colSpan={6} className="rec-empty-cell">
-                              所选时间段暂无云端 MP4 录像
+                              {cloudQ
+                                ? "未找到匹配的云端 MP4 录像"
+                                : "所选时间段暂无云端 MP4 录像"}
                             </td>
                           </tr>
                         ) : (
@@ -1530,6 +1655,18 @@ export function Records({
                       </tbody>
                     </table>
                   </div>
+                  <PaginationBar
+                    asFooter={false}
+                    total={cloudTotal}
+                    unit="个云端录像"
+                    page={cloudPage}
+                    pageSize={cloudPageSize}
+                    onPageChange={setCloudPage}
+                    onPageSizeChange={(sz) => {
+                      setCloudPageSize(sz);
+                      setCloudPage(1);
+                    }}
+                  />
                 </div>
               </div>
             ) : (
@@ -1567,7 +1704,7 @@ export function Records({
                             </td>
                           </tr>
                         ) : (
-                          items.map((seg, i) => (
+                          (pagedDeviceItems ?? []).map((seg, i) => (
                             <tr key={`${seg.file_path}-${i}`}>
                               <td className="mono">{seg.start_time}</td>
                               <td className="mono">{seg.end_time}</td>
@@ -1615,11 +1752,25 @@ export function Records({
                       </tbody>
                     </table>
                   </div>
+                  {items && items.length > 0 && (
+                    <PaginationBar
+                      asFooter={false}
+                      total={items.length}
+                      unit="段录像"
+                      page={segPage}
+                      pageSize={segPageSize}
+                      onPageChange={setSegPage}
+                      onPageSizeChange={(sz) => {
+                        setSegPageSize(sz);
+                        setSegPage(1);
+                      }}
+                    />
+                  )}
                 </div>
 
                 <div className="rec-box">
                   <div className="rec-box-head">
-                    <h3>下载任务 ({downloads.length})</h3>
+                    <h3>下载任务 ({dlTotal})</h3>
                     <Button
                       size="sm"
                       variant="outline"
@@ -1678,6 +1829,18 @@ export function Records({
                       </tbody>
                     </table>
                   </div>
+                  <PaginationBar
+                    asFooter={false}
+                    total={dlTotal}
+                    unit="个下载任务"
+                    page={dlPage}
+                    pageSize={dlPageSize}
+                    onPageChange={setDlPage}
+                    onPageSizeChange={(sz) => {
+                      setDlPageSize(sz);
+                      setDlPage(1);
+                    }}
+                  />
                 </div>
               </div>
             )}

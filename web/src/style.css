@@ -1149,6 +1149,62 @@
     flex-wrap: wrap;
   }
 
+  table td .ov-row-actions {
+    flex-wrap: nowrap;
+    white-space: nowrap;
+  }
+
+  /* --- Unified Dense Pagination Bar --- */
+  .pagination-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    border-top: 1px solid var(--border);
+    background: var(--surface-subtle);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pagination-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .pagination-extra {
+    color: var(--muted);
+  }
+
+  .pagination-controls {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-left: auto;
+  }
+
+  .pagination-page {
+    min-width: 44px;
+    text-align: center;
+    color: var(--fg);
+  }
+
+  .side-list-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px var(--space-2) 6px;
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
   .ov-healthy {
     display: flex;
     align-items: center;
@@ -1386,12 +1442,6 @@
     max-width: 320px;
   }
 
-  .catalog section > .row > span {
-    margin-left: auto;
-    font-size: var(--text-xs);
-    color: var(--muted);
-  }
-
   .catalog .scroll {
     max-height: 62vh;
   }
@@ -1404,12 +1454,8 @@
     font-size: var(--text-xs);
     color: var(--muted);
     font-variant-numeric: tabular-nums;
-    justify-content: flex-start;
+    justify-content: space-between;
     flex-wrap: wrap;
-  }
-
-  .catalog footer button:first-of-type {
-    margin-left: auto;
   }
 
   /* --- RBAC Access Control --- */

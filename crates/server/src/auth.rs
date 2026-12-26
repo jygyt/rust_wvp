@@ -8,7 +8,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, header},
 };
 use serde::Deserialize;
@@ -997,7 +997,23 @@ pub async fn delete_role(
     Ok(Code::NO_CONTENT)
 }
 
-pub async fn list_users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+#[derive(Deserialize, Default)]
+pub struct UserListQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+}
+
+pub async fn list_users(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(pq): Query<UserListQuery>,
+) -> Result<Json<Value>, Code> {
     authorize(&a, &h, "user:manage", "*").await?;
     let rows: Vec<(String, i64, String)> = wvp_storage::db::query_as(
         "SELECT username,disabled,created FROM users ORDER BY CASE WHEN username='admin' THEN 0 ELSE 1 END, username",
@@ -1005,9 +1021,44 @@ pub async fn list_users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
+    let kw = pq
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let status_f = pq
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut cnt_total = 0usize;
+    let mut cnt_active = 0usize;
+    let mut cnt_disabled = 0usize;
     let mut out = Vec::with_capacity(rows.len());
     for (username, disabled, created) in rows {
+        let is_disabled = disabled != 0;
+        cnt_total += 1;
+        if is_disabled {
+            cnt_disabled += 1;
+        } else {
+            cnt_active += 1;
+        }
         let roles = user_roles(&a.db, &username).await.map_err(internal)?;
+        if !kw.is_empty()
+            && !username.to_ascii_lowercase().contains(&kw)
+            && !roles.iter().any(|r| r.to_ascii_lowercase().contains(&kw))
+        {
+            continue;
+        }
+        let status_ok = match status_f.as_str() {
+            "" | "all" => true,
+            "active" => !is_disabled,
+            "disabled" => is_disabled,
+            _ => true,
+        };
+        if !status_ok {
+            continue;
+        }
         let sessions = a
             .auth
             .manager
@@ -1018,11 +1069,30 @@ pub async fn list_users(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         out.push(json!({
             "username": username,
             "builtin": username == "admin",
-            "disabled": disabled != 0,
+            "disabled": is_disabled,
             "created": created,
             "roles": roles,
             "sessions": sessions,
         }));
+    }
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = out.len();
+        let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "total": cnt_total,
+                "active": cnt_active,
+                "disabled": cnt_disabled,
+            }
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

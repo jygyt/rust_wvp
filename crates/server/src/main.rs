@@ -295,6 +295,7 @@ struct ProtocolCounts {
     jt808_online: usize,
     vendor_total: usize,
     vendor_online: usize,
+    offline_issues: Vec<Value>,
 }
 
 async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCounts, Code> {
@@ -307,15 +308,16 @@ async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCou
         jt808_online: 0,
         vendor_total: 0,
         vendor_online: 0,
+        offline_issues: Vec::new(),
     };
 
     // ONVIF devices visible to user
-    let onvif_rows: Vec<(String, String)> =
-        wvp_storage::db::query_as("SELECT id,status FROM onvif_devices")
+    let onvif_rows: Vec<(String, String, String, String)> =
+        wvp_storage::db::query_as("SELECT id,name,gb_device_id,status FROM onvif_devices")
             .fetch_all(db)
             .await
             .map_err(internal)?;
-    for (id, st) in onvif_rows {
+    for (id, name, gb_id, st) in onvif_rows {
         let visible = if all_ch {
             true
         } else {
@@ -332,17 +334,25 @@ async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCou
             out.onvif_total += 1;
             if st == "online" {
                 out.onvif_online += 1;
+            } else {
+                out.offline_issues.push(json!({
+                    "id": if gb_id.is_empty() { id } else { gb_id },
+                    "name": name,
+                    "status": "offline",
+                    "sync": "idle",
+                    "protocol": "onvif",
+                }));
             }
         }
     }
 
     // JT/T 808 terminals visible to user
-    let jt_rows: Vec<(String, String)> =
-        wvp_storage::db::query_as("SELECT gb_device_id,status FROM jt808_terminals")
+    let jt_rows: Vec<(String, String, String)> =
+        wvp_storage::db::query_as("SELECT gb_device_id,name,status FROM jt808_terminals")
             .fetch_all(db)
             .await
             .map_err(internal)?;
-    for (gb_dev, st) in jt_rows {
+    for (gb_dev, name, st) in jt_rows {
         let visible = if all_ch {
             true
         } else {
@@ -358,17 +368,25 @@ async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCou
             out.jt808_total += 1;
             if st == "online" {
                 out.jt808_online += 1;
+            } else {
+                out.offline_issues.push(json!({
+                    "id": gb_dev,
+                    "name": name,
+                    "status": "offline",
+                    "sync": "idle",
+                    "protocol": "jt808",
+                }));
             }
         }
     }
 
     // Vendor SDK / ISUP devices visible to user
-    let vendor_rows: Vec<(String, String)> =
-        wvp_storage::db::query_as("SELECT id,status FROM vendor_devices")
+    let vendor_rows: Vec<(String, String, String, String)> =
+        wvp_storage::db::query_as("SELECT id,name,gb_device_id,status FROM vendor_devices")
             .fetch_all(db)
             .await
             .map_err(internal)?;
-    for (vid, st) in vendor_rows {
+    for (vid, name, gb_id, st) in vendor_rows {
         let visible = if all_ch {
             true
         } else {
@@ -385,6 +403,14 @@ async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCou
             out.vendor_total += 1;
             if st == "online" {
                 out.vendor_online += 1;
+            } else {
+                out.offline_issues.push(json!({
+                    "id": if gb_id.is_empty() { vid } else { gb_id },
+                    "name": name,
+                    "status": "offline",
+                    "sync": "idle",
+                    "protocol": "vendor",
+                }));
             }
         }
     }
@@ -484,6 +510,10 @@ async fn devices(
         let ext = count_external_protocols(&a.db, &user).await?;
         let all_total = cnt_total + ext.onvif_total + ext.jt808_total + ext.vendor_total;
         let all_online = cnt_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
+        let all_offline = cnt_offline
+            + ext.onvif_total.saturating_sub(ext.onvif_online)
+            + ext.jt808_total.saturating_sub(ext.jt808_online)
+            + ext.vendor_total.saturating_sub(ext.vendor_online);
         let total = items.len();
         let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
@@ -505,6 +535,7 @@ async fn devices(
                 "issues": cnt_issues,
                 "all_total": all_total,
                 "all_online": all_online,
+                "all_offline": all_offline,
                 "by_protocol": {
                     "gb28181": cnt_total,
                     "gb28181_online": cnt_online,
@@ -701,7 +732,7 @@ async fn channels(
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = wvp_storage::db::query(
-        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c WHERE (? IS NULL OR c.device_id=?) AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
+        "SELECT c.channel_id,c.device_id,COALESCE(d.name,'') AS device_name,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c LEFT JOIN devices d ON d.id=c.device_id WHERE (? IS NULL OR c.device_id=?) AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
     )
     .bind(pq.device_id.as_deref())
     .bind(pq.device_id.as_deref())
@@ -718,21 +749,35 @@ async fn channels(
         .filter_map(|row| {
             let field = |k: &str| row.get::<String, _>(k);
             let name = field("name");
+            let dev_name = field("device_name");
             let code = field("code");
             let civil = field("civil_code");
             let bg = field("business_group");
             let status = field("status");
-            if !civil_f.is_empty() && !civil.starts_with(civil_f) {
-                return None;
+            if !civil_f.is_empty() {
+                if civil_f == "unassigned" {
+                    if !civil.is_empty() {
+                        return None;
+                    }
+                } else if !civil.starts_with(civil_f) {
+                    return None;
+                }
             }
-            if !group_f.is_empty() && bg != group_f {
-                return None;
+            if !group_f.is_empty() {
+                if group_f == "unassigned" {
+                    if !bg.is_empty() {
+                        return None;
+                    }
+                } else if bg != group_f {
+                    return None;
+                }
             }
             if !status_f.is_empty() && status_f != "ALL" && status.to_ascii_uppercase() != status_f {
                 return None;
             }
             if !kw.is_empty()
                 && !name.to_ascii_lowercase().contains(&kw)
+                && !dev_name.to_ascii_lowercase().contains(&kw)
                 && !code.to_ascii_lowercase().contains(&kw)
                 && !civil.to_ascii_lowercase().contains(&kw)
                 && !bg.to_ascii_lowercase().contains(&kw)
@@ -742,6 +787,7 @@ async fn channels(
             Some(json!({
                 "id": field("channel_id"),
                 "device": field("device_id"),
+                "device_name": dev_name,
                 "code": code,
                 "name": name,
                 "parent": field("parent"),
@@ -1624,15 +1670,25 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
-    let channels: Vec<(String, String)> = wvp_storage::db::query_as(
-        "SELECT c.channel_id,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id))",
+    let channels: Vec<(String, String, String, String)> = wvp_storage::db::query_as(
+        "SELECT c.channel_id,c.device_id,c.source_type,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id))",
     )
     .bind(&user)
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
 
-    let (dev_online, dev_offline, dev_pending, dev_unconfigured, sync_issues, sip_info) = {
+    let (
+        dev_online,
+        dev_offline,
+        dev_pending,
+        dev_unconfigured,
+        mut sync_issues,
+        sip_info,
+        ch_on,
+        ch_off,
+        ch_unknown,
+    ) = {
         let state = a.presence.read().await;
         let mut online = 0usize;
         let mut offline = 0usize;
@@ -1649,7 +1705,22 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
                 _ => unconfigured += 1,
             }
             if status == "offline" || matches!(sync, "partial" | "failed") {
-                issues.push(json!({"id": id, "name": name, "status": status, "sync": sync}));
+                issues.push(json!({"id": id, "name": name, "status": status, "sync": sync, "protocol": "gb28181"}));
+            }
+        }
+        let mut c_on = 0usize;
+        let mut c_off = 0usize;
+        let mut c_unknown = 0usize;
+        for (_, dev_id, source_type, st) in &channels {
+            let is_gb_backed = matches!(source_type.as_str(), "gb28181" | "manual");
+            if is_gb_backed && state.status(dev_id) != "online" {
+                c_off += 1;
+            } else {
+                match st.as_str() {
+                    "ON" => c_on += 1,
+                    "OFF" => c_off += 1,
+                    _ => c_unknown += 1,
+                }
             }
         }
         (
@@ -1659,19 +1730,11 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
             unconfigured,
             issues,
             state.listening_info(),
+            c_on,
+            c_off,
+            c_unknown,
         )
     };
-
-    let mut ch_on = 0usize;
-    let mut ch_off = 0usize;
-    let mut ch_unknown = 0usize;
-    for (_, st) in &channels {
-        match st.as_str() {
-            "ON" => ch_on += 1,
-            "OFF" => ch_off += 1,
-            _ => ch_unknown += 1,
-        }
-    }
 
     let (vis_all, vis_ch) = auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
     let live_summary = a.live.summary(vis_all, &vis_ch).await;
@@ -1688,6 +1751,11 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     let ext = count_external_protocols(&a.db, &user).await?;
     let all_total = devices.len() + ext.onvif_total + ext.jt808_total + ext.vendor_total;
     let all_online = dev_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
+    let all_offline = dev_offline
+        + ext.onvif_total.saturating_sub(ext.onvif_online)
+        + ext.jt808_total.saturating_sub(ext.jt808_online)
+        + ext.vendor_total.saturating_sub(ext.vendor_online);
+    sync_issues.extend(ext.offline_issues);
     Ok(Json(json!({
         "devices": {
             "total": devices.len(),
@@ -1697,6 +1765,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
             "unconfigured": dev_unconfigured,
             "all_total": all_total,
             "all_online": all_online,
+            "all_offline": all_offline,
             "by_protocol": {
                 "gb28181": devices.len(),
                 "gb28181_online": dev_online,

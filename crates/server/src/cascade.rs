@@ -12,7 +12,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
 };
 use digest_auth::{AuthContext, HttpMethod, WwwAuthenticateHeader};
@@ -1272,16 +1272,75 @@ async fn handle_parent_invite(
 
 // === REST API Handlers ===
 
-pub async fn list_platforms(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+#[derive(Deserialize, Default)]
+pub struct CascadeListQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+}
+
+pub async fn list_platforms(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(pq): Query<CascadeListQuery>,
+) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let rows = wvp_storage::db::query("SELECT * FROM cascade_platforms ORDER BY created DESC, id DESC")
         .fetch_all(&a.db)
         .await
         .map_err(internal)?;
     let sessions = a.cascade.0.lock().await;
+    let kw = pq
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let status_f = pq
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut cnt_total = 0usize;
+    let mut cnt_online = 0usize;
+    let mut cnt_offline = 0usize;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let id: String = r.get("id");
+        let name: String = r.get("name");
+        let server_id: String = r.get("server_id");
+        let server_ip: String = r.get("server_ip");
+        let local_id: String = r.get("local_id");
+        let status: String = r.get("status");
+        let enabled = r.get::<i64, _>("enabled") != 0;
+        cnt_total += 1;
+        if status == "online" {
+            cnt_online += 1;
+        } else {
+            cnt_offline += 1;
+        }
+        if !kw.is_empty()
+            && !name.to_ascii_lowercase().contains(&kw)
+            && !server_id.to_ascii_lowercase().contains(&kw)
+            && !server_ip.to_ascii_lowercase().contains(&kw)
+            && !local_id.to_ascii_lowercase().contains(&kw)
+        {
+            continue;
+        }
+        let status_ok = match status_f.as_str() {
+            "" | "all" => true,
+            "online" => status == "online",
+            "offline" => status != "online" && enabled,
+            "disabled" => !enabled,
+            other => status == other,
+        };
+        if !status_ok {
+            continue;
+        }
         let ch_count: i64 =
             wvp_storage::db::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
                 .bind(&id)
@@ -1295,12 +1354,12 @@ pub async fn list_platforms(State(a): State<App>, h: HeaderMap) -> Result<Json<V
             .count();
         out.push(json!({
             "id": id,
-            "name": r.get::<String, _>("name"),
-            "server_id": r.get::<String, _>("server_id"),
+            "name": name,
+            "server_id": server_id,
             "server_domain": r.get::<String, _>("server_domain"),
-            "server_ip": r.get::<String, _>("server_ip"),
+            "server_ip": server_ip,
             "server_port": r.get::<i64, _>("server_port"),
-            "local_id": r.get::<String, _>("local_id"),
+            "local_id": local_id,
             "local_domain": r.get::<String, _>("local_domain"),
             "username": r.get::<String, _>("username"),
             "has_password": !r.get::<String, _>("password").is_empty(),
@@ -1308,18 +1367,37 @@ pub async fn list_platforms(State(a): State<App>, h: HeaderMap) -> Result<Json<V
             "expires": r.get::<i64, _>("expires"),
             "keepalive_interval": r.get::<i64, _>("keepalive_interval"),
             "charset": r.get::<String, _>("charset"),
-            "enabled": r.get::<i64, _>("enabled") != 0,
+            "enabled": enabled,
             "gatekeeper_mode": r.get::<i64, _>("gatekeeper_mode") != 0,
             "gatekeeper_ip": r.get::<String, _>("gatekeeper_ip"),
             "gatekeeper_port_min": r.get::<i64, _>("gatekeeper_port_min"),
             "gatekeeper_port_max": r.get::<i64, _>("gatekeeper_port_max"),
-            "status": r.get::<String, _>("status"),
+            "status": status,
             "last_register": r.get::<Option<i64>, _>("last_register"),
             "last_keepalive": r.get::<Option<i64>, _>("last_keepalive"),
             "last_error": r.get::<String, _>("last_error"),
             "channel_count": ch_count,
             "active_pushes": active_pushes,
         }));
+    }
+    if pq.page.is_some() || pq.page_size.is_some() {
+        let total = out.len();
+        let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
+        let page = pq.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        let slice = out.drain(start..end).collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "items": slice,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "total": cnt_total,
+                "online": cnt_online,
+                "offline": cnt_offline,
+            }
+        })));
     }
     Ok(Json(Value::Array(out)))
 }

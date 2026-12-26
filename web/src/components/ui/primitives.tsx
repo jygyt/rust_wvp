@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/select";
 
 export function PageHeader({
   title,
@@ -126,4 +127,81 @@ export function TableSkeleton({
       ))}
     </>
   );
+}
+
+export function PaginationBar({
+  total,
+  unit = "条记录",
+  page,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+  pageSizes = [25, 50, 100],
+  extra,
+  asFooter = true,
+}: {
+  total: number | null;
+  unit?: string;
+  page: number;
+  pageSize: number;
+  onPageChange: (nextPage: number) => void;
+  onPageSizeChange?: (nextSize: number) => void;
+  pageSizes?: number[];
+  extra?: ReactNode;
+  asFooter?: boolean;
+}) {
+  const totalCount = total ?? 0;
+  const totalPages = Math.max(1, Math.ceil(totalCount / Math.max(1, pageSize)));
+  const safePage = Math.max(1, Math.min(page, totalPages));
+  const inner = (
+    <>
+      <div className="pagination-meta mono">
+        <span>
+          共 {total === null ? "—" : total} {unit}
+        </span>
+        {extra && <span className="pagination-extra">{extra}</span>}
+      </div>
+      <div className="pagination-controls">
+        {onPageSizeChange && (
+          <Select
+            className="policy text-xs"
+            aria-label="每页条数"
+            value={String(pageSize)}
+            onChange={(e) => onPageSizeChange(Number(e.target.value) || pageSizes[0])}
+          >
+            {pageSizes.map((sz) => (
+              <option key={sz} value={String(sz)}>
+                {sz} 条/页
+              </option>
+            ))}
+          </Select>
+        )}
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(safePage - 1)}
+        >
+          上一页
+        </Button>
+        <span className="mono text-xs pagination-page">
+          {safePage} / {totalPages}
+        </span>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={safePage >= totalPages}
+          onClick={() => onPageChange(safePage + 1)}
+        >
+          下一页
+        </Button>
+      </div>
+    </>
+  );
+  if (asFooter) {
+    return <footer className="pagination-bar">{inner}</footer>;
+  }
+  return <div className="pagination-bar">{inner}</div>;
 }

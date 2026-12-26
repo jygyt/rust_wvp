@@ -17,6 +17,14 @@ type DeviceIssue = {
   name: string;
   status: string;
   sync: keyof typeof phases;
+  protocol?: "gb28181" | "onvif" | "jt808" | "vendor";
+};
+
+const protoBadge: Record<string, string> = {
+  gb28181: "国标",
+  onvif: "ONVIF",
+  jt808: "部标 808",
+  vendor: "厂商 SDK",
 };
 
 type OverviewData = {
@@ -28,6 +36,7 @@ type OverviewData = {
     unconfigured: number;
     all_total?: number;
     all_online?: number;
+    all_offline?: number;
     by_protocol?: {
       gb28181: number;
       gb28181_online: number;
@@ -107,7 +116,10 @@ export function Overview({
   canPlay: boolean;
   canAdd: boolean;
   canSip: boolean;
-  onDrillDevices: (filter: string) => void;
+  onDrillDevices: (
+    filter: string,
+    proto?: "gb28181" | "onvif" | "jt808" | "vendor",
+  ) => void;
   onOpenSipLogs: (device: { id: string; name: string }) => void;
   onDiagnoseDevice?: (deviceId: string) => void;
   onDiagnoseFirst?: () => void;
@@ -389,57 +401,69 @@ export function Overview({
                 </tr>
               </thead>
               <tbody>
-                {issues.map((item) => (
-                  <tr key={item.id}>
-                    <td className="font-medium">{item.name}</td>
-                    <td className="mono text-xs text-muted-foreground">
-                      {item.id}
-                    </td>
-                    <td>
-                      <span
-                        className={
-                          "presence " +
-                          (item.status === "offline" ? "offline" : item.status)
-                        }
-                      >
-                        <AlertTriangle size={12} />
-                        {statusLabel[item.status] ?? item.status}
-                      </span>
-                    </td>
-                    <td className="text-xs text-muted-foreground">
-                      {phases[item.sync] ?? item.sync}
-                    </td>
-                    <td>
-                      <div className="ov-row-actions justify-end">
-                        {canPlay && onDiagnoseDevice && (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => onDiagnoseDevice(item.id)}
-                          >
-                            视频诊断
-                          </Button>
-                        )}
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            onOpenSipLogs({ id: item.id, name: item.name })
+                {issues.map((item) => {
+                  const proto = item.protocol ?? "gb28181";
+                  return (
+                    <tr key={`${proto}:${item.id}`}>
+                      <td className="font-medium">
+                        <span>{item.name}</span>
+                        <span className="session-tag ml-1.5">
+                          {protoBadge[proto] ?? proto}
+                        </span>
+                      </td>
+                      <td className="mono text-xs text-muted-foreground">
+                        {item.id}
+                      </td>
+                      <td>
+                        <span
+                          className={
+                            "presence " +
+                            (item.status === "offline" ? "offline" : item.status)
                           }
                         >
-                          信令日志
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => onDrillDevices(item.status)}
-                        >
-                          查看列表
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          <AlertTriangle size={12} />
+                          {statusLabel[item.status] ?? item.status}
+                        </span>
+                      </td>
+                      <td className="text-xs text-muted-foreground">
+                        {proto === "gb28181"
+                          ? (phases[item.sync] ?? item.sync)
+                          : "—"}
+                      </td>
+                      <td>
+                        <div className="ov-row-actions justify-end">
+                          {proto === "gb28181" && canPlay && onDiagnoseDevice && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => onDiagnoseDevice(item.id)}
+                            >
+                              视频诊断
+                            </Button>
+                          )}
+                          {proto === "gb28181" && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                onOpenSipLogs({ id: item.id, name: item.name })
+                              }
+                            >
+                              信令日志
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => onDrillDevices(item.status, proto)}
+                          >
+                            查看列表
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -478,14 +502,16 @@ export function Overview({
               <i
                 className="err"
                 style={{
-                  width: dev ? pct(dev.offline, dev.all_total ?? dev.total) : "0%",
+                  width: dev
+                    ? pct(dev.all_offline ?? dev.offline, dev.all_total ?? dev.total)
+                    : "0%",
                 }}
               />
             </div>
             <span className="ov-sub">
               {dev?.by_protocol
-                ? `国标 ${dev.by_protocol.gb28181_online}/${dev.by_protocol.gb28181} · ONVIF ${dev.by_protocol.onvif_online}/${dev.by_protocol.onvif} · 808 ${dev.by_protocol.jt808} · 厂商 ${dev.by_protocol.vendor}`
-                : `离线 ${dev?.offline ?? "—"} · 等待 ${dev?.pending ?? "—"} · 未配置 ${dev?.unconfigured ?? "—"}`}
+                ? `国标 ${dev.by_protocol.gb28181_online}/${dev.by_protocol.gb28181} · ONVIF ${dev.by_protocol.onvif_online}/${dev.by_protocol.onvif} · 808 ${dev.by_protocol.jt808_online}/${dev.by_protocol.jt808} · 厂商 ${dev.by_protocol.vendor_online}/${dev.by_protocol.vendor}`
+                : `离线 ${dev?.all_offline ?? dev?.offline ?? "—"} · 等待 ${dev?.pending ?? "—"} · 未配置 ${dev?.unconfigured ?? "—"}`}
             </span>
           </button>
 

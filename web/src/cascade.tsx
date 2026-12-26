@@ -8,6 +8,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Send,
   Shield,
   Square,
@@ -16,7 +17,12 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
+import {
+  Banner,
+  EmptyState,
+  PaginationBar,
+  TableSkeleton,
+} from "@/components/ui/primitives";
 import type { Channel } from "./catalog";
 
 import { Select } from "@/components/ui/select";
@@ -134,11 +140,22 @@ export function Cascade({
 }) {
   const [subTab, setSubTab] = useState<"platforms" | "sessions">("platforms");
   const [platforms, setPlatforms] = useState<PlatformRow[] | null>(null);
+  const [platTotal, setPlatTotal] = useState<number | null>(null);
+  const [platCounts, setPlatCounts] = useState<{
+    total: number;
+    online: number;
+    offline: number;
+  } | null>(null);
   const [sessions, setSessions] = useState<CascadeSession[] | null>(null);
+  const [q, setQ] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [updated, setUpdated] = useState("");
   const [busy, setBusy] = useState(false);
+  const reqSeq = useRef(0);
 
   // Platform modal
   const platDialog = useRef<HTMLDialogElement>(null);
@@ -168,26 +185,80 @@ export function Cascade({
   const [authPlat, setAuthPlat] = useState<PlatformRow | null>(null);
   const [draftMap, setDraftMap] = useState<Map<string, MappedRow>>(new Map());
   const [authErr, setAuthErr] = useState("");
+  const [authQ, setAuthQ] = useState("");
+  const [authOnlyBound, setAuthOnlyBound] = useState(false);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
+      const qs = new URLSearchParams({
+        page: String(subTab === "platforms" ? page : 1),
+        page_size: String(pageSize),
+      });
+      if (subTab === "platforms") {
+        if (q.trim()) qs.set("q", q.trim());
+        if (statusFilter !== "all") qs.set("status", statusFilter);
+      }
       const [pl, ss] = await Promise.all([
-        cascadeApi<PlatformRow[]>("cascade/platforms"),
+        cascadeApi<
+          | PlatformRow[]
+          | {
+              items: PlatformRow[];
+              total: number;
+              counts?: { total: number; online: number; offline: number };
+            }
+        >("cascade/platforms?" + qs.toString()),
         cascadeApi<CascadeSession[]>("cascade/sessions"),
       ]);
-      setPlatforms(pl);
+      if (seq !== reqSeq.current) return;
+      if (Array.isArray(pl)) {
+        setPlatforms(pl);
+        setPlatTotal(pl.length);
+      } else {
+        setPlatforms(pl.items);
+        setPlatTotal(pl.total);
+        if (pl.counts) setPlatCounts(pl.counts);
+      }
       setSessions(ss);
       setError("");
       setUpdated(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     } catch (e) {
-      setError((e as Error).message);
+      if (seq === reqSeq.current) setError((e as Error).message);
     }
-  }, []);
+  }, [subTab, page, pageSize, q, statusFilter]);
 
   useEffect(() => {
     void load();
   }, [load]);
   useVisibleInterval(() => void load(), 8000);
+
+  const filteredSessions = useMemo(() => {
+    if (!sessions) return null;
+    const kw = q.trim().toLowerCase();
+    if (!kw) return sessions;
+    return sessions.filter((s) =>
+      (s.platform_name + s.mapped_code + s.stream_id + s.dst_ip)
+        .toLowerCase()
+        .includes(kw),
+    );
+  }, [sessions, q]);
+
+  const pagedSessions = useMemo(() => {
+    if (!filteredSessions) return null;
+    const start = (page - 1) * pageSize;
+    return filteredSessions.slice(start, start + pageSize);
+  }, [filteredSessions, page, pageSize]);
+
+  const filteredAuthChannels = useMemo(() => {
+    const kw = authQ.trim().toLowerCase();
+    return channels.filter((ch) => {
+      if (authOnlyBound && !draftMap.has(ch.id)) return false;
+      if (!kw) return true;
+      return (ch.name + ch.code + (ch.device_name ?? "") + (ch.civil_code ?? ""))
+        .toLowerCase()
+        .includes(kw);
+    });
+  }, [channels, authQ, authOnlyBound, draftMap]);
 
   const conflictCodes = useMemo(() => {
     const counts = new Map<string, number>();
@@ -294,6 +365,8 @@ export function Cascade({
   async function openAuth(p: PlatformRow) {
     setAuthPlat(p);
     setAuthErr("");
+    setAuthQ("");
+    setAuthOnlyBound(false);
     try {
       const rows = await cascadeApi<MappedRow[]>(
         `cascade/platforms/${p.id}/channels`,
@@ -410,18 +483,64 @@ export function Cascade({
           <button
             type="button"
             aria-pressed={subTab === "platforms"}
-            onClick={() => setSubTab("platforms")}
+            onClick={() => {
+              setSubTab("platforms");
+              setPage(1);
+            }}
           >
-            <FolderTree size={14} /> 上级平台 ({platforms?.length ?? "—"})
+            <FolderTree size={14} /> 上级平台 ({platCounts?.total ?? platTotal ?? "—"})
           </button>
           <button
             type="button"
             aria-pressed={subTab === "sessions"}
-            onClick={() => setSubTab("sessions")}
+            onClick={() => {
+              setSubTab("sessions");
+              setPage(1);
+            }}
           >
             <Activity size={14} /> 级联活跃推流 ({sessions?.length ?? "—"})
           </button>
         </div>
+        <div className="search-box">
+          <Search size={14} />
+          <Input
+            aria-label="搜索级联平台或推流"
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
+            placeholder={
+              subTab === "platforms"
+                ? "搜索平台名称、国标 ID 或地址"
+                : "搜索平台名、映射编号或目标 IP"
+            }
+          />
+        </div>
+        {subTab === "platforms" && (
+          <div className="filter-chips" role="group" aria-label="平台状态">
+            {(
+              [
+                ["all", "全部", platCounts?.total],
+                ["online", "在线", platCounts?.online],
+                ["offline", "离线", platCounts?.offline],
+              ] as const
+            ).map(([k, label, cnt]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={statusFilter === k}
+                onClick={() => {
+                  setStatusFilter(k);
+                  setPage(1);
+                }}
+              >
+                {label}
+                {cnt !== undefined ? ` (${cnt})` : ""}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex gap-2 ml-auto">
           <Button variant="outline" size="sm" onClick={() => void load()}>
             <RefreshCw size={14} /> 刷新
@@ -558,10 +677,30 @@ export function Cascade({
             <EmptyState
               compact
               icon={<FolderTree size={20} />}
-              title="暂无上级级联平台"
-              description="配置上级国标平台与通道映射后，可同时向多个上级推送实时流、回放与云台控制。"
+              title={
+                q || statusFilter !== "all"
+                  ? "未找到匹配的上级平台"
+                  : "暂无上级级联平台"
+              }
+              description={
+                q || statusFilter !== "all"
+                  ? "请调整搜索关键词或状态筛选。"
+                  : "配置上级国标平台与通道映射后，可同时向多个上级推送实时流、回放与云台控制。"
+              }
               action={
-                canAdd ? (
+                q || statusFilter !== "all" ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setQ("");
+                      setStatusFilter("all");
+                      setPage(1);
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : canAdd ? (
                   <Button size="sm" onClick={openNew}>
                     新增第一个上级平台
                   </Button>
@@ -585,7 +724,7 @@ export function Cascade({
               </tr>
             </thead>
             <tbody>
-              {(sessions ?? []).map((s) => (
+              {(pagedSessions ?? []).map((s) => (
                 <tr key={s.id}>
                   <td>{s.platform_name}</td>
                   <td className="mono text-xs">
@@ -618,21 +757,35 @@ export function Cascade({
               ))}
             </tbody>
           </table>
-          {sessions?.length === 0 && (
+          {filteredSessions?.length === 0 && (
             <EmptyState
               compact
               icon={<Activity size={20} />}
-              title="当前无活跃级联推流"
-              description="当上级平台点播或回放已授权通道时，活跃推流会话将在此实时展示。"
+              title={q ? "未找到匹配的活跃推流" : "当前无活跃级联推流"}
+              description={
+                q
+                  ? "请清空搜索关键词重试。"
+                  : "当上级平台点播或回放已授权通道时，活跃推流会话将在此实时展示。"
+              }
             />
           )}
         </div>
       )}
 
-      <footer>
-        上级平台 {platforms?.length ?? "—"} 个 · 活跃推流 {sessions?.length ?? "—"} 路
-        {updated ? ` · 上次更新 ${updated}` : ""}
-      </footer>
+      <PaginationBar
+        total={subTab === "platforms" ? platTotal : (filteredSessions?.length ?? null)}
+        unit={subTab === "platforms" ? "个上级平台" : "路活跃推流"}
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={(sz) => {
+          setPageSize(sz);
+          setPage(1);
+        }}
+        extra={
+          `· 活跃推流 ${sessions?.length ?? "—"} 路${updated ? ` · 上次更新 ${updated}` : ""}`
+        }
+      />
 
       <dialog ref={platDialog} aria-label="上级平台配置" style={{ maxWidth: 640, width: "92vw" }}>
         <form onSubmit={submitPlatform}>
@@ -745,7 +898,26 @@ export function Cascade({
           </p>
         )}
         {authErr && <p role="alert">{authErr}</p>}
-        <div className="scroll mt-3" style={{ maxHeight: "55vh" }}>
+        <div className="flex flex-wrap items-center gap-2 mt-3">
+          <div className="search-box flex-1">
+            <Search size={14} />
+            <Input
+              aria-label="筛选授权通道"
+              value={authQ}
+              onChange={(e) => setAuthQ(e.target.value)}
+              placeholder="搜索本地通道名称、20 位编号、设备名或行政区划…"
+            />
+          </div>
+          <label className="flex items-center gap-1.5 text-xs">
+            <input
+              type="checkbox"
+              checked={authOnlyBound}
+              onChange={(e) => setAuthOnlyBound(e.target.checked)}
+            />
+            仅看已授权 ({draftMap.size})
+          </label>
+        </div>
+        <div className="scroll mt-3" style={{ maxHeight: "50vh" }}>
           <table>
             <thead>
               <tr>
@@ -757,7 +929,7 @@ export function Cascade({
               </tr>
             </thead>
             <tbody>
-              {channels.map((ch, idx) => {
+              {filteredAuthChannels.map((ch, idx) => {
                 const m = draftMap.get(ch.id);
                 const dup = !!m && conflictCodes.has(m.mapped_code.trim());
                 return (
