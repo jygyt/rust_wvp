@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Banner, EmptyState, TableSkeleton } from "@/components/ui/primitives";
 import { ACTION_LABELS, formatAuditTime, type AuditRow } from "./audit-logs";
 import { phases } from "./catalog";
+import { useFirstFrame } from "./lib/first-frame";
 
 type DeviceIssue = {
   id: string;
@@ -133,26 +134,8 @@ export function Overview({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [updated, setUpdated] = useState("");
-  const [firstFrameAt, setFirstFrameAt] = useState<string>(() => {
-    try {
-      return localStorage.getItem("wvp.onboarding.firstFrame") ?? "";
-    } catch {
-      return "";
-    }
-  });
+  const { confirmed: firstFrameConfirmed } = useFirstFrame();
   const seqRef = useRef(0);
-
-  useEffect(() => {
-    const syncFirstFrame = () => {
-      try {
-        setFirstFrameAt(localStorage.getItem("wvp.onboarding.firstFrame") ?? "");
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener("wvp:first-frame", syncFirstFrame);
-    return () => window.removeEventListener("wvp:first-frame", syncFirstFrame);
-  }, []);
 
   const load = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -224,7 +207,7 @@ export function Overview({
         const step2 = allDevTotal > 0;
         const step3 = data.sip.running;
         const step4 = allDevOnline > 0 && (ch?.total ?? 0) > 0;
-        const step5 = Boolean(firstFrameAt) || (live?.sources ?? 0) > 0;
+        const step5 = firstFrameConfirmed;
         const doneCount = [step1, step2, step3, step4, step5].filter(Boolean).length;
         if (doneCount === 5) return null;
         return (
@@ -286,7 +269,7 @@ export function Overview({
                   done: step5,
                   title: "5. 通道首帧出图验收",
                   desc: step5
-                    ? "已完成首帧视频解码验收"
+                    ? "当前账号已在此浏览器显示过视频首帧"
                     : step4
                       ? "点击一键视频诊断串联检测注册、目录、INVITE、收流与浏览器首帧"
                       : "待设备上线并同步通道后，执行一键视频诊断或前往实时监控验证首帧",

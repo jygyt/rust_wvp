@@ -4,6 +4,7 @@ import "./style.css";
 import { lazy, Suspense, useEffect, useState, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { useVisibleInterval } from "./lib/use-interval";
+import { FirstFrameProvider } from "./lib/first-frame";
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
 import { ShareDialog } from "./shares";
@@ -2620,10 +2621,12 @@ function App() {
       description="正在检查会话状态与权限范围"
     />
   ) : me.user ? (
-    <Devices
-      user={me.user}
-      permissions={me.permissions ?? ["device:list", "live:play"]}
-    />
+    <FirstFrameProvider key={me.user} user={me.user}>
+      <Devices
+        user={me.user}
+        permissions={me.permissions ?? ["device:list", "live:play"]}
+      />
+    </FirstFrameProvider>
   ) : (
     <Access setup={me.setup} />
   );

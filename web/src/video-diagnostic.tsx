@@ -115,14 +115,6 @@ export default function VideoDiagnostic({ device, close, logs }: {
 
   function diagnose(current: string, failure?: string) {
     const ms = Math.round(performance.now() - start.current);
-    if (current === "frame" && !failure) {
-      try {
-        localStorage.setItem("wvp.onboarding.firstFrame", new Date().toISOString());
-        window.dispatchEvent(new Event("wvp:first-frame"));
-      } catch {
-        // ignore storage errors
-      }
-    }
     setResult(old => old.elapsed !== undefined ? old : {
       stage: current,
       error: failure,

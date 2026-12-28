@@ -1,3 +1,4 @@
+import { useFirstFrame } from "./lib/first-frame";
 import { Ptz } from "./ptz";
 import { Talk } from "./talk";
 import { connectRtc } from "./rtc";
@@ -113,6 +114,7 @@ export function Player({
   report: (lease: string) => void;
   diagnose?: (stage: string, failure?: string) => void;
 }) {
+  const { mark: markFirstFrame } = useFirstFrame();
   const caps = useMemo(() => detectBrowserCodecs(), []);
   const [protocol, label] = useState("");
   const [codec, setCodec] = useState<VideoCodec>("");
@@ -222,30 +224,20 @@ export function Player({
         stop();
       }
     }
-    const markFirstFrame = () => {
-      try {
-        localStorage.setItem("wvp.onboarding.firstFrame", new Date().toISOString());
-        window.dispatchEvent(new Event("wvp:first-frame"));
-      } catch {
-        // ignore storage quota errors
-      }
-    };
     const playing = () => {
       if (active) {
-        if (diagnose && frame === undefined) {
+        if (frame === undefined) {
           if (typeof el.requestVideoFrameCallback === "function") {
             frame = el.requestVideoFrameCallback(() => {
               if (active) {
                 markFirstFrame();
-                diagnose("frame");
+                diagnose?.("frame");
               }
             });
           } else if (el.videoWidth > 0 && el.readyState >= 2) {
             markFirstFrame();
-            diagnose("frame");
+            diagnose?.("frame");
           }
-        } else if (!diagnose && el.videoWidth > 0 && el.readyState >= 2) {
-          markFirstFrame();
         }
         hadPlayingRef.current = true;
         window.clearTimeout(firstFrame);
@@ -497,7 +489,7 @@ export function Player({
       el.removeEventListener("error", mediaError);
       stop();
     };
-  }, [channel.id, profile, proto, transcodeReq, reconnectAttempt, caps]);
+  }, [channel.id, profile, proto, transcodeReq, reconnectAttempt, caps, markFirstFrame]);
 
   const badgeParts = [
     protocol,
