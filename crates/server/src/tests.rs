@@ -2177,6 +2177,9 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
         post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
             let zlm_tx = zlm_tx.clone();
             async move {
+                if method == "isRecording" {
+                    return Json(json!({"code":0,"status":true}));
+                }
                 zlm_tx.send((method.clone(), body)).await.unwrap();
                 Json(json!({"code":0,"result":true}))
             }
@@ -2185,7 +2188,7 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
     let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
     let media = zlm::Media::local(zlm_addr);
     a.cloud_record
-        .configure_for_test(rec_dir.clone(), 120, media.clone())
+        .configure_for_test(rec_dir.clone(), 120)
         .await;
 
     let r = call(
@@ -4333,7 +4336,7 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
     let media_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let media = zlm::Media::local(media_l.local_addr().unwrap());
     a.cloud_record
-        .configure_for_test(rec_root.clone(), 1024 * 1024, media.clone())
+        .configure_for_test(rec_root.clone(), 1024 * 1024)
         .await;
     let (_, stream) = a
         .live
@@ -9759,3 +9762,5 @@ async fn postgres_directory_pages_and_scopes() {
     })
     .await;
 }
+
+mod recording;

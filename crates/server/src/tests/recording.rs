@@ -1,0 +1,254 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use wvp_storage::db::{query, query_scalar};
+
+#[derive(Clone, Default)]
+struct Node {
+    methods: Arc<std::sync::Mutex<Vec<String>>>,
+    recording: Arc<AtomicBool>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl Node {
+    fn count(&self, name: &str) -> usize {
+        self.methods
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.as_str() == name)
+            .count()
+    }
+
+    async fn register(app: &App, id: &'static str, load: i64) -> Self {
+        let node = Node::default();
+        let state = node.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/index/api/{method}",
+            post(
+                move |axum::extract::Path(method): axum::extract::Path<String>| {
+                    let n = state.clone();
+                    async move {
+                        n.methods.lock().unwrap().push(method.clone());
+                        Json(match method.as_str() {
+                            "startRecord" | "stopRecord" => {
+                                if n.refuse.load(Ordering::SeqCst) {
+                                    json!({"code":0,"result":false})
+                                } else {
+                                    n.recording.store(method == "startRecord", Ordering::SeqCst);
+                                    json!({"code":0,"result":true})
+                                }
+                            }
+                            "isRecording" => {
+                                json!({"code":0,"status":n.recording.load(Ordering::SeqCst)})
+                            }
+                            "isMediaOnline" => json!({"code":0,"online":true}),
+                            _ => json!({"code":0}),
+                        })
+                    }
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        query(
+            "INSERT INTO media_nodes(id,name,url,secret,allow_plain_http,status,active_streams)
+               VALUES(?,?,?,'local-test-only',1,'online',?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(format!("http://{addr}"))
+        .bind(load)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        node
+    }
+}
+
+struct Fixture {
+    app: App,
+    admin: String,
+    a: Node,
+    b: Node,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let app = init("sqlite::memory:").await.unwrap();
+        let admin = cookie(
+            &call(
+                &app,
+                "login",
+                "",
+                Some(json!({"setup":true,"password":"Record-test-only-123"})),
+            )
+            .await,
+        );
+        let a = Node::register(&app, "node-a", 50).await;
+        let b = Node::register(&app, "node-b", 0).await;
+        for sql in [
+            "INSERT INTO devices(id,name,source_type) VALUES('dev','camera','onvif')",
+            "INSERT INTO onvif_devices(id,name,xaddr,gb_device_id,status) VALUES('od','camera','http://127.0.0.1/onvif/device_service','dev','online')",
+            "INSERT INTO channels(channel_id,device_id,code,name,parent,source_type,status,revision) VALUES('ch','dev','82000000001310000001','camera','dev','onvif','ON',1)",
+            "INSERT INTO onvif_profiles(id,onvif_device_id,channel_id,profile_token,name,rtsp_uri,stream_id) VALUES('op','od','ch','p1','main','rtsp://127.0.0.1/test','wvp_record_fixture')",
+            "INSERT INTO record_plans(channel_id,enabled) VALUES('ch',1)",
+        ] {
+            query(sql).execute(&app.db).await.unwrap();
+        }
+        Self { app, admin, a, b }
+    }
+
+    async fn tick(&self) -> Value {
+        let res = call(
+            &self.app,
+            "record-plans/reconcile",
+            &self.admin,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(res.status(), Code::OK);
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap()).unwrap()
+    }
+
+    async fn flag(&self) -> i64 {
+        query_scalar("SELECT recording FROM record_plans WHERE channel_id='ch'")
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap()
+    }
+
+    async fn preview(&self) {
+        let node = self
+            .app
+            .media
+            .media_by_id(&self.app.db, "node-b")
+            .await
+            .unwrap();
+        self.app
+            .live
+            .seed_ready_for_test("ch", "viewer", "operator", node)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn plan_opens_idle_source_once_without_viewer_and_restarts_interrupted_recording() {
+    let f = Fixture::new().await;
+    let (one, two) = tokio::join!(f.tick(), f.tick());
+    assert_eq!(
+        one["started"].as_u64().unwrap() + two["started"].as_u64().unwrap(),
+        1
+    );
+    assert_eq!(f.b.count("addStreamProxy"), 1);
+    assert_eq!(f.b.count("startRecord"), 1);
+    assert_eq!(f.a.count("startRecord"), 0);
+    assert_eq!(f.flag().await, 1);
+    assert!(
+        f.app
+            .live
+            .is_pinned_for_test("ch", live::Profile::Main)
+            .await
+    );
+    let summary = f.app.live.summary(true, &Default::default()).await;
+    assert_eq!(summary["viewers"], 0);
+    f.b.recording.store(false, Ordering::SeqCst);
+    assert_eq!(f.tick().await["started"], 1);
+    assert_eq!(f.b.count("startRecord"), 2);
+    assert_eq!(f.b.count("addStreamProxy"), 1);
+    query("DELETE FROM record_plans")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["stopped"], 1);
+    assert_eq!(f.b.count("stopRecord"), 1);
+    assert!(
+        !f.app
+            .live
+            .is_pinned_for_test("ch", live::Profile::Main)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn plan_uses_source_node_for_start_and_stop_and_keeps_preview() {
+    let f = Fixture::new().await;
+    f.preview().await;
+    assert_eq!(f.tick().await["started"], 1);
+    assert_eq!(f.b.count("startRecord"), 1);
+    assert_eq!(f.a.count("startRecord"), 0);
+    assert_eq!(f.b.count("addStreamProxy"), 0);
+    query("UPDATE record_plans SET enabled=0")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["stopped"], 1);
+    assert_eq!(f.b.count("stopRecord"), 1);
+    assert_eq!(f.a.count("stopRecord"), 0);
+    assert_eq!(f.flag().await, 0);
+    assert!(
+        !f.app
+            .live
+            .is_pinned_for_test("ch", live::Profile::Main)
+            .await
+    );
+    assert_eq!(
+        f.app.live.summary(true, &Default::default()).await["viewers"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn plan_retries_rejected_commands_without_false_success() {
+    let f = Fixture::new().await;
+    f.preview().await;
+    f.b.refuse.store(true, Ordering::SeqCst);
+    assert_eq!(f.tick().await["started"], 0);
+    assert_eq!(f.flag().await, 0);
+    assert!(
+        !f.app
+            .live
+            .is_pinned_for_test("ch", live::Profile::Main)
+            .await
+    );
+    f.b.refuse.store(false, Ordering::SeqCst);
+    assert_eq!(f.tick().await["started"], 1);
+    f.b.refuse.store(true, Ordering::SeqCst);
+    query("UPDATE record_plans SET enabled=0")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["stopped"], 0);
+    assert_eq!(f.flag().await, 1);
+    f.b.refuse.store(false, Ordering::SeqCst);
+    assert_eq!(f.tick().await["stopped"], 1);
+    assert_eq!(f.flag().await, 0);
+}
+
+#[tokio::test]
+async fn plan_reopens_after_node_loss_and_clears_stale_flags() {
+    let f = Fixture::new().await;
+    f.preview().await;
+    assert_eq!(f.tick().await["started"], 1);
+    query("UPDATE media_nodes SET status='offline' WHERE id='node-b'")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(f.app.live.evict_node("node-b").await, 1);
+    assert_eq!(f.tick().await["started"], 1);
+    assert_eq!(f.a.count("startRecord"), 1);
+    assert_eq!(f.a.count("addStreamProxy"), 1);
+    assert_eq!(f.b.count("stopRecord"), 1);
+    query("UPDATE record_plans SET enabled=0")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["stopped"], 1);
+    assert_eq!(f.a.count("stopRecord"), 1);
+    query("UPDATE record_plans SET recording=1")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    f.tick().await;
+    assert_eq!(f.flag().await, 0);
+}

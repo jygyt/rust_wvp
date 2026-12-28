@@ -192,16 +192,58 @@ async fn delete_dialog(db: &DbPool, call_id: &str) {
 }
 
 impl Pool {
-    pub async fn pin_source(
+    /// A plan may reuse an open source or start one through the usual protocol
+    /// dispatcher. Exchange the temporary lease for a pin only after readiness.
+    pub async fn prepare_recording(
         &self,
+        app: &App,
         channel: &str,
         profile: Profile,
         reason: &str,
-    ) -> Option<String> {
-        self.pin_source_media(channel, profile, reason)
+    ) -> Option<(String, Media)> {
+        let key = (channel.to_owned(), profile);
+        let lease = self
+            .start_any_for_owner(app, channel, profile, reason, "system")
             .await
-            .map(|(s, _)| s)
+            .ok()?;
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            {
+                let mut all = self.0.lock().await;
+                let src = all.get_mut(&key)?;
+                if !src.viewers.contains_key(&lease) {
+                    return None;
+                }
+                if src.phase == "ready" {
+                    src.viewers.remove(&lease);
+                    let media = src.media.clone()?;
+                    src.pinned.insert(reason.to_owned());
+                    src.empty_since = None;
+                    return Some((src.stream.clone(), media));
+                }
+                if src.phase != "starting" || Instant::now() >= until {
+                    src.viewers.remove(&lease);
+                    return None;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
+
+    pub async fn recording_attached(
+        &self,
+        channel: &str,
+        profile: Profile,
+        stream: &str,
+        reason: &str,
+    ) -> bool {
+        self.0
+            .lock()
+            .await
+            .get(&(channel.to_owned(), profile))
+            .is_some_and(|s| s.phase == "ready" && s.stream == stream && s.pinned.contains(reason))
+    }
+
     pub async fn pin_source_media(
         &self,
         channel: &str,

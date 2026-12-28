@@ -20,15 +20,27 @@ use tokio::sync::Mutex;
 
 const DEFAULT_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default soft watermark
 
+#[derive(Clone)]
+struct ActiveRecording {
+    stream: String,
+    profile: Profile,
+    media: Media,
+}
+
+#[derive(Default)]
+struct PlanUpdate {
+    started: bool,
+    stopped: bool,
+    failed: bool,
+}
+
 struct Inner {
     record_root: PathBuf,
     zlm_prefix: Option<String>,
     tz_offset_min: i32,
     watermark_bytes: u64,
-    active: HashMap<String, (String, Profile)>,
+    active: HashMap<String, ActiveRecording>,
     last_cleanup: Option<i64>,
-    #[cfg(test)]
-    media_override: Option<Media>,
 }
 
 fn default_tz_offset_min() -> i32 {
@@ -65,14 +77,12 @@ impl Default for Inner {
             watermark_bytes: DEFAULT_WATERMARK_BYTES,
             active: HashMap::new(),
             last_cleanup: None,
-            #[cfg(test)]
-            media_override: None,
         }
     }
 }
 
 #[derive(Default, Clone)]
-pub struct CloudRecordPool(Arc<Mutex<Inner>>);
+pub struct CloudRecordPool(Arc<Mutex<Inner>>, Arc<Mutex<()>>);
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -216,25 +226,10 @@ impl CloudRecordPool {
         &self,
         record_root: PathBuf,
         watermark_bytes: u64,
-        media: Media,
     ) {
         let mut inner = self.0.lock().await;
         inner.record_root = record_root;
         inner.watermark_bytes = watermark_bytes;
-        inner.media_override = Some(media);
-    }
-
-    async fn resolve_media(&self, db: &DbPool) -> Option<Media> {
-        #[cfg(test)]
-        {
-            if let Some(m) = self.0.lock().await.media_override.clone() {
-                return Some(m);
-            }
-        }
-        if let Some(m) = crate::media_pool::default_media(db).await {
-            return Some(m);
-        }
-        Media::load().await
     }
 
     pub async fn ingest_mp4(
@@ -249,7 +244,7 @@ impl CloudRecordPool {
             channel_id = inner
                 .active
                 .iter()
-                .find(|(_, (st, _))| st == file.stream)
+                .find(|(_, active)| active.stream == file.stream)
                 .map(|(ch, _)| ch.clone());
         }
         if channel_id.is_none() {
@@ -329,76 +324,175 @@ impl CloudRecordPool {
         })
     }
 
-    pub async fn reconcile_and_cleanup(
-        &self,
-        db: &DbPool,
-        live: &crate::live::Pool,
-    ) -> Value {
-        let (tz_offset_min, zlm_prefix) = {
-            let inner = self.0.lock().await;
-            (inner.tz_offset_min, inner.zlm_prefix.clone())
-        };
-        let now_hhmm = current_local_hhmm(tz_offset_min);
-        let now = now_epoch();
-        let media = self.resolve_media(db).await;
+    async fn apply_plan(&self, app: &App, channel: &str, desired: Option<Profile>) -> PlanUpdate {
+        let mut update = PlanUpdate::default();
+        let reason = pin_reason(channel);
+        let current = self.0.lock().await.active.get(channel).cloned();
+        if let Some(active) = current {
+            let attached = app
+                .live
+                .recording_attached(channel, active.profile, &active.stream, &reason)
+                .await;
+            if attached && desired == Some(active.profile) {
+                match active.media.recording(&active.stream).await {
+                    Some(true) => return update,
+                    None => {
+                        // Unknown state is not confirmation of a lost recording.
+                        update.failed = true;
+                        return update;
+                    }
+                    Some(false) => {
+                        if active.media.start_record(&active.stream, 600).await {
+                            update.started = true;
+                            return update;
+                        }
+                        update.failed = true;
+                    }
+                }
+            } else if active.media.stop_record(&active.stream).await
+                || active.media.recording(&active.stream).await == Some(false)
+            {
+                update.stopped = true;
+            } else {
+                update.failed = true;
+                if attached {
+                    // Keep the original node and pin until the stop can be retried.
+                    return update;
+                }
+            }
+            app.live
+                .unpin_source(channel, active.profile, &reason)
+                .await;
+            self.0.lock().await.active.remove(channel);
+            if attached && update.failed {
+                return update;
+            }
+        }
 
+        let Some(profile) = desired else {
+            return update;
+        };
+        let Some((stream, media)) = app
+            .live
+            .prepare_recording(app, channel, profile, &reason)
+            .await
+        else {
+            update.failed = true;
+            return update;
+        };
+        // A plan can be disabled, edited or deleted while the device is starting.
+        let tz = self.0.lock().await.tz_offset_min;
+        let still_due = wvp_storage::db::query(
+            "SELECT profile,window_start,window_end FROM record_plans WHERE channel_id=? AND enabled=1",
+        )
+        .bind(channel)
+        .fetch_optional(&app.db)
+        .await
+        .map_err(internal);
+        update.failed |= still_due.is_err();
+        let still_due = still_due.ok().flatten().is_some_and(|r| {
+            parse_profile(&r.get::<String, _>("profile")) == profile
+                && in_window(
+                    current_local_hhmm(tz),
+                    &r.get::<String, _>("window_start"),
+                    &r.get::<String, _>("window_end"),
+                )
+        });
+        if still_due && media.start_record(&stream, 600).await {
+            self.0.lock().await.active.insert(
+                channel.to_owned(),
+                ActiveRecording {
+                    stream,
+                    profile,
+                    media,
+                },
+            );
+            update.started = true;
+        } else {
+            app.live.unpin_source(channel, profile, &reason).await;
+            update.failed |= still_due;
+        }
+        update
+    }
+
+    pub async fn reconcile_and_cleanup(&self, app: &App) -> Result<Value, Code> {
+        // Manual and scheduled passes must not both open the same source.
+        let _guard = self.1.lock().await;
+        let db = &app.db;
+        let tz = self.0.lock().await.tz_offset_min;
+        let now_hhmm = current_local_hhmm(tz);
+        let now = now_epoch();
         let plans = wvp_storage::db::query(
-            "SELECT channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes FROM record_plans",
+            "SELECT channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes,recording FROM record_plans",
         )
         .fetch_all(db)
         .await
-        .unwrap_or_default();
+        .map_err(internal)?;
 
-        let mut started = 0u64;
-        let mut stopped = 0u64;
-
+        // Include removed plans (including cascaded channel deletions). Process
+        // stops first, and bound the number of simultaneous device startups.
+        let mut jobs = HashMap::new();
+        for ch in self.0.lock().await.active.keys() {
+            jobs.insert(ch.clone(), (None, false));
+        }
         for row in &plans {
             let ch: String = row.get("channel_id");
-            let enabled = row.get::<i64, _>("enabled") != 0;
-            let profile = parse_profile(&row.get::<String, _>("profile"));
-            let w_start: String = row.get("window_start");
-            let w_end: String = row.get("window_end");
-            let should_record = enabled && in_window(now_hhmm, &w_start, &w_end);
-            let current = self.0.lock().await.active.get(&ch).cloned();
-
-            if should_record {
-                if current.is_none()
-                    && let Some(ref m) = media
-                    && let Some(stream) = live.pin_source(&ch, profile, &pin_reason(&ch)).await
-                {
-                    if m.start_record(&stream, 600).await {
-                        self.0.lock().await.active.insert(ch.clone(), (stream, profile));
-                        let _ = wvp_storage::db::query(
-                            "UPDATE record_plans SET recording=1,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
-                        )
-                        .bind(&ch)
-                        .execute(db)
-                        .await;
-                        started += 1;
-                    } else {
-                        live.unpin_source(&ch, profile, &pin_reason(&ch)).await;
+            let due = row.get::<i64, _>("enabled") != 0
+                && in_window(
+                    now_hhmm,
+                    &row.get::<String, _>("window_start"),
+                    &row.get::<String, _>("window_end"),
+                );
+            let profile = due.then(|| parse_profile(&row.get::<String, _>("profile")));
+            let recorded = row.get::<i64, _>("recording") != 0;
+            if due || recorded || jobs.contains_key(&ch) {
+                jobs.insert(ch, (profile, recorded));
+            }
+        }
+        let mut jobs: Vec<_> = jobs.into_iter().collect();
+        jobs.sort_by_key(|(_, (profile, _))| profile.is_some());
+        let mut remaining = jobs.into_iter();
+        let mut workers = tokio::task::JoinSet::new();
+        let (mut started, mut stopped, mut failed) = (0usize, 0usize, 0usize);
+        loop {
+            while workers.len() < 32 {
+                let Some((ch, (profile, recorded))) = remaining.next() else {
+                    break;
+                };
+                let app = app.clone();
+                workers.spawn(async move {
+                    let pool = &app.cloud_record;
+                    let mut result = pool.apply_plan(&app, &ch, profile).await;
+                    let active = pool.0.lock().await.active.contains_key(&ch);
+                    if active != recorded && wvp_storage::db::query(
+                        "UPDATE record_plans SET recording=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+                    ).bind(i64::from(active)).bind(&ch).execute(&app.db).await.map_err(internal).is_err() {
+                        result.failed = true;
                     }
+                    if result.failed {
+                        tracing::warn!(channel = %ch, "record plan requires retry");
+                    }
+                    result
+                });
+            }
+            match workers.join_next().await {
+                None => break,
+                Some(Ok(result)) => {
+                    started += usize::from(result.started);
+                    stopped += usize::from(result.stopped);
+                    failed += usize::from(result.failed);
                 }
-            } else if let Some((stream, prof)) = current {
-                if let Some(ref m) = media {
-                    let _ = m.stop_record(&stream).await;
+                Some(Err(error)) => {
+                    tracing::error!(%error, "record plan worker failed");
+                    failed += 1;
                 }
-                live.unpin_source(&ch, prof, &pin_reason(&ch)).await;
-                self.0.lock().await.active.remove(&ch);
-                let _ = wvp_storage::db::query(
-                    "UPDATE record_plans SET recording=0,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
-                )
-                .bind(&ch)
-                .execute(db)
-                .await;
-                stopped += 1;
             }
         }
 
         // Tiered non-blocking cleanup: (1) per-channel retention_days, (2) per-channel max_bytes, (3) global high watermark.
-        let (root, watermark) = {
+        let (root, watermark, zlm_prefix) = {
             let inner = self.0.lock().await;
-            (inner.record_root.clone(), inner.watermark_bytes)
+            (inner.record_root.clone(), inner.watermark_bytes, inner.zlm_prefix.clone())
         };
         let mut to_delete: Vec<(String, String)> = Vec::new();
 
@@ -510,14 +604,15 @@ impl CloudRecordPool {
             .await;
         }
 
-        json!({
+        Ok(json!({
             "started": started,
             "stopped": stopped,
+            "failed": failed,
             "deleted": deleted,
             "disk_alert": watermark > 0 && total_bytes >= watermark,
             "total_bytes": total_bytes,
             "watermark_bytes": watermark,
-        })
+        }))
     }
 }
 
@@ -629,9 +724,11 @@ pub async fn save_plan(
 
 pub async fn reconcile(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "device:add", "*").await?;
-    Ok(Json(
-        a.cloud_record.reconcile_and_cleanup(&a.db, &a.live).await,
-    ))
+    // Finish the pass even if the operator closes the browser during startup.
+    let result = tokio::spawn(async move { a.cloud_record.reconcile_and_cleanup(&a).await })
+        .await
+        .map_err(internal)??;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]

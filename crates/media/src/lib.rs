@@ -412,6 +412,18 @@ impl Media {
             .unwrap_or(30000);
         Some(local_port)
     }
+    pub async fn recording(&self, stream: &str) -> Option<bool> {
+        self.call(
+            "isRecording",
+            &[
+                ("type", "1"),
+                ("vhost", "__defaultVhost__"),
+                ("app", "rtp"),
+                ("stream", stream),
+            ],
+        )
+        .await?["status"].as_bool()
+    }
     pub async fn start_record(&self, stream: &str, max_second: u32) -> bool {
         let secs = max_second.clamp(10, 3600).to_string();
         self.call(
@@ -425,7 +437,7 @@ impl Media {
             ],
         )
         .await
-        .is_some()
+        .is_some_and(|v| v["result"].as_bool().unwrap_or(true))
     }
     pub async fn stop_record(&self, stream: &str) -> bool {
         self.call(
@@ -438,7 +450,7 @@ impl Media {
             ],
         )
         .await
-        .is_some()
+        .is_some_and(|v| v["result"].as_bool().unwrap_or(true))
     }
     pub async fn add_stream_proxy(
         &self,
