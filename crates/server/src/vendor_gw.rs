@@ -131,14 +131,14 @@ impl VendorPool {
         inner.media_override = Some(media);
     }
 
-    async fn resolve_media(&self, a: &App) -> Option<Media> {
+    async fn resolve_candidates(&self, a: &App, zone: &str) -> Vec<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
-                return Some(m);
+                return vec![m];
             }
         }
-        a.media.select_media(&a.db, &a.live, "lan", None, None).await
+        a.media.select_candidates(a, zone, None, None).await
     }
 
     async fn start_runtime(
@@ -265,14 +265,14 @@ impl VendorPool {
         a: &App,
         channel_id: &str,
     ) -> Result<(String, Media), Code> {
-        let row: Option<(String, String, String, String, i64)> = wvp_storage::db::query_as(
-            "SELECT c.stream_id,d.gateway_id,g.vendor,d.device_code,c.channel_no FROM vendor_channels c JOIN vendor_devices d ON d.id=c.vendor_device_id JOIN vendor_gateways g ON g.id=d.gateway_id WHERE c.channel_id=?",
+        let row: Option<(String, String, String, String, i64, String)> = wvp_storage::db::query_as(
+            "SELECT c.stream_id,d.gateway_id,g.vendor,d.device_code,c.channel_no,d.gb_device_id FROM vendor_channels c JOIN vendor_devices d ON d.id=c.vendor_device_id JOIN vendor_gateways g ON g.id=d.gateway_id WHERE c.channel_id=?",
         )
         .bind(channel_id)
         .fetch_optional(&a.db)
         .await
         .map_err(internal)?;
-        let Some((stream_id, gw_id, vendor, device_code, channel_no)) = row else {
+        let Some((stream_id, gw_id, vendor, device_code, channel_no, gb_device_id)) = row else {
             return Err(Code::NOT_FOUND);
         };
         let rtsp_url = if vendor == "hikvision_isup"
@@ -298,18 +298,28 @@ impl VendorPool {
         if rtsp_url.is_empty() {
             return Err(Code::BAD_GATEWAY);
         }
-        let media = self
-            .resolve_media(a)
-            .await
-            .ok_or(Code::SERVICE_UNAVAILABLE)?;
-        if media
-            .add_stream_proxy(&stream_id, &rtsp_url, 0, true, false)
-            .await
-            .is_none()
-        {
-            return Err(Code::BAD_GATEWAY);
+        let zone: String =
+            wvp_storage::db::query_scalar("SELECT network_zone FROM devices WHERE id=?")
+                .bind(&gb_device_id)
+                .fetch_optional(&a.db)
+                .await
+                .map_err(internal)?
+                .unwrap_or_else(|| "lan".into());
+        let candidates = self.resolve_candidates(a, &zone).await;
+        if candidates.is_empty() {
+            return Err(Code::SERVICE_UNAVAILABLE);
         }
-        Ok((stream_id, media))
+        for media in candidates {
+            let _slot = a.media.reserve(media.node_id());
+            if media
+                .add_stream_proxy(&stream_id, &rtsp_url, 0, true, false)
+                .await
+                .is_some()
+            {
+                return Ok((stream_id, media));
+            }
+        }
+        Err(Code::BAD_GATEWAY)
     }
 }
 

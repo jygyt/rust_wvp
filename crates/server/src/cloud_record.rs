@@ -221,6 +221,27 @@ impl CloudRecordPool {
         self.0.lock().await.record_root.clone()
     }
 
+    pub async fn sessions_for_node(&self, node_id: &str) -> Vec<Value> {
+        if node_id.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.0.lock().await;
+        inner
+            .active
+            .iter()
+            .filter(|(_, active)| active.media.node_id() == node_id)
+            .map(|(ch, active)| {
+                json!({
+                    "kind": "cloud_record",
+                    "channel_id": ch,
+                    "stream_id": active.stream,
+                    "profile": active.profile.as_str(),
+                    "status": "recording",
+                })
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub async fn configure_for_test(
         &self,

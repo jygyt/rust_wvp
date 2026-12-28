@@ -94,6 +94,14 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("active_dialogs", "stream_gen", "INTEGER NOT NULL DEFAULT 0"),
         ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
         ("cloud_records", "archive_status", "TEXT NOT NULL DEFAULT 'local'"),
+        ("media_nodes", "maintenance", "INTEGER NOT NULL DEFAULT 0"),
+        ("media_nodes", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+        ("media_nodes", "fail_threshold", "INTEGER NOT NULL DEFAULT 3"),
+        ("stream_proxies", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        ("stream_proxies", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+        ("push_streams", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        ("push_streams", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+        ("onvif_devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
     ] {
         ensure_column(db, table, col, def).await?;
     }

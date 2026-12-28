@@ -516,6 +516,7 @@ function Devices({
       "gb28181" | "jt808" | "onvif" | "vendor"
     >("gb28181"),
     [onvifOpen, setOnvifOpen] = useState(false),
+    [onvifRev, setOnvifRev] = useState(0),
     [aiOpen, setAiOpen] = useState(false),
     [initial, choose] = useState<Channel | null>(null),
     [recordJump, setRecordJump] = useState<{
@@ -1808,6 +1809,11 @@ function Devices({
                     canAdd={canAdd}
                     canPlay={canPlay}
                     channels={channels}
+                    initialStatus={
+                      statusFilter === "offline" || statusFilter === "online"
+                        ? statusFilter
+                        : "all"
+                    }
                     onPlay={(channel) => {
                       choose(channel);
                       view("live");
@@ -1821,6 +1827,12 @@ function Devices({
                     canAdd={canAdd}
                     canPlay={canPlay}
                     channels={channels}
+                    refreshKey={onvifRev}
+                    initialStatus={
+                      statusFilter === "offline" || statusFilter === "online"
+                        ? statusFilter
+                        : "all"
+                    }
                     onPlay={(channel) => {
                       choose(channel);
                       view("live");
@@ -2330,6 +2342,7 @@ function Devices({
                   onClose={() => setOnvifOpen(false)}
                   onEnrolled={() => {
                     setDeviceProto("onvif");
+                    setOnvifRev((n) => n + 1);
                     void load();
                   }}
                 />

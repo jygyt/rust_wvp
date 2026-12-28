@@ -95,14 +95,72 @@ impl TalkPool {
         self.0.lock().await.media_override = Some(media);
     }
 
-    async fn resolve_media(&self) -> Option<Media> {
+    async fn resolve_candidates(&self, a: &App, zone: &str) -> Vec<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
-                return Some(m);
+                return vec![m];
             }
         }
-        Media::load().await
+        a.media.select_candidates(a, zone, None, None).await
+    }
+
+    pub async fn active_count_by_node(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        let inner = self.0.lock().await;
+        for s in inner.sessions.values() {
+            if let Some(ref m) = s.media
+                && !m.node_id().is_empty()
+            {
+                *counts.entry(m.node_id().to_owned()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    pub async fn sessions_for_node(&self, node_id: &str) -> Vec<Value> {
+        if node_id.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.0.lock().await;
+        inner
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.media.as_ref().is_some_and(|m| m.node_id() == node_id))
+            .map(|(ch, s)| {
+                json!({
+                    "kind": "talk",
+                    "channel_id": ch,
+                    "stream_id": s.stream,
+                    "account": s.account,
+                    "mode": s.mode.as_str(),
+                    "device_connected": s.device_connected,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn evict_node(&self, presence: &sip::Shared, node_id: &str) -> usize {
+        if node_id.is_empty() {
+            return 0;
+        }
+        let removed: Vec<TalkSession> = {
+            let mut inner = self.0.lock().await;
+            let keys: Vec<String> = inner
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.media.as_ref().is_some_and(|m| m.node_id() == node_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| inner.sessions.remove(&k))
+                .collect()
+        };
+        let count = removed.len();
+        for s in removed {
+            teardown_session(presence, s).await;
+        }
+        count
     }
 
     async fn sweep_expired(&self, presence: &sip::Shared) {
@@ -282,11 +340,18 @@ pub async fn start(
         .ssrc_domain(&device_id)
         .ok_or_else(|| err(Code::CONFLICT, "device_offline"))?;
 
-    let media = a
-        .talk
-        .resolve_media()
-        .await
-        .ok_or_else(|| err(Code::SERVICE_UNAVAILABLE, "media_unavailable"))?;
+    let dev_zone: String =
+        wvp_storage::db::query_scalar("SELECT network_zone FROM devices WHERE id=?")
+            .bind(&device_id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(|e| err(internal(e), "db_error"))?
+            .unwrap_or_else(|| "lan".into());
+
+    let candidates = a.talk.resolve_candidates(&a, &dev_zone).await;
+    let Some(first_media) = candidates.first().cloned() else {
+        return Err(err(Code::SERVICE_UNAVAILABLE, "media_unavailable"));
+    };
 
     let stream = format!("wvp_talk_{}", rand_hex());
     let ssrc = format!("0{domain}{:04}", rand::random::<u32>() % 10000);
@@ -325,7 +390,7 @@ pub async fn start(
                 since_ms,
                 expires: now + TALK_TTL,
                 talk_tokens: vec![(talk_token.clone(), now + Duration::from_secs(30))],
-                media: Some(media.clone()),
+                media: Some(first_media),
                 zlm_sessions: HashSet::new(),
                 device_connected: false,
                 dialog: None,
@@ -333,13 +398,27 @@ pub async fn start(
         );
     }
 
-    let recv_port = media.open(&stream, &ssrc).await.unwrap_or(0);
-    if recv_port == 0 {
+    let mut chosen = None;
+    for cand in candidates {
+        let _resv = a.media.reserve(cand.node_id());
+        if let Some(port) = cand.open(&stream, &ssrc).await
+            && port > 0
+        {
+            chosen = Some((cand, port));
+            break;
+        }
+    }
+    let Some((media, recv_port)) = chosen else {
         let removed = a.talk.0.lock().await.sessions.remove(&channel_id);
         if let Some(s) = removed {
             teardown_session(&a.presence, s).await;
         }
         return Err(err(Code::SERVICE_UNAVAILABLE, "rtp_port_failed"));
+    };
+    if let Some(s) = a.talk.0.lock().await.sessions.get_mut(&channel_id)
+        && s.lease == lease
+    {
+        s.media = Some(media.clone());
     }
 
     if p.mode == TalkMode::Broadcast {

@@ -3521,6 +3521,21 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     srv_b.abort();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
+    // Consecutive-failure threshold (default 3): first 2 probes mark node-b degraded without evicting,
+    // 3rd consecutive failure transitions node-b offline and evicts orphan sessions.
+    for _ in 0..2 {
+        let p = call(&a, "media/nodes/probe", &admin, Some(json!({}))).await;
+        assert_eq!(p.status(), 200);
+        let pj: Value = serde_json::from_slice(
+            &axum::body::to_bytes(p.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pj["online"], 1);
+        assert_eq!(pj["degraded"], 1);
+        assert_eq!(pj["offline"], 0);
+        assert_eq!(pj["evicted_sessions"], 0);
+    }
+
     let fail_probe = call(&a, "media/nodes/probe", &admin, Some(json!({}))).await;
     assert_eq!(fail_probe.status(), 200);
     let fp: Value = serde_json::from_slice(
@@ -9764,3 +9779,5 @@ async fn postgres_directory_pages_and_scopes() {
 }
 
 mod recording;
+mod media_scheduling;
+mod onvif_zones;

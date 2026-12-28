@@ -1138,12 +1138,12 @@ async fn handle_parent_invite(
         active_pin = Some(pin_reason.clone());
         existing
     } else if source_type == "proxy" {
-        let Ok((st, m, _)) = ctx.streams.ensure_proxy_for_live(&ctx.db, &channel_id).await else {
+        let Ok((st, m, _)) = ctx.streams.ensure_proxy_for_live(&ctx.app, &channel_id).await else {
             return msg.response("480 Temporarily Unavailable", "", "");
         };
         (st, m)
     } else if source_type == "push" {
-        let Ok((st, m)) = ctx.streams.push_info_for_live(&ctx.db, &channel_id).await else {
+        let Ok((st, m)) = ctx.streams.push_info_for_live(&ctx.app, &channel_id).await else {
             return msg.response("480 Temporarily Unavailable", "", "");
         };
         (st, m)

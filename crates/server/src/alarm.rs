@@ -187,14 +187,19 @@ impl AlarmPool {
         inner.media_override = Some(media);
     }
 
-    async fn resolve_media(&self) -> Option<Media> {
+    #[cfg(test)]
+    pub async fn set_snap_root_for_test(&self, snap_root: PathBuf) {
+        self.0.lock().await.snap_root = snap_root;
+    }
+
+    async fn resolve_media(&self, active_media: Media) -> Media {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
-                return Some(m);
+                return m;
             }
         }
-        Media::load().await
+        active_media
     }
 
     pub async fn ingest_alarm(
@@ -267,11 +272,11 @@ impl AlarmPool {
                 .await;
         }
 
-        // Trigger ZLM getSnap if channel has an active ready stream.
+        // Trigger ZLM getSnap on the active stream's actual media node.
         if !channel_id.is_empty()
             && let Some((stream, active_media)) = live.stream_for_channel(&channel_id).await
         {
-            let media = self.resolve_media().await.unwrap_or(active_media);
+            let media = self.resolve_media(active_media).await;
             let stream_url = media.local_stream_url(&stream);
             if let Some(bytes) = media.get_snap(&stream_url, 5, 5).await {
                 let root = self.0.lock().await.snap_root.clone();

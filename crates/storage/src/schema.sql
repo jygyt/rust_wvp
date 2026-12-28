@@ -219,6 +219,8 @@ CREATE TABLE IF NOT EXISTS stream_proxies(
   enable_hls INTEGER NOT NULL DEFAULT 1,
   enable_mp4 INTEGER NOT NULL DEFAULT 0,
   gb_code TEXT NOT NULL DEFAULT '',
+  network_zone TEXT NOT NULL DEFAULT 'lan',
+  zlm_node TEXT NOT NULL DEFAULT '',
   proxy_key TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'idle',
   retries INTEGER NOT NULL DEFAULT 0,
@@ -236,6 +238,8 @@ CREATE TABLE IF NOT EXISTS push_streams(
   publish_key TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
   gb_code TEXT NOT NULL DEFAULT '',
+  network_zone TEXT NOT NULL DEFAULT 'lan',
+  zlm_node TEXT NOT NULL DEFAULT '',
   online INTEGER NOT NULL DEFAULT 0,
   last_publish INTEGER,
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -306,8 +310,11 @@ CREATE TABLE IF NOT EXISTS media_nodes(
   webrtc_ice_ip TEXT NOT NULL DEFAULT '',
   hook_base_url TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1,
+  maintenance INTEGER NOT NULL DEFAULT 0,
   auto_config INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'unknown',
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  fail_threshold INTEGER NOT NULL DEFAULT 3,
   zlm_node_id TEXT NOT NULL DEFAULT '',
   active_streams INTEGER NOT NULL DEFAULT 0,
   bandwidth_kbps INTEGER NOT NULL DEFAULT 0,
@@ -457,8 +464,18 @@ CREATE TABLE IF NOT EXISTS onvif_devices(
   recording_xaddr TEXT NOT NULL DEFAULT '',
   replay_xaddr TEXT NOT NULL DEFAULT '',
   gb_device_id TEXT NOT NULL UNIQUE,
+  network_zone TEXT NOT NULL DEFAULT 'lan',
   status TEXT NOT NULL DEFAULT 'online',
   last_seen INTEGER,
+  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS onvif_relays(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  target TEXT NOT NULL UNIQUE,
+  network_zone TEXT NOT NULL DEFAULT 'lan',
+  note TEXT NOT NULL DEFAULT '',
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

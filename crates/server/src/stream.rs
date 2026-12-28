@@ -136,14 +136,56 @@ impl StreamPool {
         self.0.lock().await.media_override = Some(media);
     }
 
-    pub async fn resolve_media(&self) -> Option<Media> {
+    pub async fn resolve_candidates(
+        &self,
+        a: &App,
+        zone: &str,
+        preferred_node: Option<&str>,
+    ) -> Vec<Media> {
+        #[cfg(test)]
+        {
+            if let Some(m) = self.0.lock().await.media_override.clone() {
+                return vec![m];
+            }
+        }
+        let mut out = Vec::new();
+        let pref = preferred_node.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(nid) = pref
+            && let Some(m) = a.media.healthy_media_by_id(&a.db, nid, zone).await
+        {
+            out.push(m);
+        }
+        for cand in a.media.select_candidates(a, zone, None, None).await {
+            if pref.is_some_and(|nid| cand.node_id() == nid) {
+                continue;
+            }
+            out.push(cand);
+        }
+        out
+    }
+
+    pub async fn resolve_node_media(
+        &self,
+        a: &App,
+        node_id: &str,
+        zone: &str,
+    ) -> Option<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
                 return Some(m);
             }
         }
-        Media::load().await
+        if !node_id.trim().is_empty()
+            && let Some(m) = a.media.media_by_id_for_zone(&a.db, node_id.trim(), zone).await
+        {
+            return Some(m);
+        }
+        a.media
+            .select_candidates(a, zone, None, None)
+            .await
+            .into_iter()
+            .next()
     }
 
     pub async fn has_enabled_proxy(&self, db: &DbPool, stream_id: &str) -> bool {
@@ -162,6 +204,7 @@ impl StreamPool {
         live: &crate::live::Pool,
         stream_id: &str,
         supplied_key: &str,
+        zlm_node: &str,
     ) -> bool {
         if supplied_key.is_empty() {
             return false;
@@ -182,9 +225,11 @@ impl StreamPool {
         }
         let now = now_epoch();
         let _ = wvp_storage::db::query(
-            "UPDATE push_streams SET online=1,last_publish=?,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
+            "UPDATE push_streams SET online=1,last_publish=?,zlm_node=CASE WHEN ?!='' THEN ? ELSE zlm_node END,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
         )
         .bind(now)
+        .bind(zlm_node)
+        .bind(zlm_node)
         .bind(stream_id)
         .execute(db)
         .await;
@@ -198,14 +243,22 @@ impl StreamPool {
         true
     }
 
-    pub async fn on_stream_changed(&self, db: &DbPool, stream_id: &str, online: bool) {
+    pub async fn on_stream_changed(
+        &self,
+        db: &DbPool,
+        stream_id: &str,
+        online: bool,
+        zlm_node: &str,
+    ) {
         if stream_id.starts_with("wvp_push_") {
             let now = now_epoch();
             if online {
                 let _ = wvp_storage::db::query(
-                    "UPDATE push_streams SET online=1,last_publish=?,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
+                    "UPDATE push_streams SET online=1,last_publish=?,zlm_node=CASE WHEN ?!='' THEN ? ELSE zlm_node END,updated=CURRENT_TIMESTAMP WHERE stream_id=?",
                 )
                 .bind(now)
+                .bind(zlm_node)
+                .bind(zlm_node)
                 .bind(stream_id)
                 .execute(db)
                 .await;
@@ -280,12 +333,12 @@ impl StreamPool {
         }
     }
 
-    pub async fn start_proxy_by_id(&self, db: &DbPool, id: &str) -> Result<&'static str, Code> {
+    pub async fn start_proxy_by_id(&self, a: &App, id: &str) -> Result<&'static str, Code> {
         let row = wvp_storage::db::query(
-            "SELECT stream_id,url,rtp_type,enable_hls,enable_mp4,enabled FROM stream_proxies WHERE id=?",
+            "SELECT stream_id,url,rtp_type,enable_hls,enable_mp4,enabled,network_zone,zlm_node FROM stream_proxies WHERE id=?",
         )
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&a.db)
         .await
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)?;
@@ -297,45 +350,52 @@ impl StreamPool {
         let rtp_type: i64 = row.get("rtp_type");
         let enable_hls = row.get::<i64, _>("enable_hls") != 0;
         let enable_mp4 = row.get::<i64, _>("enable_mp4") != 0;
-        let media = self.resolve_media().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
-        match media
-            .add_stream_proxy(&stream_id, &url, rtp_type, enable_hls, enable_mp4)
-            .await
-        {
-            Some(key) => {
+        let zone: String = row.get("network_zone");
+        let prev_node: String = row.get("zlm_node");
+        let candidates = self
+            .resolve_candidates(a, &zone, (!prev_node.is_empty()).then_some(prev_node.as_str()))
+            .await;
+        if candidates.is_empty() {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
+        for media in candidates {
+            let _slot = a.media.reserve(media.node_id());
+            if let Some(key) = media
+                .add_stream_proxy(&stream_id, &url, rtp_type, enable_hls, enable_mp4)
+                .await
+            {
                 let _ = wvp_storage::db::query(
-                    "UPDATE stream_proxies SET proxy_key=?,status='pulling',last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
+                    "UPDATE stream_proxies SET proxy_key=?,zlm_node=?,status='pulling',last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(&key)
+                .bind(media.node_id())
                 .bind(id)
-                .execute(db)
+                .execute(&a.db)
                 .await;
-                Ok("pulling")
-            }
-            None => {
-                let _ = wvp_storage::db::query(
-                    "UPDATE stream_proxies SET status='error',last_error='拉流代理调用失败',updated=CURRENT_TIMESTAMP WHERE id=?",
-                )
-                .bind(id)
-                .execute(db)
-                .await;
-                Err(Code::BAD_GATEWAY)
+                return Ok("pulling");
             }
         }
-    }
-
-    pub async fn stop_proxy_by_id(&self, db: &DbPool, id: &str) -> Result<(), Code> {
-        let row: Option<(String, String, String, i64)> = wvp_storage::db::query_as(
-            "SELECT channel_id,stream_id,proxy_key,enabled FROM stream_proxies WHERE id=?",
+        let _ = wvp_storage::db::query(
+            "UPDATE stream_proxies SET status='error',last_error='拉流代理调用失败',updated=CURRENT_TIMESTAMP WHERE id=?",
         )
         .bind(id)
-        .fetch_optional(db)
+        .execute(&a.db)
+        .await;
+        Err(Code::BAD_GATEWAY)
+    }
+
+    pub async fn stop_proxy_by_id(&self, a: &App, id: &str) -> Result<(), Code> {
+        let row: Option<(String, String, String, i64, String, String)> = wvp_storage::db::query_as(
+            "SELECT channel_id,stream_id,proxy_key,enabled,network_zone,zlm_node FROM stream_proxies WHERE id=?",
+        )
+        .bind(id)
+        .fetch_optional(&a.db)
         .await
         .map_err(internal)?;
-        let Some((channel_id, stream_id, proxy_key, enabled)) = row else {
+        let Some((channel_id, stream_id, proxy_key, enabled, zone, zlm_node)) = row else {
             return Err(Code::NOT_FOUND);
         };
-        if let Some(media) = self.resolve_media().await {
+        if let Some(media) = self.resolve_node_media(a, &zlm_node, &zone).await {
             let key = if proxy_key.is_empty() {
                 format!("__defaultVhost__/rtp/{stream_id}")
             } else {
@@ -345,31 +405,31 @@ impl StreamPool {
         }
         let next_status = if enabled != 0 { "idle" } else { "disabled" };
         let _ = wvp_storage::db::query(
-            "UPDATE stream_proxies SET proxy_key='',status=?,updated=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE stream_proxies SET proxy_key='',zlm_node='',status=?,updated=CURRENT_TIMESTAMP WHERE id=?",
         )
         .bind(next_status)
         .bind(id)
-        .execute(db)
+        .execute(&a.db)
         .await;
         let _ = wvp_storage::db::query(
             "UPDATE channels SET status='OFF',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
         )
         .bind(channel_id)
-        .execute(db)
+        .execute(&a.db)
         .await;
         Ok(())
     }
 
     pub async fn ensure_proxy_for_live(
         &self,
-        db: &DbPool,
+        a: &App,
         channel_id: &str,
     ) -> Result<(String, Media, bool), Code> {
         let row = wvp_storage::db::query(
-            "SELECT id,stream_id,url,rtp_type,enable_hls,enable_mp4,enabled,on_demand,proxy_key,status FROM stream_proxies WHERE channel_id=?",
+            "SELECT id,stream_id,url,rtp_type,enable_hls,enable_mp4,enabled,on_demand,proxy_key,status,network_zone,zlm_node FROM stream_proxies WHERE channel_id=?",
         )
         .bind(channel_id)
-        .fetch_optional(db)
+        .fetch_optional(&a.db)
         .await
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)?;
@@ -385,68 +445,92 @@ impl StreamPool {
         let on_demand = row.get::<i64, _>("on_demand") != 0;
         let proxy_key: String = row.get("proxy_key");
         let status: String = row.get("status");
-        let media = self.resolve_media().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let zone: String = row.get("network_zone");
+        let zlm_node: String = row.get("zlm_node");
 
-        if proxy_key.is_empty() || matches!(status.as_str(), "idle" | "error" | "reconnecting") {
-            let key = media
+        let need_start =
+            proxy_key.is_empty() || matches!(status.as_str(), "idle" | "error" | "reconnecting");
+        if !need_start
+            && let Some(media) = self.resolve_node_media(a, &zlm_node, &zone).await
+        {
+            return Ok((stream_id, media, on_demand));
+        }
+
+        let candidates = self
+            .resolve_candidates(
+                a,
+                &zone,
+                (!zlm_node.is_empty()).then_some(zlm_node.as_str()),
+            )
+            .await;
+        if candidates.is_empty() {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
+        for media in candidates {
+            let _slot = a.media.reserve(media.node_id());
+            if let Some(key) = media
                 .add_stream_proxy(&stream_id, &url, rtp_type, enable_hls, enable_mp4)
                 .await
-                .ok_or(Code::BAD_GATEWAY)?;
-            let _ = wvp_storage::db::query(
-                "UPDATE stream_proxies SET proxy_key=?,status='pulling',last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
-            )
-            .bind(key)
-            .bind(&id)
-            .execute(db)
-            .await;
+            {
+                let _ = wvp_storage::db::query(
+                    "UPDATE stream_proxies SET proxy_key=?,zlm_node=?,status='pulling',last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
+                )
+                .bind(key)
+                .bind(media.node_id())
+                .bind(&id)
+                .execute(&a.db)
+                .await;
+                return Ok((stream_id, media, on_demand));
+            }
         }
-        Ok((stream_id, media, on_demand))
+        Err(Code::BAD_GATEWAY)
     }
 
-    pub async fn on_proxy_live_stopped(&self, db: &DbPool, channel_id: &str) {
+    pub async fn on_proxy_live_stopped(&self, a: &App, channel_id: &str) {
         let row: Option<(String, i64)> =
             wvp_storage::db::query_as("SELECT id,on_demand FROM stream_proxies WHERE channel_id=?")
                 .bind(channel_id)
-                .fetch_optional(db)
+                .fetch_optional(&a.db)
                 .await
                 .ok()
                 .flatten();
         if let Some((id, on_demand)) = row
             && on_demand != 0
         {
-            let _ = self.stop_proxy_by_id(db, &id).await;
+            let _ = self.stop_proxy_by_id(a, &id).await;
         }
     }
 
     pub async fn push_info_for_live(
         &self,
-        db: &DbPool,
+        a: &App,
         channel_id: &str,
     ) -> Result<(String, Media), Code> {
-        let row: Option<(String, i64)> =
-            wvp_storage::db::query_as("SELECT stream_id,enabled FROM push_streams WHERE channel_id=?")
-                .bind(channel_id)
-                .fetch_optional(db)
-                .await
-                .map_err(internal)?;
-        let Some((stream_id, enabled)) = row else {
+        let row: Option<(String, i64, String, String)> = wvp_storage::db::query_as(
+            "SELECT stream_id,enabled,network_zone,zlm_node FROM push_streams WHERE channel_id=?",
+        )
+        .bind(channel_id)
+        .fetch_optional(&a.db)
+        .await
+        .map_err(internal)?;
+        let Some((stream_id, enabled, zone, zlm_node)) = row else {
             return Err(Code::NOT_FOUND);
         };
         if enabled == 0 {
             return Err(Code::CONFLICT);
         }
-        let media = self.resolve_media().await.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let media = self
+            .resolve_node_media(a, &zlm_node, &zone)
+            .await
+            .ok_or(Code::SERVICE_UNAVAILABLE)?;
         Ok((stream_id, media))
     }
 
-    pub async fn reconcile(&self, db: &DbPool) -> Value {
-        let Some(media) = self.resolve_media().await else {
-            return json!({"checked": 0, "online": 0, "reconnected": 0, "failed": 0});
-        };
+    pub async fn reconcile(&self, a: &App) -> Value {
         let rows = wvp_storage::db::query(
-            "SELECT id,channel_id,stream_id,url,rtp_type,enable_hls,enable_mp4,retries FROM stream_proxies WHERE enabled=1 AND on_demand=0",
+            "SELECT id,channel_id,stream_id,url,rtp_type,enable_hls,enable_mp4,retries,network_zone,zlm_node FROM stream_proxies WHERE enabled=1 AND on_demand=0",
         )
-        .fetch_all(db)
+        .fetch_all(&a.db)
         .await
         .unwrap_or_default();
 
@@ -464,57 +548,85 @@ impl StreamPool {
             let enable_hls = r.get::<i64, _>("enable_hls") != 0;
             let enable_mp4 = r.get::<i64, _>("enable_mp4") != 0;
             let retries: i64 = r.get("retries");
+            let zone: String = r.get("network_zone");
+            let zlm_node: String = r.get("zlm_node");
 
-            if media.online(&stream_id).await == Some(true) {
+            let current_media = if !zlm_node.is_empty() {
+                a.media.healthy_media_by_id(&a.db, &zlm_node, &zone).await
+            } else {
+                None
+            };
+            #[cfg(test)]
+            let current_media = match self.0.lock().await.media_override.clone() {
+                Some(m) => Some(m),
+                None => current_media,
+            };
+
+            if let Some(ref media) = current_media
+                && media.online(&stream_id).await == Some(true)
+            {
                 online += 1;
                 let _ = wvp_storage::db::query(
                     "UPDATE stream_proxies SET status='online',retries=0,last_error='',last_online=?,updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
                 .bind(now_epoch())
                 .bind(&id)
-                .execute(db)
+                .execute(&a.db)
                 .await;
                 let _ = wvp_storage::db::query(
                     "UPDATE channels SET status='ON',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
                 )
                 .bind(&channel_id)
-                .execute(db)
+                .execute(&a.db)
                 .await;
-            } else {
-                let next_retries = retries + 1;
-                match media
+                continue;
+            }
+
+            let next_retries = retries + 1;
+            let candidates = self
+                .resolve_candidates(
+                    a,
+                    &zone,
+                    (!zlm_node.is_empty()).then_some(zlm_node.as_str()),
+                )
+                .await;
+            let mut ok = false;
+            for media in candidates {
+                let _slot = a.media.reserve(media.node_id());
+                if let Some(key) = media
                     .add_stream_proxy(&stream_id, &url, rtp_type, enable_hls, enable_mp4)
                     .await
                 {
-                    Some(key) => {
-                        reconnected += 1;
-                        let _ = wvp_storage::db::query(
-                            "UPDATE stream_proxies SET proxy_key=?,status='reconnecting',retries=?,last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
-                        )
-                        .bind(key)
-                        .bind(next_retries)
-                        .bind(&id)
-                        .execute(db)
-                        .await;
-                    }
-                    None => {
-                        failed += 1;
-                        let _ = wvp_storage::db::query(
-                            "UPDATE stream_proxies SET status='error',retries=?,last_error='重连拉流失败',updated=CURRENT_TIMESTAMP WHERE id=?",
-                        )
-                        .bind(next_retries)
-                        .bind(&id)
-                        .execute(db)
-                        .await;
-                    }
+                    reconnected += 1;
+                    ok = true;
+                    let _ = wvp_storage::db::query(
+                        "UPDATE stream_proxies SET proxy_key=?,zlm_node=?,status='reconnecting',retries=?,last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
+                    )
+                    .bind(key)
+                    .bind(media.node_id())
+                    .bind(next_retries)
+                    .bind(&id)
+                    .execute(&a.db)
+                    .await;
+                    break;
                 }
+            }
+            if !ok {
+                failed += 1;
                 let _ = wvp_storage::db::query(
-                    "UPDATE channels SET status='OFF',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+                    "UPDATE stream_proxies SET status='error',retries=?,last_error='重连拉流失败',updated=CURRENT_TIMESTAMP WHERE id=?",
                 )
-                .bind(&channel_id)
-                .execute(db)
+                .bind(next_retries)
+                .bind(&id)
+                .execute(&a.db)
                 .await;
             }
+            let _ = wvp_storage::db::query(
+                "UPDATE channels SET status='OFF',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
+            )
+            .bind(&channel_id)
+            .execute(&a.db)
+            .await;
         }
         json!({
             "checked": checked,
@@ -545,7 +657,7 @@ pub async fn list_proxies(
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
     let rows = wvp_storage::db::query(
-        "SELECT id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,status,retries,last_error,last_online,created,updated FROM stream_proxies ORDER BY created DESC, id DESC",
+        "SELECT id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,network_zone,zlm_node,status,retries,last_error,last_online,created,updated FROM stream_proxies ORDER BY created DESC, id DESC",
     )
     .fetch_all(&a.db)
     .await
@@ -615,6 +727,8 @@ pub async fn list_proxies(
             "enable_hls": r.get::<i64, _>("enable_hls") != 0,
             "enable_mp4": r.get::<i64, _>("enable_mp4") != 0,
             "gb_code": gb_code,
+            "network_zone": r.get::<String, _>("network_zone"),
+            "zlm_node": r.get::<String, _>("zlm_node"),
             "status": status,
             "retries": r.get::<i64, _>("retries"),
             "last_error": r.get::<String, _>("last_error"),
@@ -650,6 +764,9 @@ pub async fn list_proxies(
 fn yes() -> bool {
     true
 }
+fn default_zone() -> String {
+    "lan".into()
+}
 
 #[derive(Deserialize)]
 pub struct CreateProxyInput {
@@ -667,6 +784,8 @@ pub struct CreateProxyInput {
     enable_mp4: bool,
     #[serde(default)]
     gb_code: String,
+    #[serde(default = "default_zone")]
+    network_zone: String,
 }
 
 pub async fn create_proxy(
@@ -678,10 +797,12 @@ pub async fn create_proxy(
     let name = p.name.trim();
     let url = p.url.trim();
     let gb_code = p.gb_code.trim();
+    let zone = p.network_zone.trim();
     if !(1..=80).contains(&name.chars().count())
         || !valid_pull_url(url)
         || !(0..=2).contains(&p.rtp_type)
         || !valid_gb_code(gb_code)
+        || !crate::media_pool::valid_zone(zone)
     {
         return Err(Code::BAD_REQUEST);
     }
@@ -711,7 +832,7 @@ pub async fn create_proxy(
     .await
     .map_err(internal)?;
     wvp_storage::db::query(
-        "INSERT INTO stream_proxies(id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO stream_proxies(id,channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,network_zone,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&channel_id)
@@ -724,6 +845,7 @@ pub async fn create_proxy(
     .bind(i64::from(p.enable_hls))
     .bind(i64::from(p.enable_mp4))
     .bind(gb_code)
+    .bind(zone)
     .bind(initial_status)
     .execute(&mut tx)
     .await
@@ -732,20 +854,29 @@ pub async fn create_proxy(
 
     let mut status = initial_status;
     if p.enabled && !p.on_demand {
-        match a.streams.start_proxy_by_id(&a.db, &id).await {
+        match a.streams.start_proxy_by_id(&a, &id).await {
             Ok(st) => status = st,
             Err(_) => status = "error",
         }
     }
+    let zlm_node: String =
+        wvp_storage::db::query_scalar("SELECT zlm_node FROM stream_proxies WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
     audit::record(
         &a.db,
         &actor,
         "stream.proxy.add",
         &id,
         &format!(
-            "url={} on_demand={} gb={}",
+            "url={} on_demand={} zone={} gb={}",
             redact_url(url),
             p.on_demand,
+            zone,
             gb_code
         ),
     )
@@ -764,6 +895,8 @@ pub async fn create_proxy(
             "enable_hls": p.enable_hls,
             "enable_mp4": p.enable_mp4,
             "gb_code": gb_code,
+            "network_zone": zone,
+            "zlm_node": zlm_node,
             "status": status,
             "retries": 0,
             "last_error": "",
@@ -789,6 +922,8 @@ pub struct UpdateProxyInput {
     enable_mp4: Option<bool>,
     #[serde(default)]
     gb_code: Option<String>,
+    #[serde(default)]
+    network_zone: Option<String>,
 }
 
 pub async fn update_proxy(
@@ -798,7 +933,7 @@ pub async fn update_proxy(
     Json(p): Json<UpdateProxyInput>,
 ) -> Result<Code, Code> {
     let row = wvp_storage::db::query(
-        "SELECT channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code FROM stream_proxies WHERE id=?",
+        "SELECT channel_id,name,stream_id,url,rtp_type,enabled,on_demand,enable_hls,enable_mp4,gb_code,network_zone FROM stream_proxies WHERE id=?",
     )
     .bind(&id)
     .fetch_optional(&a.db)
@@ -851,6 +986,16 @@ pub async fn update_proxy(
         }
         None => row.get("gb_code"),
     };
+    let next_zone = match p.network_zone {
+        Some(z) => {
+            let t = z.trim();
+            if !crate::media_pool::valid_zone(t) {
+                return Err(Code::BAD_REQUEST);
+            }
+            t.to_owned()
+        }
+        None => row.get("network_zone"),
+    };
     if gb_code_taken(&a.db, &next_gb, Some(&id), None).await? {
         return Err(Code::CONFLICT);
     }
@@ -869,7 +1014,7 @@ pub async fn update_proxy(
         .await
         .map_err(internal)?;
     wvp_storage::db::query(
-        "UPDATE stream_proxies SET name=?,url=?,rtp_type=?,enabled=?,on_demand=?,enable_hls=?,enable_mp4=?,gb_code=?,updated=CURRENT_TIMESTAMP WHERE id=?",
+        "UPDATE stream_proxies SET name=?,url=?,rtp_type=?,enabled=?,on_demand=?,enable_hls=?,enable_mp4=?,gb_code=?,network_zone=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&next_name)
     .bind(&next_url)
@@ -879,6 +1024,7 @@ pub async fn update_proxy(
     .bind(i64::from(next_hls))
     .bind(i64::from(next_mp4))
     .bind(&next_gb)
+    .bind(&next_zone)
     .bind(&id)
     .execute(&mut tx)
     .await
@@ -886,11 +1032,11 @@ pub async fn update_proxy(
     tx.commit().await.map_err(internal)?;
 
     if !next_enabled {
-        let _ = a.streams.stop_proxy_by_id(&a.db, &id).await;
+        let _ = a.streams.stop_proxy_by_id(&a, &id).await;
         a.live.revoke_channel(&channel_id).await;
     } else if !next_on_demand {
-        let _ = a.streams.stop_proxy_by_id(&a.db, &id).await;
-        let _ = a.streams.start_proxy_by_id(&a.db, &id).await;
+        let _ = a.streams.stop_proxy_by_id(&a, &id).await;
+        let _ = a.streams.start_proxy_by_id(&a, &id).await;
     }
     audit::record(
         &a.db,
@@ -898,9 +1044,10 @@ pub async fn update_proxy(
         "stream.proxy.update",
         &id,
         &format!(
-            "enabled={} on_demand={} url={} gb={}",
+            "enabled={} on_demand={} zone={} url={} gb={}",
             next_enabled,
             next_on_demand,
+            next_zone,
             redact_url(&next_url),
             next_gb
         ),
@@ -921,7 +1068,7 @@ pub async fn start_proxy(
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)?;
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
-    let status = a.streams.start_proxy_by_id(&a.db, &id).await?;
+    let status = a.streams.start_proxy_by_id(&a, &id).await?;
     audit::record(&a.db, &actor, "stream.proxy.start", &id, status).await;
     Ok(Json(json!({"status": status})))
 }
@@ -938,7 +1085,7 @@ pub async fn stop_proxy(
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)?;
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
-    a.streams.stop_proxy_by_id(&a.db, &id).await?;
+    a.streams.stop_proxy_by_id(&a, &id).await?;
     a.live.revoke_channel(&ch).await;
     audit::record(&a.db, &actor, "stream.proxy.stop", &id, "").await;
     Ok(Code::OK)
@@ -956,7 +1103,7 @@ pub async fn delete_proxy(
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)?;
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
-    let _ = a.streams.stop_proxy_by_id(&a.db, &id).await;
+    let _ = a.streams.stop_proxy_by_id(&a, &id).await;
     a.live.revoke_channel(&ch).await;
     let mut tx = a.db.begin().await.map_err(internal)?;
     wvp_storage::db::query("DELETE FROM stream_proxies WHERE id=?")
@@ -982,12 +1129,11 @@ pub async fn list_push(
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
     let rows = wvp_storage::db::query(
-        "SELECT id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online,last_publish,created,updated FROM push_streams ORDER BY created DESC, id DESC",
+        "SELECT id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,network_zone,zlm_node,online,last_publish,created,updated FROM push_streams ORDER BY created DESC, id DESC",
     )
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
-    let media = a.streams.resolve_media().await;
     let kw = pq
         .q
         .as_deref()
@@ -1015,6 +1161,8 @@ pub async fn list_push(
         let enabled = r.get::<i64, _>("enabled") != 0;
         let online = r.get::<i64, _>("online") != 0;
         let gb_code: String = r.get("gb_code");
+        let zone: String = r.get("network_zone");
+        let zlm_node: String = r.get("zlm_node");
         cnt_total += 1;
         if !enabled {
             cnt_disabled += 1;
@@ -1041,6 +1189,7 @@ pub async fn list_push(
         if !status_ok {
             continue;
         }
+        let media = a.streams.resolve_node_media(&a, &zlm_node, &zone).await;
         let (rtmp_tmpl, rtsp_tmpl) = push_urls(media.as_ref(), &stream_id, "<key>");
         out.push(json!({
             "id": r.get::<String, _>("id"),
@@ -1053,6 +1202,8 @@ pub async fn list_push(
             "rtsp_url_template": rtsp_tmpl,
             "enabled": enabled,
             "gb_code": gb_code,
+            "network_zone": zone,
+            "zlm_node": zlm_node,
             "online": online,
             "last_publish": r.get::<Option<i64>, _>("last_publish"),
             "created": r.get::<String, _>("created"),
@@ -1090,6 +1241,8 @@ pub struct CreatePushInput {
     enabled: bool,
     #[serde(default)]
     gb_code: String,
+    #[serde(default = "default_zone")]
+    network_zone: String,
 }
 
 pub async fn create_push(
@@ -1101,9 +1254,11 @@ pub async fn create_push(
     let name = p.name.trim();
     let stream_name = p.stream_name.trim();
     let gb_code = p.gb_code.trim();
+    let zone = p.network_zone.trim();
     if !(1..=80).contains(&name.chars().count())
         || !valid_stream_name(stream_name)
         || !valid_gb_code(gb_code)
+        || !crate::media_pool::valid_zone(zone)
     {
         return Err(Code::BAD_REQUEST);
     }
@@ -1128,6 +1283,11 @@ pub async fn create_push(
     } else {
         gb_code
     };
+    let media = a.streams.resolve_node_media(&a, "", zone).await;
+    let target_node = media
+        .as_ref()
+        .map(|m| m.node_id().to_owned())
+        .unwrap_or_default();
 
     let mut tx = a.db.begin().await.map_err(internal)?;
     wvp_storage::db::query(
@@ -1142,7 +1302,7 @@ pub async fn create_push(
     .await
     .map_err(internal)?;
     wvp_storage::db::query(
-        "INSERT INTO push_streams(id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,online) VALUES(?,?,?,?,?,?,?,?,0)",
+        "INSERT INTO push_streams(id,channel_id,name,stream_name,stream_id,publish_key,enabled,gb_code,network_zone,zlm_node,online) VALUES(?,?,?,?,?,?,?,?,?,?,0)",
     )
     .bind(&id)
     .bind(&channel_id)
@@ -1152,19 +1312,20 @@ pub async fn create_push(
     .bind(&publish_key)
     .bind(i64::from(p.enabled))
     .bind(gb_code)
+    .bind(zone)
+    .bind(&target_node)
     .execute(&mut tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
 
-    let media = a.streams.resolve_media().await;
     let (rtmp_url, rtsp_url) = push_urls(media.as_ref(), &stream_id, &publish_key);
     audit::record(
         &a.db,
         &actor,
         "stream.push.add",
         &id,
-        &format!("stream={stream_id} gb={gb_code}"),
+        &format!("stream={stream_id} zone={zone} gb={gb_code}"),
     )
     .await;
     Ok((
@@ -1181,6 +1342,8 @@ pub async fn create_push(
             "rtsp_url": rtsp_url,
             "enabled": p.enabled,
             "gb_code": gb_code,
+            "network_zone": zone,
+            "zlm_node": target_node,
             "online": false,
         })),
     ))
@@ -1194,6 +1357,8 @@ pub struct UpdatePushInput {
     enabled: Option<bool>,
     #[serde(default)]
     gb_code: Option<String>,
+    #[serde(default)]
+    network_zone: Option<String>,
 }
 
 pub async fn update_push(
@@ -1203,7 +1368,7 @@ pub async fn update_push(
     Json(p): Json<UpdatePushInput>,
 ) -> Result<Code, Code> {
     let row = wvp_storage::db::query(
-        "SELECT channel_id,name,stream_id,enabled,gb_code FROM push_streams WHERE id=?",
+        "SELECT channel_id,name,stream_id,enabled,gb_code,network_zone FROM push_streams WHERE id=?",
     )
     .bind(&id)
     .fetch_optional(&a.db)
@@ -1235,6 +1400,16 @@ pub async fn update_push(
         }
         None => row.get("gb_code"),
     };
+    let next_zone = match p.network_zone {
+        Some(z) => {
+            let t = z.trim();
+            if !crate::media_pool::valid_zone(t) {
+                return Err(Code::BAD_REQUEST);
+            }
+            t.to_owned()
+        }
+        None => row.get("network_zone"),
+    };
     if gb_code_taken(&a.db, &next_gb, None, Some(&id)).await? {
         return Err(Code::CONFLICT);
     }
@@ -1253,11 +1428,12 @@ pub async fn update_push(
         .await
         .map_err(internal)?;
     wvp_storage::db::query(
-        "UPDATE push_streams SET name=?,enabled=?,gb_code=?,updated=CURRENT_TIMESTAMP WHERE id=?",
+        "UPDATE push_streams SET name=?,enabled=?,gb_code=?,network_zone=?,updated=CURRENT_TIMESTAMP WHERE id=?",
     )
     .bind(&next_name)
     .bind(i64::from(next_enabled))
     .bind(&next_gb)
+    .bind(&next_zone)
     .bind(&id)
     .execute(&mut tx)
     .await
@@ -1272,7 +1448,7 @@ pub async fn update_push(
         &actor,
         "stream.push.update",
         &id,
-        &format!("enabled={next_enabled} gb={next_gb}"),
+        &format!("enabled={next_enabled} zone={next_zone} gb={next_gb}"),
     )
     .await;
     Ok(Code::OK)
@@ -1283,17 +1459,18 @@ pub async fn reveal_push_key(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
-    let row: Option<(String, String, String)> =
-        wvp_storage::db::query_as("SELECT channel_id,stream_id,publish_key FROM push_streams WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?;
-    let Some((ch, stream_id, publish_key)) = row else {
+    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
+        "SELECT channel_id,stream_id,publish_key,network_zone,zlm_node FROM push_streams WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some((ch, stream_id, publish_key, zone, zlm_node)) = row else {
         return Err(Code::NOT_FOUND);
     };
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
-    let media = a.streams.resolve_media().await;
+    let media = a.streams.resolve_node_media(&a, &zlm_node, &zone).await;
     let (rtmp_url, rtsp_url) = push_urls(media.as_ref(), &stream_id, &publish_key);
     audit::record(&a.db, &actor, "stream.push.reveal", &id, &stream_id).await;
     Ok(Json(json!({
@@ -1310,13 +1487,14 @@ pub async fn rotate_push_key(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
-    let row: Option<(String, String)> =
-        wvp_storage::db::query_as("SELECT channel_id,stream_id FROM push_streams WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?;
-    let Some((ch, stream_id)) = row else {
+    let row: Option<(String, String, String, String)> = wvp_storage::db::query_as(
+        "SELECT channel_id,stream_id,network_zone,zlm_node FROM push_streams WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
+    let Some((ch, stream_id, zone, zlm_node)) = row else {
         return Err(Code::NOT_FOUND);
     };
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
@@ -1327,7 +1505,7 @@ pub async fn rotate_push_key(
         .execute(&a.db)
         .await
         .map_err(internal)?;
-    let media = a.streams.resolve_media().await;
+    let media = a.streams.resolve_node_media(&a, &zlm_node, &zone).await;
     let (rtmp_url, rtsp_url) = push_urls(media.as_ref(), &stream_id, &next_key);
     audit::record(&a.db, &actor, "stream.push.rotate", &id, &stream_id).await;
     Ok(Json(json!({
@@ -1371,5 +1549,5 @@ pub async fn delete_push(
 
 pub async fn reconcile(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "device:add", "*").await?;
-    Ok(Json(a.streams.reconcile(&a.db).await))
+    Ok(Json(a.streams.reconcile(&a).await))
 }

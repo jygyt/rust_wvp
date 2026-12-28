@@ -281,6 +281,33 @@ impl Pool {
         }
         counts
     }
+    pub async fn sessions_for_node(&self, node_id: &str) -> Vec<Value> {
+        if node_id.is_empty() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let all = self.0.lock().await;
+        all.iter()
+            .filter(|(_, src)| {
+                matches!(src.phase, "starting" | "ready")
+                    && src.media.as_ref().is_some_and(|m| m.node_id() == node_id)
+            })
+            .map(|((ch, profile), src)| {
+                let viewers = src.viewers.values().filter(|v| v.until > now).count();
+                let mut pinned: Vec<&str> = src.pinned.iter().map(String::as_str).collect();
+                pinned.sort_unstable();
+                json!({
+                    "kind": "live",
+                    "channel_id": ch,
+                    "stream_id": src.stream,
+                    "profile": profile.as_str(),
+                    "phase": src.phase,
+                    "viewers": viewers,
+                    "pinned": pinned,
+                })
+            })
+            .collect()
+    }
     pub async fn evict_node(&self, node_id: &str) -> usize {
         if node_id.is_empty() {
             return 0;
@@ -921,20 +948,33 @@ impl Pool {
         }
         reclaimed
     }
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         key: SourceKey,
         stream: String,
         ssrc: String,
         media: Media,
+        fallbacks: Vec<Media>,
         mut dialog: sip::Dialog,
         db: Option<DbPool>,
     ) {
         let (channel, profile) = (&key.0, key.1);
+        let mut chosen = media;
+        let mut port = chosen.open(&stream, &ssrc).await;
+        if port.is_none() {
+            for cand in fallbacks {
+                if let Some(p) = cand.open(&stream, &ssrc).await {
+                    chosen = cand;
+                    port = Some(p);
+                    break;
+                }
+            }
+        }
+        let media = chosen;
         if let Some(s) = self.0.lock().await.get_mut(&key) {
             s.media = Some(media.clone());
         }
-        let port = media.open(&stream, &ssrc).await;
         let mut sip_established = false;
         let mut media_ready_to_poll = false;
         let mut failure = "rtp_error";
@@ -1097,12 +1137,9 @@ impl Pool {
             "sub_sources": sub_sources,
         })
     }
-    #[allow(clippy::too_many_arguments)]
-    async fn start_for_owner_pooled(
+    async fn start_gb_for_app(
         &self,
-        db: &DbPool,
-        presence: &sip::Shared,
-        media_pool: Option<&crate::media_pool::MediaPool>,
+        a: &App,
         channel_id: &str,
         profile: Profile,
         owner: &str,
@@ -1111,16 +1148,11 @@ impl Pool {
         let (device, code): (String, String) =
             wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
                 .bind(channel_id)
-                .fetch_optional(db)
+                .fetch_optional(&a.db)
                 .await
                 .map_err(internal)?
                 .ok_or(Code::NOT_FOUND)?;
-        // Publish the assigned node before another GB request reads local counts.
-        // No ZLM or SIP network I/O is performed under this lock.
-        let _admission = match media_pool {
-            Some(mp) => Some(mp.admission.lock().await),
-            None => None,
-        };
+        let _admission = a.media.admission.lock().await;
         let joined = {
             let mut all = self.0.lock().await;
             let key = (channel_id.to_owned(), profile);
@@ -1150,30 +1182,31 @@ impl Pool {
         if let Some(lease) = joined {
             return Ok(lease);
         }
-        let domain = presence
+        let domain = a
+            .presence
             .read()
             .await
             .ssrc_domain(&device)
             .ok_or(Code::CONFLICT)?;
         let (dev_rtp_mode, dev_strict_ssrc, dev_zone): (String, Option<i64>, String) =
-            wvp_storage::db::query_as("SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
-                .bind(&device)
-                .fetch_optional(db)
-                .await
-                .map_err(internal)?
-                .unwrap_or_else(|| (String::new(), None, "lan".into()));
+            wvp_storage::db::query_as(
+                "SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?",
+            )
+            .bind(&device)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .unwrap_or_else(|| (String::new(), None, "lan".into()));
         let mode_ov = RtpMode::parse(&dev_rtp_mode);
         let ssrc_ov = dev_strict_ssrc.map(|v| v != 0);
-        let media = match media_pool {
-            Some(mp) => mp
-                .select_media(db, self, &dev_zone, mode_ov, ssrc_ov)
-                .await
-                .ok_or(Code::SERVICE_UNAVAILABLE)?,
-            None => Media::load()
-                .await
-                .ok_or(Code::SERVICE_UNAVAILABLE)?
-                .with_overrides(mode_ov, ssrc_ov),
-        };
+        let mut iter = a
+            .media
+            .select_candidates(a, &dev_zone, mode_ov, ssrc_ov)
+            .await
+            .into_iter();
+        let media = iter.next().ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let fallbacks: Vec<Media> = iter.collect();
+        let _slot = a.media.reserve(media.node_id());
         let (lease, launch) = self
             .acquire(channel_id, profile, owner, account, &domain)
             .await?;
@@ -1182,13 +1215,14 @@ impl Pool {
                 src.media = Some(media.clone());
             }
             let pool = self.clone();
-            let presence = presence.clone();
-            let db = db.clone();
+            let presence = a.presence.clone();
+            let db = a.db.clone();
             let key = (channel_id.to_owned(), profile);
             tokio::spawn(async move {
                 if let Some(dialog) = sip::Dialog::create(&presence, &device, &code, &stream).await
                 {
-                    pool.run(key, stream, ssrc, media, dialog, Some(db)).await;
+                    pool.run(key, stream, ssrc, media, fallbacks, dialog, Some(db))
+                        .await;
                 } else {
                     pool.0.lock().await.remove(&key);
                 }
@@ -1213,8 +1247,7 @@ impl Pool {
         match source_type.as_deref() {
             Some("proxy" | "push") => {
                 self.start_external_for_owner(
-                    &a.db,
-                    &a.streams,
+                    a,
                     channel_id,
                     source_type.as_deref().unwrap(),
                     profile,
@@ -1236,16 +1269,8 @@ impl Pool {
                     .await
             }
             Some(_) => {
-                self.start_for_owner_pooled(
-                    &a.db,
-                    &a.presence,
-                    Some(&a.media),
-                    channel_id,
-                    profile,
-                    owner,
-                    account,
-                )
-                .await
+                self.start_gb_for_app(a, channel_id, profile, owner, account)
+                    .await
             }
             None => Err(Code::NOT_FOUND),
         }
@@ -1253,8 +1278,7 @@ impl Pool {
     #[allow(clippy::too_many_arguments)]
     async fn start_external_for_owner(
         &self,
-        db: &DbPool,
-        streams: &crate::stream::StreamPool,
+        a: &App,
         channel_id: &str,
         source_type: &str,
         profile: Profile,
@@ -1291,10 +1315,10 @@ impl Pool {
         }
 
         let (stream, media, is_proxy) = if source_type == "proxy" {
-            let (st, m, _) = streams.ensure_proxy_for_live(db, channel_id).await?;
+            let (st, m, _) = a.streams.ensure_proxy_for_live(a, channel_id).await?;
             (st, m, true)
         } else {
-            let (st, m) = streams.push_info_for_live(db, channel_id).await?;
+            let (st, m) = a.streams.push_info_for_live(a, channel_id).await?;
             (st, m, false)
         };
 
@@ -1352,11 +1376,9 @@ impl Pool {
             );
         }
         let pool = self.clone();
-        let streams = streams.clone();
-        let db = db.clone();
+        let app_c = a.clone();
         tokio::spawn(async move {
-            pool.run_external(key, stream, media, is_proxy, streams, db)
-                .await;
+            pool.run_external(key, stream, media, is_proxy, app_c).await;
         });
         Ok(lease)
     }
@@ -1523,8 +1545,7 @@ impl Pool {
         stream: String,
         media: Media,
         is_proxy: bool,
-        streams: crate::stream::StreamPool,
-        db: DbPool,
+        a: App,
     ) {
         let start = Instant::now();
         let mut next = start;
@@ -1569,7 +1590,7 @@ impl Pool {
         }
         self.phase(&key, failure, None).await;
         if is_proxy {
-            streams.on_proxy_live_stopped(&db, &key.0).await;
+            a.streams.on_proxy_live_stopped(&a, &key.0).await;
         }
         if failure != "closing" {
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1997,6 +2018,7 @@ mod tests {
                     stream,
                     ssrc,
                     media,
+                    Vec::new(),
                     dialog,
                     None,
                 )
@@ -2328,6 +2350,7 @@ mod tests {
                     stream,
                     ssrc,
                     media,
+                    Vec::new(),
                     dialog,
                     Some(db),
                 )
@@ -2530,7 +2553,7 @@ mod tests {
             let p = pool.clone();
             let stream = stream.clone();
             let ssrc = ssrc.clone();
-            async move { p.run(key, stream, ssrc, media, dialog, None).await }
+            async move { p.run(key, stream, ssrc, media, Vec::new(), dialog, None).await }
         });
 
         let invite = receive(&ipc, "INVITE ").await;

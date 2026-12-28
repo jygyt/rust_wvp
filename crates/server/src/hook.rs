@@ -132,8 +132,13 @@ pub async fn changed(
         {
             a.events.publish_stream_ready(&ch_id, profile, &vc, w, h_px);
         }
+        let node_id = a
+            .media
+            .resolve_hook_node_id(&a.db, &event.node)
+            .await
+            .unwrap_or_default();
         a.streams
-            .on_stream_changed(&a.db, &event.stream, event.regist)
+            .on_stream_changed(&a.db, &event.stream, event.regist, &node_id)
             .await;
     }
     Ok(Json(json!({"code":0})))
@@ -209,10 +214,15 @@ pub async fn publish(
         }
         if event.stream.starts_with("wvp_push_") {
             let supplied = param(&event.params, "token").or_else(|| param(&event.params, "key"));
+            let node_id = a
+                .media
+                .resolve_hook_node_id(&a.db, &event.node)
+                .await
+                .unwrap_or_default();
             let allowed = match supplied {
                 Some(tok) => {
                     a.streams
-                        .authorize_publish(&a.db, &a.live, &event.stream, tok)
+                        .authorize_publish(&a.db, &a.live, &event.stream, tok, &node_id)
                         .await
                 }
                 None => false,

@@ -47,6 +47,10 @@ struct PlaybackSession {
 }
 
 struct DownloadSession {
+    channel_id: String,
+    stream: String,
+    account: String,
+    media: Option<Media>,
     cmd_tx: mpsc::Sender<SessionCmd>,
 }
 
@@ -65,6 +69,7 @@ fn rand_hex() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save_record_dialog(
     db: &DbPool,
     channel: &str,
@@ -72,10 +77,11 @@ async fn save_record_dialog(
     ssrc: &str,
     port: u16,
     kind: &str,
+    zlm_node: &str,
     snap: &sip::DialogSnapshot,
 ) {
     let _ = wvp_storage::db::query(
-        "INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,session_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?) ON CONFLICT(call_id) DO UPDATE SET channel_id=excluded.channel_id,device_id=excluded.device_id,channel_code=excluded.channel_code,stream_id=excluded.stream_id,ssrc=excluded.ssrc,rtp_port=excluded.rtp_port,from_header=excluded.from_header,to_header=excluded.to_header,remote_target=excluded.remote_target,peer_addr=excluded.peer_addr,transport=excluded.transport,cseq=excluded.cseq,established=0,session_kind=excluded.session_kind,updated=CURRENT_TIMESTAMP",
+        "INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,session_kind,zlm_node) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) ON CONFLICT(call_id) DO UPDATE SET channel_id=excluded.channel_id,device_id=excluded.device_id,channel_code=excluded.channel_code,stream_id=excluded.stream_id,ssrc=excluded.ssrc,rtp_port=excluded.rtp_port,from_header=excluded.from_header,to_header=excluded.to_header,remote_target=excluded.remote_target,peer_addr=excluded.peer_addr,transport=excluded.transport,cseq=excluded.cseq,established=0,session_kind=excluded.session_kind,zlm_node=excluded.zlm_node,updated=CURRENT_TIMESTAMP",
     )
     .bind(&snap.call_id)
     .bind(channel)
@@ -91,6 +97,7 @@ async fn save_record_dialog(
     .bind(&snap.transport)
     .bind(i64::from(snap.cseq))
     .bind(kind)
+    .bind(zlm_node)
     .execute(db)
     .await;
 }
@@ -101,16 +108,115 @@ impl RecordPool {
         self.0.lock().await.media_override = Some(media);
     }
 
-    async fn resolve_media(&self, rtp_mode: Option<RtpMode>, strict: Option<bool>) -> Option<Media> {
+    async fn resolve_candidates(
+        &self,
+        a: &App,
+        zone: &str,
+        rtp_mode: Option<RtpMode>,
+        strict: Option<bool>,
+    ) -> Vec<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.0.lock().await.media_override.clone() {
-                return Some(m.with_overrides(rtp_mode, strict));
+                return vec![m.with_overrides(rtp_mode, strict)];
             }
         }
-        Media::load()
-            .await
-            .map(|m| m.with_overrides(rtp_mode, strict))
+        a.media.select_candidates(a, zone, rtp_mode, strict).await
+    }
+
+    pub async fn active_count_by_node(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        let inner = self.0.lock().await;
+        for s in inner.playbacks.values() {
+            if let Some(ref m) = s.media
+                && !m.node_id().is_empty()
+            {
+                *counts.entry(m.node_id().to_owned()).or_insert(0) += 1;
+            }
+        }
+        for d in inner.downloads.values() {
+            if let Some(ref m) = d.media
+                && !m.node_id().is_empty()
+            {
+                *counts.entry(m.node_id().to_owned()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    pub async fn has_stream(&self, stream: &str) -> bool {
+        let inner = self.0.lock().await;
+        inner.playbacks.values().any(|s| s.stream == stream)
+            || inner.downloads.values().any(|d| d.stream == stream)
+    }
+
+    pub async fn sessions_for_node(&self, node_id: &str) -> Vec<Value> {
+        if node_id.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.0.lock().await;
+        let mut out = Vec::new();
+        for s in inner.playbacks.values() {
+            if s.media.as_ref().is_some_and(|m| m.node_id() == node_id) {
+                out.push(json!({
+                    "kind": "playback",
+                    "channel_id": s.channel_id,
+                    "stream_id": s.stream,
+                    "account": s.account,
+                    "phase": s.phase,
+                    "paused": s.paused,
+                    "scale": s.scale,
+                }));
+            }
+        }
+        for (task_id, d) in &inner.downloads {
+            if d.media.as_ref().is_some_and(|m| m.node_id() == node_id) {
+                out.push(json!({
+                    "kind": "download",
+                    "task_id": task_id,
+                    "channel_id": d.channel_id,
+                    "stream_id": d.stream,
+                    "account": d.account,
+                    "status": "downloading",
+                }));
+            }
+        }
+        out
+    }
+
+    pub async fn evict_node(&self, node_id: &str) -> usize {
+        if node_id.is_empty() {
+            return 0;
+        }
+        let (removed_pb, removed_dl) = {
+            let mut inner = self.0.lock().await;
+            let pb_keys: Vec<String> = inner
+                .playbacks
+                .iter()
+                .filter(|(_, s)| s.media.as_ref().is_some_and(|m| m.node_id() == node_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let pbs: Vec<PlaybackSession> = pb_keys
+                .into_iter()
+                .filter_map(|k| inner.playbacks.remove(&k))
+                .collect();
+            let dl_keys: Vec<String> = inner
+                .downloads
+                .iter()
+                .filter(|(_, d)| d.media.as_ref().is_some_and(|m| m.node_id() == node_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let dls: Vec<DownloadSession> = dl_keys
+                .into_iter()
+                .filter_map(|k| inner.downloads.remove(&k))
+                .collect();
+            (pbs, dls)
+        };
+        let dl_count = removed_dl.len();
+        for d in removed_dl {
+            let _ = d.cmd_tx.send(SessionCmd::Stop).await;
+        }
+        Self::kick_and_stop(removed_pb).await + dl_count
     }
 
     pub async fn authorize_play_request(
@@ -353,21 +459,29 @@ pub(crate) async fn playback_start_internal(
         .await
         .ssrc_domain(&device_id)
         .ok_or(Code::CONFLICT)?;
-    let (dev_rtp_mode, dev_strict_ssrc): (String, Option<i64>) =
-        wvp_storage::db::query_as("SELECT rtp_mode,strict_ssrc FROM devices WHERE id=?")
-            .bind(&device_id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?
-            .unwrap_or_default();
-    let media = a
+    let (dev_rtp_mode, dev_strict_ssrc, dev_zone): (String, Option<i64>, String) =
+        wvp_storage::db::query_as(
+            "SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?",
+        )
+        .bind(&device_id)
+        .fetch_optional(&a.db)
+        .await
+        .map_err(internal)?
+        .unwrap_or_else(|| (String::new(), None, "lan".into()));
+    let _admission = a.media.admission.lock().await;
+    let candidates = a
         .record
-        .resolve_media(
+        .resolve_candidates(
+            a,
+            &dev_zone,
             RtpMode::parse(&dev_rtp_mode),
             dev_strict_ssrc.map(|v| v != 0),
         )
-        .await
-        .ok_or(Code::SERVICE_UNAVAILABLE)?;
+        .await;
+    let Some(first_media) = candidates.first().cloned() else {
+        return Err(Code::SERVICE_UNAVAILABLE);
+    };
+    let _slot = a.media.reserve(first_media.node_id());
 
     let stream = format!("wvp_pb_{}", rand_hex());
     let ssrc = format!("1{domain}{:04}", rand::random::<u32>() % 10000);
@@ -386,15 +500,18 @@ pub(crate) async fn playback_start_internal(
             paused: false,
             scale: 1.0,
             keyframe_only: false,
-            media: Some(media.clone()),
+            media: Some(first_media.clone()),
             expires: Instant::now() + PB_TTL,
             tokens: Vec::new(),
             sessions: HashSet::new(),
             cmd_tx,
         },
     );
+    drop(_slot);
+    drop(_admission);
 
     let pool = a.record.clone();
+    let media_pool = a.media.clone();
     let db = a.db.clone();
     let presence = a.presence.clone();
     let lease_c = lease.clone();
@@ -410,7 +527,20 @@ pub(crate) async fn playback_start_internal(
             }
             return;
         };
-        let port = media.open(&stream_c, &ssrc_c).await;
+        let mut chosen_media = first_media;
+        let mut port = None;
+        for cand in candidates {
+            let _resv = media_pool.reserve(cand.node_id());
+            if let Some(p) = cand.open(&stream_c, &ssrc_c).await {
+                chosen_media = cand;
+                port = Some(p);
+                if let Some(s) = pool.0.lock().await.playbacks.get_mut(&lease_c) {
+                    s.media = Some(chosen_media.clone());
+                }
+                break;
+            }
+        }
+        let media = chosen_media;
         let mut established = false;
         let mut failure = "rtp_error";
         if let Some(port) = port {
@@ -421,6 +551,7 @@ pub(crate) async fn playback_start_internal(
                 &ssrc_c,
                 port,
                 "playback",
+                media.node_id(),
                 &dialog.snapshot(false),
             )
             .await;
@@ -746,11 +877,29 @@ pub(crate) async fn download_start_internal(
         .await
         .ssrc_domain(&device_id)
         .ok_or(Code::CONFLICT)?;
-    let media = a
-        .record
-        .resolve_media(None, None)
+    let (dev_rtp_mode, dev_strict_ssrc, dev_zone): (String, Option<i64>, String) =
+        wvp_storage::db::query_as(
+            "SELECT rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?",
+        )
+        .bind(&device_id)
+        .fetch_optional(&a.db)
         .await
-        .ok_or(Code::SERVICE_UNAVAILABLE)?;
+        .map_err(internal)?
+        .unwrap_or_else(|| (String::new(), None, "lan".into()));
+    let _admission = a.media.admission.lock().await;
+    let candidates = a
+        .record
+        .resolve_candidates(
+            a,
+            &dev_zone,
+            RtpMode::parse(&dev_rtp_mode),
+            dev_strict_ssrc.map(|v| v != 0),
+        )
+        .await;
+    let Some(first_media) = candidates.first().cloned() else {
+        return Err(Code::SERVICE_UNAVAILABLE);
+    };
+    let _slot = a.media.reserve(first_media.node_id());
 
     let task_id = format!("{:016x}", rand::random::<u64>());
     let stream = format!("wvp_dl_{}", rand_hex());
@@ -775,10 +924,19 @@ pub(crate) async fn download_start_internal(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCmd>(8);
     a.record.0.lock().await.downloads.insert(
         task_id.clone(),
-        DownloadSession { cmd_tx },
+        DownloadSession {
+            channel_id: channel_id.to_owned(),
+            stream: stream.clone(),
+            account: actor.to_owned(),
+            media: Some(first_media.clone()),
+            cmd_tx,
+        },
     );
+    drop(_slot);
+    drop(_admission);
 
     let pool = a.record.clone();
+    let media_pool = a.media.clone();
     let db = a.db.clone();
     let presence = a.presence.clone();
     let tid = task_id.clone();
@@ -796,7 +954,20 @@ pub(crate) async fn download_start_internal(
             pool.0.lock().await.downloads.remove(&tid);
             return;
         };
-        let port = media.open(&st, &ssrc_c).await;
+        let mut chosen_media = first_media;
+        let mut port = None;
+        for cand in candidates {
+            let _resv = media_pool.reserve(cand.node_id());
+            if let Some(p) = cand.open(&st, &ssrc_c).await {
+                chosen_media = cand;
+                port = Some(p);
+                if let Some(d) = pool.0.lock().await.downloads.get_mut(&tid) {
+                    d.media = Some(chosen_media.clone());
+                }
+                break;
+            }
+        }
+        let media = chosen_media;
         let mut established = false;
         if let Some(port) = port {
             save_record_dialog(
@@ -806,6 +977,7 @@ pub(crate) async fn download_start_internal(
                 &ssrc_c,
                 port,
                 "download",
+                media.node_id(),
                 &dialog.snapshot(false),
             )
             .await;

@@ -79,12 +79,14 @@ export function Jt808Panel({
   canAdd,
   canPlay,
   channels,
+  initialStatus = "all",
   onPlay,
   onChanged,
 }: {
   canAdd: boolean;
   canPlay: boolean;
   channels: Channel[];
+  initialStatus?: string;
   onPlay: (ch: Channel) => void;
   onChanged: () => void;
 }) {
@@ -94,11 +96,16 @@ export function Jt808Panel({
   const [pageSize, setPageSize] = useState(25);
   const [gw, setGw] = useState<GwStatus | null>(null);
   const [q, setQ] = useState("");
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState(initialStatus);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const reqSeq = useRef(0);
+
+  useEffect(() => {
+    setFilter(initialStatus);
+    setPage(1);
+  }, [initialStatus]);
 
   const dialog = useRef<HTMLDialogElement>(null);
   const [editing, setEditing] = useState<TerminalRow | null>(null);

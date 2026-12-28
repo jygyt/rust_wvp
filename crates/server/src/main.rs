@@ -400,7 +400,7 @@ async fn batch_device_config(
         return Err(Code::BAD_REQUEST);
     }
     if let Some(ref z) = p.network_zone
-        && !matches!(z.as_str(), "lan" | "wan" | "vpn" | "gatekeeper")
+        && !media_pool::valid_zone(z.trim())
     {
         return Err(Code::BAD_REQUEST);
     }
@@ -1287,7 +1287,7 @@ async fn update_device_config(
     let next_zone = match p.network_zone {
         Some(z) => {
             let trimmed = z.trim();
-            if !matches!(trimmed, "lan" | "wan" | "vpn" | "gatekeeper") {
+            if !media_pool::valid_zone(trimmed) {
                 return Err(Code::BAD_REQUEST);
             }
             trimmed.to_owned()
@@ -1934,6 +1934,14 @@ fn router(a: App) -> Router {
             post(media_pool::probe_single),
         )
         .route(
+            "/api/v1/media/nodes/{id}/maintenance",
+            post(media_pool::set_maintenance),
+        )
+        .route(
+            "/api/v1/media/nodes/{id}/sessions",
+            get(media_pool::node_sessions),
+        )
+        .route(
             "/api/v1/media/nodes/{id}/apply-config",
             post(media_pool::apply_config),
         )
@@ -2003,9 +2011,26 @@ fn router(a: App) -> Router {
             post(jt808_gw::file_upload),
         )
         .route("/api/v1/onvif/discover", post(onvif_gw::discover_route))
+        .route("/api/v1/onvif/diagnose", post(onvif_gw::diagnose_route))
+        .route(
+            "/api/v1/onvif/relays",
+            get(onvif_gw::list_relays).post(onvif_gw::create_relay),
+        )
+        .route(
+            "/api/v1/onvif/relays/{id}/delete",
+            post(onvif_gw::delete_relay),
+        )
         .route(
             "/api/v1/onvif/devices",
             get(onvif_gw::list_devices).post(onvif_gw::enroll_device),
+        )
+        .route(
+            "/api/v1/onvif/devices/batch-enroll",
+            post(onvif_gw::batch_enroll),
+        )
+        .route(
+            "/api/v1/onvif/devices/{id}/update",
+            post(onvif_gw::update_device),
         )
         .route(
             "/api/v1/onvif/devices/{id}/delete",
@@ -2361,30 +2386,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     tokio::spawn({
-        let streams = app.streams.clone();
-        let db = app.db.clone();
+        let app = app.clone();
         async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let _ = streams.reconcile(&db).await;
+                let _ = app.streams.reconcile(&app).await;
             }
         }
     });
     tokio::spawn({
-        let media = app.media.clone();
-        let db = app.db.clone();
-        let presence = app.presence.clone();
-        let live = app.live.clone();
-        let ffmpeg = app.ffmpeg.clone();
+        let app = app.clone();
         async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let _ = media.probe_all(&db, &presence, &live).await;
-                let _ = ffmpeg.reap_orphan_jobs(&live).await;
+                let _ = app.media.probe_all_app(&app).await;
+                let _ = app.ffmpeg.reap_orphan_jobs(&app.live).await;
             }
         }
     });

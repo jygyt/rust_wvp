@@ -5,6 +5,7 @@ import {
   CircleCheck,
   CircleOff,
   Compass,
+  Layers,
   Network,
   Pencil,
   Plus,
@@ -13,6 +14,7 @@ import {
   Server,
   Sliders,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -23,14 +25,14 @@ import {
   PaginationBar,
   TableSkeleton,
 } from "@/components/ui/primitives";
-
 import { Select } from "@/components/ui/select";
 import { confirmAction } from "@/components/ui/confirm-dialog";
 import { useVisibleInterval } from "@/lib/use-interval";
-type ZoneKey = "lan" | "wan" | "vpn" | "gatekeeper";
+
+type PresetZone = "lan" | "wan" | "vpn" | "gatekeeper";
 
 type NodeRoute = {
-  zone: ZoneKey;
+  zone: string;
   sdp_ip: string;
   play_base_url: string;
   webrtc_ice_ip: string;
@@ -53,15 +55,28 @@ type MediaNodeRow = {
   rtp_ports_free: number;
   max_streams: number;
   weight: number;
-  network_zone: ZoneKey;
+  network_zone: string;
   play_domain: string;
   webrtc_ice_ip: string;
   hook_base_url: string;
   enabled: boolean;
+  maintenance: boolean;
   auto_config: boolean;
-  status: "online" | "degraded" | "offline" | "disabled" | "unknown";
+  status:
+    | "online"
+    | "degraded"
+    | "maintenance"
+    | "offline"
+    | "disabled"
+    | "unknown";
+  consecutive_failures: number;
+  fail_threshold: number;
   zlm_node_id: string;
   active_streams: number;
+  local_sessions: number;
+  reserved_slots: number;
+  remaining_capacity: number;
+  scheduling_reason: string;
   bandwidth_kbps: number;
   disk_usage_pct: number;
   last_error: string;
@@ -73,26 +88,73 @@ type ResolvedView = {
   node_id: string;
   node_name: string;
   zone: string;
+  zone_matched?: boolean;
   sdp_ip: string;
   play_base_url: string;
   webrtc_ice_ip: string;
   cascade_ip: string;
 };
 
-const zoneLabels: Record<ZoneKey, string> = {
+type NodeSessionItem = {
+  kind: string;
+  channel_id?: string;
+  stream_id?: string;
+  name?: string;
+  account?: string;
+  profile?: string;
+  phase?: string;
+  status?: string;
+  viewers?: number;
+  mode?: string;
+  scale?: number;
+  paused?: boolean;
+  pinned?: string[];
+  task_id?: string;
+  network_zone?: string;
+};
+
+type NodeSessionsResp = {
+  node_id: string;
+  node_name: string;
+  status: string;
+  maintenance: boolean;
+  total: number;
+  reserved_slots: number;
+  counts_by_kind: Record<string, number>;
+  sessions: NodeSessionItem[];
+};
+
+const PRESET_ZONES: PresetZone[] = ["lan", "wan", "vpn", "gatekeeper"];
+
+const zoneLabels: Record<string, string> = {
   lan: "内网 LAN",
   wan: "公网 WAN",
   vpn: "专网 VPN",
   gatekeeper: "网闸出口",
 };
 
+const sessionKindLabels: Record<string, string> = {
+  live: "实时预览",
+  cloud_record: "云端录像",
+  playback: "录像回放",
+  download: "录像下载",
+  talk: "语音对讲",
+  proxy: "拉流代理",
+  push: "推流接入",
+};
+
 const statusMeta: Record<string, { label: string; cls: string }> = {
   online: { label: "在线", cls: "online" },
-  degraded: { label: "高负载/告警", cls: "pending" },
+  degraded: { label: "降级/告警", cls: "pending" },
+  maintenance: { label: "维护模式", cls: "pending" },
   offline: { label: "离线失联", cls: "offline" },
   disabled: { label: "已禁用", cls: "unconfigured" },
   unknown: { label: "待探测", cls: "unconfigured" },
 };
+
+function formatZone(zone: string): string {
+  return zoneLabels[zone] ?? zone;
+}
 
 async function mediaApi<T>(path: string, data?: unknown): Promise<T> {
   const res = await fetch(
@@ -110,7 +172,7 @@ async function mediaApi<T>(path: string, data?: unknown): Promise<T> {
     throw Error(
       (
         {
-          400: "请检查节点地址（HTTP 须勾选明文）、端口段、IPv4 与路由格式",
+          400: "请检查节点地址（HTTP 须勾选明文）、网络域（仅小写字母/数字/-/_）、端口段与 IPv4 格式",
           403: "没有媒体节点管理权限",
           404: "节点不存在，请刷新列表",
           409: "节点 ID 已存在",
@@ -124,7 +186,7 @@ async function mediaApi<T>(path: string, data?: unknown): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-const emptyRoute = (zone: ZoneKey): NodeRoute => ({
+const emptyRoute = (zone: string): NodeRoute => ({
   zone,
   sdp_ip: "",
   play_base_url: "",
@@ -145,9 +207,17 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
   const [busy, setBusy] = useState(false);
 
   // Route simulator state
-  const [simZone, setSimZone] = useState<ZoneKey>("wan");
+  const [simZone, setSimZone] = useState<string>("wan");
   const [simResult, setSimResult] = useState<ResolvedView | null>(null);
   const [simErr, setSimErr] = useState("");
+
+  // Per-node sessions modal state
+  const sessionsDlg = useRef<HTMLDialogElement>(null);
+  const [sessionsData, setSessionsData] = useState<NodeSessionsResp | null>(
+    null,
+  );
+  const [sessionsErr, setSessionsErr] = useState("");
+  const [sessionsLoading, setSessionsLoading] = useState(false);
 
   // Create / Edit dialog state
   const dialog = useRef<HTMLDialogElement>(null);
@@ -164,11 +234,13 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
   const [fPortMax, setFPortMax] = useState("30500");
   const [fMaxStreams, setFMaxStreams] = useState("200");
   const [fWeight, setFWeight] = useState("100");
-  const [fZone, setFZone] = useState<ZoneKey>("lan");
+  const [fFailThreshold, setFFailThreshold] = useState("3");
+  const [fZone, setFZone] = useState<string>("lan");
   const [fPlayDomain, setFPlayDomain] = useState("");
   const [fIceIp, setFIceIp] = useState("");
   const [fHookBase, setFHookBase] = useState("");
   const [fEnabled, setFEnabled] = useState(true);
+  const [fMaintenance, setFMaintenance] = useState(false);
   const [fRoutes, setFRoutes] = useState<NodeRoute[]>([
     emptyRoute("wan"),
     emptyRoute("gatekeeper"),
@@ -191,28 +263,56 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
   }, [load]);
   useVisibleInterval(() => void load(), 10000);
 
+  const allZones = useMemo(() => {
+    const set = new Set<string>(PRESET_ZONES);
+    for (const n of nodes ?? []) {
+      if (n.network_zone) set.add(n.network_zone);
+      for (const r of n.routes) {
+        if (r.zone) set.add(r.zone);
+      }
+    }
+    return Array.from(set);
+  }, [nodes]);
+
   const stats = useMemo(() => {
     const list = nodes ?? [];
     let online = 0;
+    let maintenance = 0;
     let offline = 0;
     let streams = 0;
     let bw = 0;
     let portsFree = 0;
     for (const n of list) {
       if (n.status === "online") online++;
+      else if (n.status === "maintenance" || n.maintenance) maintenance++;
       else if (n.status === "offline" || n.status === "degraded") offline++;
-      streams += n.active_streams;
+      streams += Math.max(n.active_streams, n.local_sessions ?? 0);
       bw += n.bandwidth_kbps;
       portsFree += n.rtp_ports_free;
     }
-    return { total: list.length, online, offline, streams, bw, portsFree };
+    return {
+      total: list.length,
+      online,
+      maintenance,
+      offline,
+      streams,
+      bw,
+      portsFree,
+    };
   }, [nodes]);
 
   const filtered = useMemo(() => {
     if (!nodes) return null;
     const kw = q.trim().toLowerCase();
     return nodes.filter((n) => {
-      const hit = (n.id + n.name + n.url + n.zlm_node_id + n.rtp_ip)
+      const hit = (
+        n.id +
+        n.name +
+        n.url +
+        n.zlm_node_id +
+        n.rtp_ip +
+        n.network_zone
+      )
         .toLowerCase()
         .includes(kw);
       if (!hit) return false;
@@ -246,11 +346,13 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
     setFPortMax("30500");
     setFMaxStreams("200");
     setFWeight("100");
+    setFFailThreshold("3");
     setFZone("lan");
     setFPlayDomain("");
     setFIceIp("");
     setFHookBase("");
     setFEnabled(true);
+    setFMaintenance(false);
     setFRoutes([emptyRoute("wan"), emptyRoute("gatekeeper")]);
     setFErr("");
     dialog.current?.showModal();
@@ -270,23 +372,24 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
     setFPortMax(String(n.rtp_port_max));
     setFMaxStreams(String(n.max_streams));
     setFWeight(String(n.weight));
+    setFFailThreshold(String(n.fail_threshold || 3));
     setFZone(n.network_zone);
     setFPlayDomain(n.play_domain);
     setFIceIp(n.webrtc_ice_ip);
     setFHookBase(n.hook_base_url);
     setFEnabled(n.enabled);
+    setFMaintenance(Boolean(n.maintenance));
     const existing = new Map(n.routes.map((r) => [r.zone, r]));
-    setFRoutes(
-      (["lan", "wan", "vpn", "gatekeeper"] as ZoneKey[]).map(
-        (z) => existing.get(z) ?? emptyRoute(z),
-      ),
+    const routeZones = Array.from(
+      new Set([...PRESET_ZONES, ...n.routes.map((r) => r.zone)]),
     );
+    setFRoutes(routeZones.map((z) => existing.get(z) ?? emptyRoute(z)));
     setFErr("");
     dialog.current?.showModal();
   }
 
   function updateDraftRoute(
-    zone: ZoneKey,
+    zone: string,
     field: keyof Omit<NodeRoute, "zone">,
     val: string,
   ) {
@@ -320,11 +423,13 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         rtp_port_max: Number(fPortMax),
         max_streams: Number(fMaxStreams),
         weight: Number(fWeight),
-        network_zone: fZone,
+        fail_threshold: Number(fFailThreshold),
+        network_zone: fZone.trim().toLowerCase(),
         play_domain: fPlayDomain.trim(),
         webrtc_ice_ip: fIceIp.trim(),
         hook_base_url: fHookBase.trim(),
         enabled: fEnabled,
+        maintenance: fMaintenance,
         routes: compactRoutes,
       };
       if (editing) {
@@ -351,13 +456,14 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
       const res = await mediaApi<{
         online: number;
         degraded: number;
+        maintenance?: number;
         offline: number;
         evicted_sessions: number;
       }>("media/nodes/probe", {});
       setNotice(
-        `全量探测完成：在线 ${res.online}，高负载 ${res.degraded}，离线 ${res.offline}` +
+        `全量探测完成：在线 ${res.online}，降级 ${res.degraded}，维护 ${res.maintenance ?? 0}，离线 ${res.offline}` +
           (res.evicted_sessions > 0
-            ? `，已清理失联节点孤立会话 ${res.evicted_sessions} 路`
+            ? `，已回收失联节点会话 ${res.evicted_sessions} 路`
             : ""),
       );
       await load();
@@ -378,13 +484,71 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
       );
       setNotice(
         `节点「${node.name}」探测结果：${statusMeta[res.status]?.label ?? res.status}` +
-          (res.evicted_sessions ? `（已清理 ${res.evicted_sessions} 路孤立会话）` : ""),
+          (res.evicted_sessions
+            ? `（已回收 ${res.evicted_sessions} 路孤立会话）`
+            : ""),
       );
       await load();
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function toggleMaintenance(node: MediaNodeRow) {
+    const entering = !node.maintenance;
+    if (
+      !(await confirmAction({
+        title: entering
+          ? `将「${node.name}」切入维护模式`
+          : `将「${node.name}」退出维护模式`,
+        description: entering
+          ? "维护模式下将停止向该节点分配新流，已有实时预览、录像与对讲会话不受影响。"
+          : "退出维护后将自动探测节点状态，健康后立即恢复参与调度。",
+        confirmText: entering ? "进入维护" : "退出维护",
+      }))
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await mediaApi(`media/nodes/${node.id}/maintenance`, {
+        maintenance: entering,
+      });
+      if (!entering) {
+        await mediaApi(`media/nodes/${node.id}/probe`, {}).catch(() => {});
+      }
+      setNotice(
+        entering
+          ? `节点「${node.name}」已进入维护模式（停止接新流，保留现有会话）`
+          : `节点「${node.name}」已退出维护模式并重新探测`,
+      );
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openNodeSessions(node: MediaNodeRow) {
+    setSessionsErr("");
+    setSessionsData(null);
+    setSessionsLoading(true);
+    if (!sessionsDlg.current?.open) {
+      sessionsDlg.current?.showModal();
+    }
+    try {
+      const resp = await mediaApi<NodeSessionsResp>(
+        `media/nodes/${node.id}/sessions`,
+      );
+      setSessionsData(resp);
+    } catch (e) {
+      setSessionsErr((e as Error).message);
+    } finally {
+      setSessionsLoading(false);
     }
   }
 
@@ -418,7 +582,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
     if (
       !(await confirmAction({
         title: `删除媒体节点「${node.name}」`,
-        description: "该节点上正在播放的活跃会话将被立即回收断开。",
+        description: "该节点上正在运行的实时预览、回放与对讲会话将被立即回收断开。",
         confirmText: "确认删除",
         destructive: true,
       }))
@@ -434,7 +598,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
     }
   }
 
-  async function previewRoute(zone: ZoneKey, nodeId?: string) {
+  async function previewRoute(zone: string, nodeId?: string) {
     setSimZone(zone);
     setSimErr("");
     try {
@@ -458,7 +622,10 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             在线 <b className="mono">{stats.online}</b>
           </span>
           <span>
-            异常/告警 <b className="mono">{stats.offline}</b>
+            维护中 <b className="mono">{stats.maintenance}</b>
+          </span>
+          <span>
+            降级/离线 <b className="mono">{stats.offline}</b>
           </span>
           <span>
             活跃源流 <b className="mono">{stats.streams}</b>
@@ -474,14 +641,14 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[var(--muted-foreground)]">出口路由试算：</span>
           <div className="filter-chips" role="group" aria-label="出口路由试算网域">
-            {(["lan", "wan", "vpn", "gatekeeper"] as ZoneKey[]).map((z) => (
+            {allZones.map((z) => (
               <button
                 key={z}
                 type="button"
                 aria-pressed={simZone === z && Boolean(simResult)}
                 onClick={() => void previewRoute(z)}
               >
-                {zoneLabels[z]}
+                {formatZone(z)}
               </button>
             ))}
           </div>
@@ -498,6 +665,9 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                 <span className="inline-flex items-center gap-1 font-medium">
                   <Compass size={13} /> 调度命中：{simResult.node_name} (
                   <span className="mono">{simResult.node_id}</span>)
+                  {simResult.zone_matched === false && (
+                    <span className="text-[var(--warning)]">（跨区回退）</span>
+                  )}
                 </span>
                 <span>
                   SDP 收流 IP <b className="mono">{simResult.sdp_ip}</b>
@@ -528,7 +698,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
               setQ(e.target.value);
               setPage(1);
             }}
-            placeholder="搜索节点名称、ID、管理地址或 RTP IP"
+            placeholder="搜索节点名称、ID、管理地址、网络域或 RTP IP"
           />
         </div>
         <div className="filter-chips" role="group" aria-label="节点状态">
@@ -536,7 +706,8 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             [
               ["all", "全部"],
               ["online", "在线"],
-              ["degraded", "高负载"],
+              ["maintenance", "维护中"],
+              ["degraded", "降级/告警"],
               ["offline", "离线"],
               ["disabled", "已禁用"],
             ] as const
@@ -564,14 +735,20 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
           }}
         >
           <option value="all">全部网络域</option>
-          <option value="lan">内网 LAN</option>
-          <option value="wan">公网 WAN</option>
-          <option value="vpn">专网 VPN</option>
-          <option value="gatekeeper">网闸出口</option>
+          {allZones.map((z) => (
+            <option key={z} value={z}>
+              {formatZone(z)}
+            </option>
+          ))}
         </Select>
         <div className="flex flex-wrap gap-2 ml-auto">
           {canAdd && (
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void probeAll()}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void probeAll()}
+            >
               <RefreshCw size={13} /> 全量探测
             </Button>
           )}
@@ -585,7 +762,11 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
 
       {notice && (
         <div className="px-4 pt-3">
-          <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
+          <Banner
+            variant="success"
+            onDismiss={() => setNotice("")}
+            className="mb-0"
+          >
             {notice}
           </Banner>
         </div>
@@ -603,9 +784,9 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
         <table>
           <thead>
             <tr>
-              <th>节点与状态</th>
+              <th>节点状态与调度原因</th>
               <th>管理地址 / 网络域</th>
-              <th className="num">活跃流 / 上限</th>
+              <th className="num">负载 / 剩余容量</th>
               <th className="num">RTP 端口余量</th>
               <th className="num">带宽</th>
               <th>多网段路由</th>
@@ -617,106 +798,137 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
               <TableSkeleton cols={7} rows={3} />
             ) : (
               pagedNodes.map((n) => {
-                  const st = statusMeta[n.status] ?? statusMeta.unknown;
-                  return (
-                    <tr key={n.id}>
-                      <td>
-                        <div className="flex flex-col gap-0.5">
-                          <span className="font-medium">
-                            {n.name}{" "}
-                            <span className="mono text-xs text-[var(--muted-foreground)]">
-                              ({n.id})
-                            </span>
+                const st = statusMeta[n.status] ?? statusMeta.unknown;
+                const used = Math.max(n.active_streams, n.local_sessions ?? 0);
+                return (
+                  <tr key={n.id}>
+                    <td>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="font-medium">
+                          {n.name}{" "}
+                          <span className="mono text-xs text-[var(--muted-foreground)]">
+                            ({n.id})
                           </span>
-                          <span className={"presence " + st.cls}>
-                            {n.status === "online" ? (
-                              <CircleCheck size={13} />
-                            ) : n.status === "degraded" ? (
-                              <AlertTriangle size={13} />
-                            ) : (
-                              <CircleOff size={13} />
-                            )}
-                            {st.label}
-                            {n.zlm_node_id ? ` · ${n.zlm_node_id}` : ""}
-                            {n.last_error ? ` · ${n.last_error}` : ""}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="text-xs">
-                        <div className="mono">{n.url}</div>
-                        <div className="text-[var(--muted-foreground)]">
-                          默认 {zoneLabels[n.network_zone] ?? n.network_zone} · 权重{" "}
-                          <span className="mono">{n.weight}</span>
-                        </div>
-                      </td>
-                      <td className="num text-xs">
-                        {n.active_streams} / {n.max_streams}
-                      </td>
-                      <td className="num text-xs">
-                        {n.rtp_ports_free} / {n.rtp_ports_total}
-                      </td>
-                      <td className="num text-xs">
-                        {(n.bandwidth_kbps / 1000).toFixed(2)} Mbps
-                      </td>
-                      <td className="text-xs">
-                        <div className="flex flex-wrap gap-1">
-                          <span className="session-tag">
-                            {zoneLabels[n.network_zone] ?? n.network_zone}
-                          </span>
-                          {n.routes.map((r) => (
-                            <span
-                              key={r.zone}
-                              className="session-tag inline-flex items-center gap-1"
-                            >
-                              <Network size={10} />
-                              {zoneLabels[r.zone] ?? r.zone}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="ov-row-actions">
-                          {canAdd && (
-                            <>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={busy}
-                                onClick={() => void probeOne(n)}
-                              >
-                                <Activity size={13} /> 探测
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={busy || !n.enabled}
-                                onClick={() => void applyBaseline(n)}
-                              >
-                                <Sliders size={13} /> 下发基线
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => openEdit(n)}
-                              >
-                                <Pencil size={13} /> 编辑
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                aria-label={`删除 ${n.name}`}
-                                onClick={() => void removeNode(n)}
-                              >
-                                <Trash2 size={13} />
-                              </Button>
-                            </>
+                        </span>
+                        <span className={"presence " + st.cls}>
+                          {n.status === "online" ? (
+                            <CircleCheck size={13} />
+                          ) : n.status === "maintenance" ? (
+                            <Wrench size={13} />
+                          ) : n.status === "degraded" ? (
+                            <AlertTriangle size={13} />
+                          ) : (
+                            <CircleOff size={13} />
                           )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
+                          {st.label}
+                          {n.consecutive_failures > 0
+                            ? ` · 失败 ${n.consecutive_failures}/${n.fail_threshold}`
+                            : ""}
+                          {n.zlm_node_id ? ` · ${n.zlm_node_id}` : ""}
+                        </span>
+                        <small className="text-[var(--muted-foreground)]">
+                          {n.last_error || n.scheduling_reason || "—"}
+                        </small>
+                      </div>
+                    </td>
+                    <td className="text-xs">
+                      <div className="mono">{n.url}</div>
+                      <div className="text-[var(--muted-foreground)]">
+                        区域 {formatZone(n.network_zone)} · 权重{" "}
+                        <span className="mono">{n.weight}</span> · 离线阈值{" "}
+                        <span className="mono">{n.fail_threshold || 3}</span>
+                      </div>
+                    </td>
+                    <td className="num text-xs">
+                      <div className="mono">
+                        {used} / {n.max_streams}
+                      </div>
+                      <small className="mono text-[var(--muted-foreground)]">
+                        余 {n.remaining_capacity ?? Math.max(0, n.max_streams - used)}
+                        {n.reserved_slots > 0 ? ` · 预占 ${n.reserved_slots}` : ""}
+                      </small>
+                    </td>
+                    <td className="num text-xs mono">
+                      {n.rtp_ports_free} / {n.rtp_ports_total}
+                    </td>
+                    <td className="num text-xs mono">
+                      {(n.bandwidth_kbps / 1000).toFixed(2)} Mbps
+                    </td>
+                    <td className="text-xs">
+                      <div className="flex flex-wrap gap-1">
+                        <span className="session-tag">
+                          {formatZone(n.network_zone)}
+                        </span>
+                        {n.routes.map((r) => (
+                          <span
+                            key={r.zone}
+                            className="session-tag inline-flex items-center gap-1"
+                          >
+                            <Network size={10} />
+                            {formatZone(r.zone)}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="ov-row-actions">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void openNodeSessions(n)}
+                        >
+                          <Layers size={13} /> 会话
+                        </Button>
+                        {canAdd && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => void probeOne(n)}
+                            >
+                              <Activity size={13} /> 探测
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busy || !n.enabled}
+                              onClick={() => void toggleMaintenance(n)}
+                            >
+                              <Wrench size={13} />
+                              {n.maintenance ? "退出维护" : "维护"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busy || !n.enabled}
+                              onClick={() => void applyBaseline(n)}
+                            >
+                              <Sliders size={13} /> 下发基线
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openEdit(n)}
+                            >
+                              <Pencil size={13} /> 编辑
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              aria-label={`删除 ${n.name}`}
+                              onClick={() => void removeNode(n)}
+                            >
+                              <Trash2 size={13} />
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
         {filtered?.length === 0 && (
@@ -776,6 +988,130 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
       />
 
       <dialog
+        ref={sessionsDlg}
+        aria-label="节点运行业务会话"
+        style={{ maxWidth: 740, width: "94vw", padding: 0 }}
+        onClick={(e) => {
+          if (e.target === sessionsDlg.current) sessionsDlg.current?.close();
+        }}
+      >
+        <div className="drawer-head">
+          <div>
+            <h1>
+              节点运行会话
+              {sessionsData ? ` · ${sessionsData.node_name}` : ""}
+            </h1>
+            <small>
+              实时汇总该节点上的实时预览、云端录像、设备回放/下载、语音对讲与推拉流会话。
+            </small>
+          </div>
+          <div className="flex items-center gap-2">
+            {sessionsData && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={sessionsLoading}
+                onClick={() => {
+                  const target = nodes?.find(
+                    (n) => n.id === sessionsData.node_id,
+                  );
+                  if (target) void openNodeSessions(target);
+                }}
+              >
+                <RefreshCw size={13} /> 刷新
+              </Button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭会话窗口"
+              onClick={() => sessionsDlg.current?.close()}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+        <div className="p-4 flex flex-col gap-3">
+          {sessionsErr && (
+            <p className="drawer-err" role="alert">
+              {sessionsErr}
+            </p>
+          )}
+          {sessionsLoading && (
+            <p className="text-xs text-[var(--muted-foreground)]">
+              正在查询节点实时业务会话…
+            </p>
+          )}
+          {sessionsData && (
+            <>
+              <div className="ov-kv text-xs">
+                <span>
+                  总会话 <b className="mono">{sessionsData.total}</b>
+                </span>
+                <span>
+                  容量预占 <b className="mono">{sessionsData.reserved_slots}</b>
+                </span>
+                {Object.entries(sessionsData.counts_by_kind).map(([k, v]) => (
+                  <span key={k}>
+                    {sessionKindLabels[k] ?? k} <b className="mono">{v}</b>
+                  </span>
+                ))}
+              </div>
+              {sessionsData.sessions.length === 0 ? (
+                <EmptyState
+                  compact
+                  icon={<Layers size={18} />}
+                  title="当前节点暂无运行中的业务会话"
+                  description="适合执行维护切换或配置调整。"
+                />
+              ) : (
+                <div className="scroll" style={{ maxHeight: 360 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>业务类型</th>
+                        <th>流标识 / 通道</th>
+                        <th>状态 / 详情</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sessionsData.sessions.map((s, idx) => (
+                        <tr key={`${s.kind}-${s.stream_id ?? idx}-${idx}`}>
+                          <td>
+                            <span className="session-tag">
+                              {sessionKindLabels[s.kind] ?? s.kind}
+                            </span>
+                          </td>
+                          <td className="mono text-xs">
+                            <div>{s.stream_id || "—"}</div>
+                            <small className="text-[var(--muted-foreground)]">
+                              {s.channel_id || s.name || "—"}
+                            </small>
+                          </td>
+                          <td className="text-xs text-[var(--muted-foreground)]">
+                            {s.phase || s.status || "running"}
+                            {s.profile ? ` · ${s.profile}` : ""}
+                            {s.viewers !== undefined
+                              ? ` · 观看 ${s.viewers}`
+                              : ""}
+                            {s.account ? ` · ${s.account}` : ""}
+                            {s.mode ? ` · ${s.mode}` : ""}
+                            {s.pinned && s.pinned.length > 0
+                              ? ` · 保活(${s.pinned.length})`
+                              : ""}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </dialog>
+
+      <dialog
         ref={dialog}
         aria-label="媒体节点配置"
         style={{ maxWidth: 680, width: "92vw" }}
@@ -791,6 +1127,13 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
               <X />
             </button>
           </div>
+          <datalist id="wvp-zone-presets">
+            {allZones.map((z) => (
+              <option key={z} value={z}>
+                {formatZone(z)}
+              </option>
+            ))}
+          </datalist>
           <div className="grid grid-cols-2 gap-3 mt-2">
             {!editing && (
               <label>
@@ -799,7 +1142,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                   maxLength={48}
                   value={fId}
                   onChange={(e) => setFId(e.target.value)}
-                  placeholder="例如 zlm-east-1"
+                  placeholder="例如 zlm-zone-a"
                 />
               </label>
             )}
@@ -810,7 +1153,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                 maxLength={80}
                 value={fName}
                 onChange={(e) => setFName(e.target.value)}
-                placeholder="例如 华东主力 ZLM"
+                placeholder="例如 A区主力 ZLM"
               />
             </label>
             <label>
@@ -841,17 +1184,16 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
               />
             </label>
             <label>
-              默认网络域
-              <Select
-                className="policy w-full"
+              所属网络域（支持自定义如 zone-a）
+              <Input
+                required
+                list="wvp-zone-presets"
+                className="mono"
+                maxLength={32}
                 value={fZone}
-                onChange={(e) => setFZone(e.target.value as ZoneKey)}
-              >
-                <option value="lan">内网 LAN</option>
-                <option value="wan">公网 WAN</option>
-                <option value="vpn">专网 VPN</option>
-                <option value="gatekeeper">网闸出口</option>
-              </Select>
+                onChange={(e) => setFZone(e.target.value)}
+                placeholder="lan / wan / vpn / gatekeeper / zone-a"
+              />
             </label>
             <label>
               默认播放基址（可选）
@@ -891,7 +1233,7 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             </label>
           </div>
 
-          <div className="grid grid-cols-4 gap-2 mt-2">
+          <div className="grid grid-cols-5 gap-2 mt-2">
             <label>
               RTP 起始端口
               <Input
@@ -932,6 +1274,16 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                 onChange={(e) => setFWeight(e.target.value)}
               />
             </label>
+            <label>
+              连续失败阈值
+              <Input
+                type="number"
+                min={1}
+                max={10}
+                value={fFailThreshold}
+                onChange={(e) => setFFailThreshold(e.target.value)}
+              />
+            </label>
           </div>
 
           <div className="flex flex-wrap gap-4 mt-3 text-xs">
@@ -942,6 +1294,14 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
                 onChange={(e) => setFEnabled(e.target.checked)}
               />
               启用节点参与调度
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={fMaintenance}
+                onChange={(e) => setFMaintenance(e.target.checked)}
+              />
+              维护模式（保留现有会话，不接新流）
             </label>
             <label className="flex items-center gap-1.5">
               <input
@@ -967,8 +1327,11 @@ export function MediaNodes({ canAdd }: { canAdd: boolean }) {
             </legend>
             <div className="flex flex-col gap-2 mt-1">
               {fRoutes.map((r) => (
-                <div key={r.zone} className="grid grid-cols-5 gap-2 items-center text-xs">
-                  <span className="font-medium">{zoneLabels[r.zone]}</span>
+                <div
+                  key={r.zone}
+                  className="grid grid-cols-5 gap-2 items-center text-xs"
+                >
+                  <span className="font-medium">{formatZone(r.zone)}</span>
                   <Input
                     placeholder="SDP IP"
                     value={r.sdp_ip}

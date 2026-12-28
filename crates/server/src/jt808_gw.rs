@@ -99,14 +99,14 @@ impl Jt808Pool {
         self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
-    async fn resolve_media(&self, a: &App) -> Option<Media> {
+    async fn resolve_candidates(&self, a: &App, zone: &str) -> Vec<Media> {
         #[cfg(test)]
         {
             if let Some(m) = self.inner.lock().await.media_override.clone() {
-                return Some(m);
+                return vec![m];
             }
         }
-        a.media.select_media(&a.db, &a.live, "lan", None, None).await
+        a.media.select_candidates(a, zone, None, None).await
     }
 
     pub async fn start_listeners(
@@ -188,13 +188,30 @@ impl Jt808Pool {
             .unwrap_or(1);
 
         let norm = normalize_phone(&phone);
-        let media = self.resolve_media(a).await.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let zone: String =
+            wvp_storage::db::query_scalar("SELECT network_zone FROM devices WHERE id=?")
+                .bind(&device_id)
+                .fetch_optional(&a.db)
+                .await
+                .map_err(internal)?
+                .unwrap_or_else(|| "lan".into());
+        let candidates = self.resolve_candidates(a, &zone).await;
+        if candidates.is_empty() {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
         let stream_id = format!("wvp_jt_{}_{}", norm, ch_no);
         let ssrc = format!("0808{:06}", rand::random::<u32>() % 1_000_000);
-        let zlm_port = media
-            .open(&stream_id, &ssrc)
-            .await
-            .ok_or(Code::BAD_GATEWAY)?;
+        let mut chosen = None;
+        for cand in candidates {
+            let _slot = a.media.reserve(cand.node_id());
+            if let Some(port) = cand.open(&stream_id, &ssrc).await {
+                chosen = Some((cand, port));
+                break;
+            }
+        }
+        let Some((media, zlm_port)) = chosen else {
+            return Err(Code::BAD_GATEWAY);
+        };
 
         let (ingress_ip, ingress_port) = {
             let mut inner = self.inner.lock().await;
