@@ -22,20 +22,21 @@ echo "== 1. Container Status =="
 docker compose -p "${PROJECT}" -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" ps
 
 echo "== 2. Control Plane /healthz =="
-curl -fsS "${HTTP_URL}/healthz" && echo ""
+curl --max-time 8 -fsS "${HTTP_URL}/healthz"
 
 echo "== 3. Built-in Doctor Diagnostics =="
-docker exec "${CONTAINER}" wvp-server --doctor || true
+docker exec "${CONTAINER}" wvp-server --doctor
 
 echo "== 4. Loopback Hook Check (${HOOK_URL}) =="
-curl -fsS -X POST -H "Content-Type: application/json" \
+hook_response="$(curl --max-time 8 -fsS -X POST -H "Content-Type: application/json" \
   -d "{\"mediaServerId\":\"${HOOK_NODE}\"}" \
-  "${HOOK_URL}/hooks/zlm/on_stream_none_reader" && echo ""
+  "${HOOK_URL}/hooks/zlm/on_stream_none_reader")"
+grep -Eq '"code"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]' <<<"$hook_response" || exit 1
 
 echo "== 5. Public Security Isolation (expect 403) =="
 FAIL=0
 for ep in /metrics /hooks/zlm/on_stream_none_reader /internal/cluster/forward; do
-  code="$(curl -sS -o /dev/null -w '%{http_code}' "${PUBLIC_URL}${ep}")"
+  code="$(curl --max-time 8 -sS -o /dev/null -w '%{http_code}' "${PUBLIC_URL}${ep}")"
   echo "  ${ep} -> ${code}"
   if [[ "${code}" != "403" ]]; then
     echo "  ERROR: ${ep} expected 403, got ${code}" >&2

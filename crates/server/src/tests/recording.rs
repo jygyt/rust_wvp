@@ -40,6 +40,9 @@ impl Node {
                                     json!({"code":0,"result":true})
                                 }
                             }
+                            "delStreamProxy" => {
+                                json!({"code":0,"data":{"flag":!n.refuse.load(Ordering::SeqCst)}})
+                            }
                             "isRecording" => {
                                 json!({"code":0,"status":n.recording.load(Ordering::SeqCst)})
                             }
@@ -251,4 +254,41 @@ async fn plan_reopens_after_node_loss_and_clears_stale_flags() {
         .unwrap();
     f.tick().await;
     assert_eq!(f.flag().await, 0);
+}
+
+#[tokio::test]
+async fn cleanup_retries_detached_recording_without_stopping_replacement() {
+    let f = Fixture::new().await;
+    f.preview().await;
+    assert_eq!(f.tick().await["started"], 1);
+    f.b.refuse.store(true, Ordering::SeqCst);
+    query("UPDATE media_nodes SET status='offline' WHERE id='node-b'")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    f.app.live.evict_node("node-b").await;
+    assert_eq!(f.tick().await["started"], 1);
+    f.b.refuse.store(false, Ordering::SeqCst);
+    f.tick().await;
+    assert_eq!(f.b.count("stopRecord"), 2);
+    assert_eq!(f.a.count("stopRecord"), 0);
+    assert_eq!(f.flag().await, 1);
+}
+
+#[tokio::test]
+async fn cleanup_preserves_proxy_binding_when_node_rejects_delete() {
+    let f = Fixture::new().await;
+    query("INSERT INTO stream_proxies(id,channel_id,name,stream_id,url,proxy_key,zlm_node,status) VALUES('p','ch','proxy','wvp_proxy_test','rtsp://127.0.0.1/test','k','node-b','online')").execute(&f.app.db).await.unwrap();
+    f.b.refuse.store(true, Ordering::SeqCst);
+    assert!(f.app.streams.stop_proxy_by_id(&f.app, "p").await.is_err());
+    let key: String =
+        query_scalar("SELECT proxy_key FROM stream_proxies WHERE id='p' AND zlm_node='node-b'")
+            .fetch_one(&f.app.db)
+            .await
+            .unwrap();
+    assert_eq!(key, "k");
+    f.b.refuse.store(false, Ordering::SeqCst);
+    f.app.streams.stop_proxy_by_id(&f.app, "p").await.unwrap();
+    assert_eq!(f.b.count("delStreamProxy"), 2);
+    assert_eq!(f.a.count("delStreamProxy"), 0);
 }

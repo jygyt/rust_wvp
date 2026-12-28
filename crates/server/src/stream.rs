@@ -395,28 +395,46 @@ impl StreamPool {
         let Some((channel_id, stream_id, proxy_key, enabled, zone, zlm_node)) = row else {
             return Err(Code::NOT_FOUND);
         };
-        if let Some(media) = self.resolve_node_media(a, &zlm_node, &zone).await {
+        if !proxy_key.is_empty() || !zlm_node.is_empty() {
+            // Never send a destructive request to a different node on lookup failure.
+            let media = if zlm_node.is_empty() {
+                self.resolve_node_media(a, "", &zone).await
+            } else {
+                a.media.media_by_id_for_zone(&a.db, &zlm_node, &zone).await
+            }
+            .ok_or(Code::SERVICE_UNAVAILABLE)?;
             let key = if proxy_key.is_empty() {
                 format!("__defaultVhost__/rtp/{stream_id}")
             } else {
-                proxy_key
+                proxy_key.clone()
             };
-            let _ = media.del_stream_proxy(&key).await;
+            if !media.del_stream_proxy(&key).await {
+                return Err(Code::BAD_GATEWAY);
+            }
         }
         let next_status = if enabled != 0 { "idle" } else { "disabled" };
-        let _ = wvp_storage::db::query(
-            "UPDATE stream_proxies SET proxy_key='',zlm_node='',status=?,updated=CURRENT_TIMESTAMP WHERE id=?",
+        let mut tx = a.db.begin().await.map_err(internal)?;
+        let changed = wvp_storage::db::query(
+            "UPDATE stream_proxies SET proxy_key='',zlm_node='',status=?,updated=CURRENT_TIMESTAMP WHERE id=? AND proxy_key=? AND zlm_node=?",
         )
         .bind(next_status)
         .bind(id)
-        .execute(&a.db)
-        .await;
-        let _ = wvp_storage::db::query(
+        .bind(proxy_key)
+        .bind(zlm_node)
+        .execute(&mut tx)
+        .await
+        .map_err(internal)?;
+        if changed.rows_affected() == 0 {
+            return Err(Code::CONFLICT);
+        }
+        wvp_storage::db::query(
             "UPDATE channels SET status='OFF',updated=CURRENT_TIMESTAMP WHERE channel_id=?",
         )
         .bind(channel_id)
-        .execute(&a.db)
-        .await;
+        .execute(&mut tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(())
     }
 
@@ -1032,10 +1050,10 @@ pub async fn update_proxy(
     tx.commit().await.map_err(internal)?;
 
     if !next_enabled {
-        let _ = a.streams.stop_proxy_by_id(&a, &id).await;
         a.live.revoke_channel(&channel_id).await;
+        a.streams.stop_proxy_by_id(&a, &id).await?;
     } else if !next_on_demand {
-        let _ = a.streams.stop_proxy_by_id(&a, &id).await;
+        a.streams.stop_proxy_by_id(&a, &id).await?;
         let _ = a.streams.start_proxy_by_id(&a, &id).await;
     }
     audit::record(
@@ -1103,7 +1121,7 @@ pub async fn delete_proxy(
         .map_err(internal)?
         .ok_or(Code::NOT_FOUND)?;
     let actor = auth::authorize(&a, &h, "device:add", &ch).await?;
-    let _ = a.streams.stop_proxy_by_id(&a, &id).await;
+    a.streams.stop_proxy_by_id(&a, &id).await?;
     a.live.revoke_channel(&ch).await;
     let mut tx = a.db.begin().await.map_err(internal)?;
     wvp_storage::db::query("DELETE FROM stream_proxies WHERE id=?")

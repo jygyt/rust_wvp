@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Generate a production-ready deploy/.env with strong random secrets.
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -36,7 +37,7 @@ WVP_COOKIE_SECURE=0
 
 WVP_DATABASE_URL=sqlite://data/wvp.db?mode=rwc
 WVP_SESSION_BACKEND=redis
-WVP_REDIS_URL=redis://127.0.0.1:6379/0
+WVP_REDIS_URL=redis://redis:6379/0
 WVP_BACKUP_DIR=/app/data/backups
 
 POSTGRES_DB=wvp

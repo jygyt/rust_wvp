@@ -4,6 +4,7 @@
 #   ./deploy/scripts/rollback.sh <rollback_tag_timestamp>
 #   ./deploy/scripts/rollback.sh <rollback_tag_timestamp> --with-db /app/data/backups/pre-upgrade-XXXX.db
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <rollback_timestamp> [--with-db <backup_path_inside_container>]" >&2
@@ -46,15 +47,14 @@ if [[ -n "${RESTORE_DB}" ]]; then
   compose stop wvp-server
   docker run --rm -v "${WVP_DIR}/data:/app/data" rust-wvp:latest \
     wvp-server --restore "${RESTORE_DB}" /app/data/wvp.db
-  compose start wvp-server
-else
-  compose up -d --no-deps --no-build wvp-server
 fi
+compose up -d --no-deps --no-build --force-recreate wvp-server
 
 for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+  if curl --max-time 3 -fsS "${WVP_HEALTH_URL:-http://127.0.0.1:18080}/healthz" >/dev/null 2>&1; then
     echo "Rollback healthy:"
-    curl -fsS http://127.0.0.1:18080/healthz && echo ""
+    curl --max-time 3 -fsS "${WVP_HEALTH_URL:-http://127.0.0.1:18080}/healthz" && echo ""
+    bash "$SCRIPT_DIR/healthcheck.sh"
     exit 0
   fi
   sleep 1

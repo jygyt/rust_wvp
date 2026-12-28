@@ -1,0 +1,94 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wvp}
+      POSTGRES_USER: ${POSTGRES_USER:-wvp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wvp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+
+  zlmediakit:
+    image: zlmediakit/zlmediakit:master
+    restart: unless-stopped
+    ports:
+      - "1935:1935"
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8443:443"
+      - "554:554"
+      - "8000:8000/udp"
+      - "30000-30500:30000-30500/udp"
+      - "30000-30500:30000-30500/tcp"
+    volumes:
+      - zlm_records:/opt/media/bin/www/record
+
+  wvp-server:
+    image: rust-wvp:latest
+    build:
+      context: ${WVP_BUILD_CONTEXT:-..}
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      WVP_ENV: ${WVP_ENV:-production}
+      WVP_HTTP_LISTEN: 0.0.0.0:18080
+      WVP_ALLOWED_HOSTS: ${WVP_ALLOWED_HOSTS:-localhost:18080,127.0.0.1:18080}
+      WVP_COOKIE_SECURE: ${WVP_COOKIE_SECURE:-0}
+      WVP_DATABASE_URL: ${WVP_DATABASE_URL:-sqlite://data/wvp.db?mode=rwc}
+      WVP_SESSION_BACKEND: ${WVP_SESSION_BACKEND:-redis}
+      WVP_REDIS_URL: ${WVP_REDIS_URL:-redis://redis:6379/0}
+      WVP_HOOK_KEY: ${WVP_HOOK_KEY:?set WVP_HOOK_KEY}
+      WVP_HOOK_NODE: ${WVP_HOOK_NODE:-default-zlm}
+      WVP_CLUSTER_KEY: ${WVP_CLUSTER_KEY:?set WVP_CLUSTER_KEY}
+      WVP_METRICS_TOKEN: ${WVP_METRICS_TOKEN:?set WVP_METRICS_TOKEN}
+      WVP_RECORD_ROOT: ${WVP_RECORD_ROOT:-/app/records}
+      WVP_ZLM_RECORD_PREFIX: ${WVP_ZLM_RECORD_PREFIX:-/opt/media/bin/www/record}
+      WVP_TZ_OFFSET_MIN: ${WVP_TZ_OFFSET_MIN:-480}
+    ports:
+      - "127.0.0.1:18080:18080"
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+    volumes:
+      - ../data:/app/data
+      - zlm_records:/app/records
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/healthz || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - wvp-server
+    ports:
+      - "80:80"
+      - "127.0.0.1:18081:18081"
+    environment:
+      WVP_HOOK_KEY: ${WVP_HOOK_KEY:?set WVP_HOOK_KEY}
+      NGINX_ENVSUBST_FILTER: "^WVP_HOOK_KEY$"
+    volumes:
+      - ./nginx.prod.conf:/etc/nginx/templates/default.conf.template:ro
+
+volumes:
+  pg_data:
+  redis_data:
+  zlm_records:

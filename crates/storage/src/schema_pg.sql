@@ -162,6 +162,11 @@ CREATE TABLE IF NOT EXISTS download_tasks(
   updated TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
 
+CREATE TABLE IF NOT EXISTS pending_record_stops(
+  node_id TEXT NOT NULL,
+  stream_id TEXT NOT NULL,
+  PRIMARY KEY(node_id,stream_id)
+);
 CREATE TABLE IF NOT EXISTS record_plans(
   channel_id TEXT PRIMARY KEY REFERENCES channels(channel_id) ON DELETE CASCADE,
   enabled INTEGER NOT NULL DEFAULT 0,

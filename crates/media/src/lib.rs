@@ -493,7 +493,7 @@ impl Media {
     pub async fn del_stream_proxy(&self, key: &str) -> bool {
         self.call("delStreamProxy", &[("key", key)])
             .await
-            .is_some()
+            .is_some_and(|v| v["data"]["flag"] != false && v["result"] != false)
     }
     pub fn rtmp_push_url(&self, stream_id: &str, token: &str) -> String {
         format!("rtmp://{}:1935/rtp/{stream_id}?token={token}", self.ip)

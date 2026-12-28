@@ -380,6 +380,19 @@ impl CloudRecordPool {
                     // Keep the original node and pin until the stop can be retried.
                     return update;
                 }
+                // Keep cleanup independent of replacement streams and plan deletion.
+                if wvp_storage::db::query(
+                    "INSERT INTO pending_record_stops(node_id,stream_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                )
+                .bind(active.media.node_id())
+                .bind(&active.stream)
+                .execute(&app.db)
+                .await
+                .map_err(internal)
+                .is_err()
+                {
+                    return update;
+                }
             }
             app.live
                 .unpin_source(channel, active.profile, &reason)
@@ -436,9 +449,55 @@ impl CloudRecordPool {
         update
     }
 
+    async fn retry_stops(&self, app: &App, rows: Vec<(String, String)>) -> Result<usize, Code> {
+        let mut failed = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        for (node, stream) in rows {
+            if tokio::time::Instant::now() >= deadline {
+                failed += 1;
+                continue;
+            }
+            // A restarted camera may reuse its previous stream ID.
+            let reused = self.0.lock().await.active.values().any(|a| {
+                a.stream == stream && a.media.node_id() == node
+            });
+            if !reused {
+                let media = if node.is_empty() {
+                    Media::load().await
+                } else {
+                    app.media.media_by_id(&app.db, &node).await
+                };
+                let Some(media) = media else {
+                    failed += 1;
+                    continue;
+                };
+                if !media.stop_record(&stream).await
+                    && media.recording(&stream).await != Some(false)
+                    && media.online(&stream).await != Some(false)
+                {
+                    failed += 1;
+                    continue;
+                }
+            }
+            wvp_storage::db::query("DELETE FROM pending_record_stops WHERE node_id=? AND stream_id=?")
+                .bind(node)
+                .bind(stream)
+                .execute(&app.db)
+                .await
+                .map_err(internal)?;
+        }
+        Ok(failed)
+    }
+
     pub async fn reconcile_and_cleanup(&self, app: &App) -> Result<Value, Code> {
         // Manual and scheduled passes must not both open the same source.
         let _guard = self.1.lock().await;
+        let rows: Vec<(String, String)> = wvp_storage::db::query_as(
+            "SELECT node_id,stream_id FROM pending_record_stops ORDER BY RANDOM()",
+        )
+        .fetch_all(&app.db)
+        .await
+        .map_err(internal)?;
         let db = &app.db;
         let tz = self.0.lock().await.tz_offset_min;
         let now_hhmm = current_local_hhmm(tz);
@@ -509,6 +568,8 @@ impl CloudRecordPool {
                 }
             }
         }
+
+        failed += self.retry_stops(app, rows).await?;
 
         // Tiered non-blocking cleanup: (1) per-channel retention_days, (2) per-channel max_bytes, (3) global high watermark.
         let (root, watermark, zlm_prefix) = {

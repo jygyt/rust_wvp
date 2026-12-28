@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Safe zero-data-loss rolling upgrade for Rust WVP (follows docs/upgrade-and-ops.md).
+# Back up SQLite and replace the Rust WVP container.
 # Usage: ./deploy/scripts/upgrade.sh [release_tarball.tar.gz]
 set -euo pipefail
+umask 077
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 WVP_DIR="${WVP_DIR:-/home/rust_wvp}"
 COMPOSE_FILE="${COMPOSE_FILE:-${WVP_DIR}/deploy/docker-compose.prod.yml}"
@@ -30,20 +32,28 @@ BACKUP_IN_CONTAINER="/app/data/backups/pre-upgrade-${TS}.db"
 docker exec "${CONTAINER}" wvp-server --backup "${BACKUP_IN_CONTAINER}"
 docker exec "${CONTAINER}" wvp-server --verify-backup "${BACKUP_IN_CONTAINER}"
 
-mkdir -p "${WVP_DIR}/data/backups/cfg-${TS}"
-cp "${ENV_FILE}" "${COMPOSE_FILE}" "${WVP_DIR}/deploy/nginx.prod.conf" \
-   "${WVP_DIR}/data/sip.json" "${WVP_DIR}/data/zlm.json" "${WVP_DIR}/data/zlm.config.ini" \
-   "${WVP_DIR}/data/backups/cfg-${TS}/" 2>/dev/null || true
+cfg_dir="${WVP_DIR}/data/backups/cfg-${TS}"
+mkdir -p "$cfg_dir"
+cp "$ENV_FILE" "$COMPOSE_FILE" "$WVP_DIR/deploy/nginx.prod.conf" "$cfg_dir/"
+for cfg in sip.json zlm.json zlm.config.ini; do
+  if [[ -f "$WVP_DIR/data/$cfg" ]]; then cp "$WVP_DIR/data/$cfg" "$cfg_dir/"; fi
+done
 
-docker tag rust-wvp:latest "rust-wvp:rollback-${TS}"
+running_image="$(docker inspect --format '{{.Image}}' "$CONTAINER")"
+docker tag "$running_image" "rust-wvp:rollback-${TS}"
 echo "Tagged rollback image: rust-wvp:rollback-${TS}"
 
 if [[ -n "${TARBALL}" ]]; then
   echo "== 3. Unpacking Release Archive (${TARBALL}) =="
   [[ -f "${TARBALL}" ]] || { echo "Tarball not found: ${TARBALL}" >&2; exit 1; }
-  rm -rf "${WVP_DIR}/crates" "${WVP_DIR}/web/src"
-  tar -xzf "${TARBALL}" -C "${WVP_DIR}"
-  chmod +x "${WVP_DIR}/deploy/scripts"/*.sh 2>/dev/null || true
+  mkdir -p "$WVP_DIR/releases"
+  release="$(mktemp -d "$WVP_DIR/releases/build.XXXXXXXX")"
+  tar -xzf "$TARBALL" --no-same-owner -C "$release"
+  [[ -f "$release/Cargo.toml" && -f "$release/deploy/Dockerfile" && -d "$release/web/src" ]] || {
+    echo "Invalid release layout" >&2
+    exit 1
+  }
+  export WVP_BUILD_CONTEXT="$release"
 fi
 
 echo "== 4. Building wvp-server (BuildKit + Mirror Fallback) =="
@@ -54,15 +64,20 @@ if ! compose build wvp-server; then
 fi
 
 echo "== 5. Rolling Replace wvp-server (Zero Interruption to Nginx/ZLM/Redis/PG) =="
-compose up -d --no-deps wvp-server
+compose up -d --no-deps --no-build wvp-server
+ready=0
 
 for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+  if curl --max-time 3 -fsS "${WVP_HEALTH_URL:-http://127.0.0.1:18080}/healthz" >/dev/null 2>&1; then
+    ready=1
     break
   fi
   sleep 1
 done
 
 echo "== 6. Post-Upgrade Acceptance =="
-bash "$(dirname "$0")/healthcheck.sh"
+if [[ $ready -ne 1 ]] || ! bash "$SCRIPT_DIR/healthcheck.sh"; then
+  echo "Upgrade verification failed. Rollback command: bash $SCRIPT_DIR/rollback.sh $TS" >&2
+  exit 1
+fi
 echo "Upgrade complete. Rollback tag: rust-wvp:rollback-${TS} | Backup: ${BACKUP_IN_CONTAINER}"
