@@ -43,6 +43,7 @@ if [[ -n "${TARBALL}" ]]; then
   [[ -f "${TARBALL}" ]] || { echo "Tarball not found: ${TARBALL}" >&2; exit 1; }
   rm -rf "${WVP_DIR}/crates" "${WVP_DIR}/web/src"
   tar -xzf "${TARBALL}" -C "${WVP_DIR}"
+  chmod +x "${WVP_DIR}/deploy/scripts"/*.sh 2>/dev/null || true
 fi
 
 echo "== 4. Building wvp-server (BuildKit + Mirror Fallback) =="
@@ -63,5 +64,5 @@ for _ in $(seq 1 30); do
 done
 
 echo "== 6. Post-Upgrade Acceptance =="
-"$(dirname "$0")/healthcheck.sh"
+bash "$(dirname "$0")/healthcheck.sh"
 echo "Upgrade complete. Rollback tag: rust-wvp:rollback-${TS} | Backup: ${BACKUP_IN_CONTAINER}"
