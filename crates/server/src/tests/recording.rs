@@ -40,6 +40,7 @@ impl Node {
                                     json!({"code":0,"result":true})
                                 }
                             }
+                            "addStreamProxy" if n.refuse.load(Ordering::SeqCst) => json!({"code":-1}),
                             "delStreamProxy" => {
                                 json!({"code":0,"data":{"flag":!n.refuse.load(Ordering::SeqCst)}})
                             }
@@ -291,4 +292,90 @@ async fn cleanup_preserves_proxy_binding_when_node_rejects_delete() {
     f.app.streams.stop_proxy_by_id(&f.app, "p").await.unwrap();
     assert_eq!(f.b.count("delStreamProxy"), 2);
     assert_eq!(f.a.count("delStreamProxy"), 0);
+}
+
+async fn seed_proxy(f: &Fixture) {
+    query("INSERT INTO stream_proxies(id,channel_id,name,stream_id,url,proxy_key,zlm_node,status,on_demand) VALUES('p','ch','proxy','wvp_proxy_test','rtsp://127.0.0.1/test','k','node-b','online',1)")
+        .execute(&f.app.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_failed_zone_change_keeps_original_settings() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    f.b.refuse.store(true, Ordering::SeqCst);
+    let edit = json!({"network_zone":"zone-new","name":"changed","enabled":false});
+    let res = call(
+        &f.app,
+        "streams/proxies/p/update",
+        &f.admin,
+        Some(edit.clone()),
+    )
+    .await;
+    assert_eq!(res.status(), Code::BAD_GATEWAY);
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM stream_proxies WHERE name='proxy' AND network_zone='lan' AND enabled=1 AND proxy_key='k'")
+        .fetch_one(&f.app.db).await.unwrap();
+    assert_eq!(count, 1);
+    f.b.refuse.store(false, Ordering::SeqCst);
+    let res = call(&f.app, "streams/proxies/p/update", &f.admin, Some(edit)).await;
+    assert_eq!(res.status(), Code::OK);
+    assert_eq!(f.b.count("delStreamProxy"), 2);
+    assert_eq!(f.a.count("delStreamProxy"), 0);
+}
+
+#[tokio::test]
+async fn proxy_rejected_restart_reports_error_and_can_retry() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    query("UPDATE stream_proxies SET proxy_key='',zlm_node='',status='idle'")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    f.a.refuse.store(true, Ordering::SeqCst);
+    f.b.refuse.store(true, Ordering::SeqCst);
+    let edit = json!({"on_demand":false});
+    let res = call(
+        &f.app,
+        "streams/proxies/p/update",
+        &f.admin,
+        Some(edit.clone()),
+    )
+    .await;
+    assert_eq!(res.status(), Code::BAD_GATEWAY);
+    let status: String = query_scalar("SELECT status FROM stream_proxies WHERE last_error<>''")
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "error");
+    f.b.refuse.store(false, Ordering::SeqCst);
+    let res = call(&f.app, "streams/proxies/p/update", &f.admin, Some(edit)).await;
+    assert_eq!(res.status(), Code::OK);
+    let status: String = query_scalar("SELECT status FROM stream_proxies WHERE last_error=''")
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pulling");
+}
+
+#[tokio::test]
+async fn proxy_pending_stop_retries_on_original_node() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    f.b.refuse.store(true, Ordering::SeqCst);
+    f.app.streams.on_proxy_live_stopped(&f.app, "ch").await;
+    f.app
+        .streams
+        .on_stream_changed(&f.app.db, "wvp_proxy_test", true, "node-b")
+        .await;
+    f.b.refuse.store(false, Ordering::SeqCst);
+    f.app.streams.reconcile(&f.app).await;
+    f.app.streams.reconcile(&f.app).await;
+    assert_eq!(f.b.count("delStreamProxy"), 2);
+    assert_eq!(f.a.count("delStreamProxy"), 0);
+    let status: String =
+        query_scalar("SELECT status FROM stream_proxies WHERE proxy_key='' AND last_error=''")
+            .fetch_one(&f.app.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "idle");
 }
