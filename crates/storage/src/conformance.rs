@@ -55,8 +55,14 @@ pub async fn run_session_conformance<S: SaStorage + Sync>(store: &S) {
         .set("ns2:tok:a", "bob", Some(Duration::from_secs(60)))
         .await
         .unwrap();
-    assert_eq!(store.get("ns1:tok:a").await.unwrap().as_deref(), Some("alice"));
-    assert_eq!(store.get("ns2:tok:a").await.unwrap().as_deref(), Some("bob"));
+    assert_eq!(
+        store.get("ns1:tok:a").await.unwrap().as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        store.get("ns2:tok:a").await.unwrap().as_deref(),
+        Some("bob")
+    );
     assert!(store.exists("ns1:tok:a").await.unwrap());
     assert!(store.ttl("ns1:tok:a").await.unwrap().is_some());
 
@@ -96,7 +102,10 @@ pub async fn run_session_conformance<S: SaStorage + Sync>(store: &S) {
     assert_eq!(store.get("cas:k").await.unwrap(), None);
 
     store.set("once:k", "payload", None).await.unwrap();
-    assert_eq!(store.get_del("once:k").await.unwrap().as_deref(), Some("payload"));
+    assert_eq!(
+        store.get_del("once:k").await.unwrap().as_deref(),
+        Some("payload")
+    );
     assert_eq!(store.get_del("once:k").await.unwrap(), None);
 
     // 4. List operations (unique dedup, range slicing, remove, expiry reset).
@@ -145,7 +154,10 @@ pub async fn run_session_conformance<S: SaStorage + Sync>(store: &S) {
 
     // 5. Glob scan with pagination.
     for k in ["scan:a", "scan:b", "scan:c"] {
-        store.set(k, "1", Some(Duration::from_secs(60))).await.unwrap();
+        store
+            .set(k, "1", Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
     }
     let page1 = store.scan("scan:*", 0, 2).await.unwrap();
     assert_eq!(page1.keys, vec!["scan:a", "scan:b"]);
@@ -162,7 +174,10 @@ pub async fn run_repository_conformance<R: Repository + Sync>(repo: &R) {
     assert!(repo.insert_device(dev1, "一号 NVR").await.unwrap());
     assert!(!repo.insert_device(dev1, "重复 NVR").await.unwrap());
     assert!(repo.insert_device(dev2, "二号 NVR").await.unwrap());
-    assert_eq!(repo.get_device(dev1).await.unwrap().unwrap().name, "一号 NVR");
+    assert_eq!(
+        repo.get_device(dev1).await.unwrap().unwrap().name,
+        "一号 NVR"
+    );
     assert!(repo.list_devices().await.unwrap().len() >= 2);
 
     // Two NVRs sharing the exact same 20-digit channel code stay isolated by internal channel_id!

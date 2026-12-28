@@ -264,8 +264,7 @@ pub fn decode_location(body: &[u8]) -> Result<LocationReport, &'static str> {
     let alarm_flags = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
     let status_flags = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
     let mut lat = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as f64 / 1_000_000.0;
-    let mut lng =
-        u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as f64 / 1_000_000.0;
+    let mut lng = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as f64 / 1_000_000.0;
     if (status_flags & (1 << 2)) != 0 {
         lat = -lat;
     }
@@ -611,8 +610,7 @@ pub mod rtp1078 {
                 (18usize, 0)
             }
         };
-        let body_len =
-            u16::from_be_bytes([buf[header_len - 2], buf[header_len - 1]]) as usize;
+        let body_len = u16::from_be_bytes([buf[header_len - 2], buf[header_len - 1]]) as usize;
         if buf.len() < header_len + body_len {
             return None;
         }
@@ -672,8 +670,15 @@ mod tests {
         assert_eq!(loc_dec.recorded_at, "2026-12-25T10:30:00");
 
         // JT/T 1078 video RTP extraction.
-        let mut rtp_buf =
-            rtp1078::encode_video_packet("013800138000", 1, 98, 12, true, 123456, &[0, 0, 0, 1, 0x67]);
+        let mut rtp_buf = rtp1078::encode_video_packet(
+            "013800138000",
+            1,
+            98,
+            12,
+            true,
+            123456,
+            &[0, 0, 0, 1, 0x67],
+        );
         let rtp = rtp1078::extract_packet(&mut rtp_buf).unwrap();
         assert_eq!(rtp.sim, "013800138000");
         assert_eq!(rtp.channel, 1);

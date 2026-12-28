@@ -211,7 +211,11 @@ pub fn build_message(
     let call_id = format!("{}@{adv_ip}", rand_hex16());
     format!(
         "MESSAGE {uri} SIP/2.0\r\nVia: SIP/2.0/{proto} {adv_ip}:{local_port};rport;branch={branch}\r\nMax-Forwards: 70\r\nFrom: <sip:{}@{}>;tag={tag}\r\nTo: <sip:{}@{}>\r\nCall-ID: {call_id}\r\nCSeq: {cseq} MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n{body}",
-        ep.local_id, ep.local_domain, ep.server_id, ep.server_domain, body.len()
+        ep.local_id,
+        ep.local_domain,
+        ep.server_id,
+        ep.server_domain,
+        body.len()
     )
 }
 

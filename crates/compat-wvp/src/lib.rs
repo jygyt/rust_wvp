@@ -161,10 +161,7 @@ impl IntoResponse for CompatError {
 
 pub fn extract_access_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(ACCESS_TOKEN_HEADER)?.to_str().ok()?.trim();
-    if raw.is_empty()
-        || raw.len() > 256
-        || !raw.bytes().all(|b| b.is_ascii_graphic())
-    {
+    if raw.is_empty() || raw.len() > 256 || !raw.bytes().all(|b| b.is_ascii_graphic()) {
         return None;
     }
     Some(raw.to_owned())
@@ -314,13 +311,7 @@ pub struct LeaseEntry {
 pub struct LeaseRegistry(Arc<Mutex<HashMap<LeaseKey, LeaseEntry>>>);
 
 impl LeaseRegistry {
-    pub fn record_live(
-        &self,
-        owner: &str,
-        device_id: &str,
-        channel_code: &str,
-        entry: LeaseEntry,
-    ) {
+    pub fn record_live(&self, owner: &str, device_id: &str, channel_code: &str, entry: LeaseEntry) {
         if let Ok(mut map) = self.0.lock() {
             map.insert(
                 LeaseKey::Live {
@@ -334,11 +325,15 @@ impl LeaseRegistry {
     }
 
     pub fn get_live(&self, owner: &str, device_id: &str, channel_code: &str) -> Option<LeaseEntry> {
-        self.0.lock().ok()?.get(&LeaseKey::Live {
-            owner: owner.to_owned(),
-            device_id: device_id.to_owned(),
-            channel_code: channel_code.to_owned(),
-        }).cloned()
+        self.0
+            .lock()
+            .ok()?
+            .get(&LeaseKey::Live {
+                owner: owner.to_owned(),
+                device_id: device_id.to_owned(),
+                channel_code: channel_code.to_owned(),
+            })
+            .cloned()
     }
 
     pub fn take_live(
@@ -552,13 +547,14 @@ async fn login_post<B: CompatBackend>(
     Query(q): Query<LoginParams>,
     body: Bytes,
 ) -> Result<Response, CompatError> {
-    let parsed: Option<LoginParams> = if body.is_empty() {
-        None
-    } else {
-        Some(serde_json::from_slice(&body).map_err(|_| {
-            CompatError::new(StatusCode::BAD_REQUEST, 100, "登录请求体格式错误")
-        })?)
-    };
+    let parsed: Option<LoginParams> =
+        if body.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice(&body).map_err(|_| {
+                CompatError::new(StatusCode::BAD_REQUEST, 100, "登录请求体格式错误")
+            })?)
+        };
     let username = parsed
         .as_ref()
         .and_then(|p| p.username.as_deref())
@@ -669,7 +665,10 @@ async fn play_start<B: CompatBackend>(
         q.stream.as_deref().map(str::trim),
         Some("sub" | "1" | "SUB")
     );
-    let info = st.backend.start_live(&token, &ch.channel_id, sub_stream).await?;
+    let info = st
+        .backend
+        .start_live(&token, &ch.channel_id, sub_stream)
+        .await?;
     st.leases.record_live(
         &token,
         &ch.device_id,
@@ -1159,7 +1158,9 @@ mod tests {
             _token: &str,
             _query: Option<&str>,
         ) -> Result<Vec<Value>, CompatError> {
-            Ok(vec![json!({"name": "p1", "app": "rtp", "stream": "wvp_proxy_1", "url": "rtsp://***:***@127.0.0.1/live"})])
+            Ok(vec![
+                json!({"name": "p1", "app": "rtp", "stream": "wvp_proxy_1", "url": "rtsp://***:***@127.0.0.1/live"}),
+            ])
         }
 
         async fn list_push(
@@ -1167,15 +1168,21 @@ mod tests {
             _token: &str,
             _query: Option<&str>,
         ) -> Result<Vec<Value>, CompatError> {
-            Ok(vec![json!({"name": "u1", "app": "rtp", "stream": "wvp_push_cam1", "pushIng": true})])
+            Ok(vec![
+                json!({"name": "u1", "app": "rtp", "stream": "wvp_push_cam1", "pushIng": true}),
+            ])
         }
 
         async fn list_platforms(&self, _token: &str) -> Result<Vec<Value>, CompatError> {
-            Ok(vec![json!({"serverGBId": "34020000002000000099", "name": "UP1", "status": true})])
+            Ok(vec![
+                json!({"serverGBId": "34020000002000000099", "name": "UP1", "status": true}),
+            ])
         }
 
         async fn list_media_servers(&self, _token: &str) -> Result<Vec<Value>, CompatError> {
-            Ok(vec![json!({"id": "zlm-1", "ip": "127.0.0.1", "status": true})])
+            Ok(vec![
+                json!({"id": "zlm-1", "ip": "127.0.0.1", "status": true}),
+            ])
         }
     }
 

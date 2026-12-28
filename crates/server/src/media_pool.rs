@@ -407,7 +407,10 @@ fn scheduling_reason(node: &NodeRow, effective_sources: i64, total_ports: i64) -
         );
     }
     if effective_sources >= node.max_streams {
-        return format!("已达流容量上限 ({}/{})", effective_sources, node.max_streams);
+        return format!(
+            "已达流容量上限 ({}/{})",
+            effective_sources, node.max_streams
+        );
     }
     if node.rtp_ports_used >= total_ports {
         return format!("RTP 端口已耗尽 ({}/{})", node.rtp_ports_used, total_ports);
@@ -587,7 +590,8 @@ impl MediaPool {
                             let count = list
                                 .iter()
                                 .map(|item| {
-                                    let field = |name: &str| item[name].as_str().unwrap_or_default();
+                                    let field =
+                                        |name: &str| item[name].as_str().unwrap_or_default();
                                     (field("vhost"), field("app"), field("stream"))
                                 })
                                 .collect::<HashSet<_>>()
@@ -769,14 +773,8 @@ impl MediaPool {
     }
 
     pub async fn probe_all_app(&self, a: &App) -> Value {
-        self.probe_all_inner(
-            &a.db,
-            &a.presence,
-            &a.live,
-            Some(&a.record),
-            Some(&a.talk),
-        )
-        .await
+        self.probe_all_inner(&a.db, &a.presence, &a.live, Some(&a.record), Some(&a.talk))
+            .await
     }
 
     pub async fn active_loads_for_app(&self, a: &App) -> HashMap<String, usize> {
@@ -827,9 +825,10 @@ impl MediaPool {
         let reserved = self.reserved_counts();
 
         if let Some(pref) = preferred_node.filter(|s| !s.is_empty()) {
-            if let Some(node) = nodes.into_iter().find(|n| {
-                n.id == pref && n.enabled && !n.maintenance && n.status != "offline"
-            }) {
+            if let Some(node) = nodes
+                .into_iter()
+                .find(|n| n.id == pref && n.enabled && !n.maintenance && n.status != "offline")
+            {
                 let routes = load_routes(db, &node.id).await;
                 if let Some(resolved) = resolve_for_node(&node, &routes, zone) {
                     return vec![(node, resolved)];
@@ -871,8 +870,8 @@ impl MediaPool {
             };
             let zone_rank = if resolved.zone_matched { 0 } else { 1 };
             // Schedule the next source, keeping the physical limit independent of weight.
-            let load = (sources as f64 + 1.0)
-                / (node.max_streams as f64 * node.weight.max(1) as f64);
+            let load =
+                (sources as f64 + 1.0) / (node.max_streams as f64 * node.weight.max(1) as f64);
             candidates.push((health_rank, zone_rank, load, node, resolved));
         }
         if candidates.is_empty() {
@@ -1014,7 +1013,10 @@ impl MediaPool {
         zone: &str,
     ) -> Option<Media> {
         let node = load_node(db, node_id).await.ok().flatten()?;
-        if !node.enabled || node.maintenance || node.status == "offline" || node.status == "disabled"
+        if !node.enabled
+            || node.maintenance
+            || node.status == "offline"
+            || node.status == "disabled"
         {
             return None;
         }
@@ -1500,7 +1502,12 @@ pub async fn update_node(
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => cur.secret.clone(),
     };
-    let rtp_ip = p.rtp_ip.as_deref().map(str::trim).unwrap_or(&cur.rtp_ip).to_owned();
+    let rtp_ip = p
+        .rtp_ip
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.rtp_ip)
+        .to_owned();
     let rtp_mode = p
         .rtp_mode
         .as_deref()

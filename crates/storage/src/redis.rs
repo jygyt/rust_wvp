@@ -105,9 +105,9 @@ async fn read_resp(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> St
             .map(Resp::Int)
             .map_err(|e| StorageError::OperationFailed(e.to_string())),
         "$" => {
-            let len: isize = rest
-                .parse()
-                .map_err(|e: std::num::ParseIntError| StorageError::OperationFailed(e.to_string()))?;
+            let len: isize = rest.parse().map_err(|e: std::num::ParseIntError| {
+                StorageError::OperationFailed(e.to_string())
+            })?;
             if len < 0 {
                 return Ok(Resp::Bulk(None));
             }
@@ -122,9 +122,9 @@ async fn read_resp(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> St
             Ok(Resp::Bulk(Some(s)))
         }
         "*" => {
-            let count: isize = rest
-                .parse()
-                .map_err(|e: std::num::ParseIntError| StorageError::OperationFailed(e.to_string()))?;
+            let count: isize = rest.parse().map_err(|e: std::num::ParseIntError| {
+                StorageError::OperationFailed(e.to_string())
+            })?;
             if count <= 0 {
                 return Ok(Resp::Array(Vec::new()));
             }
@@ -180,7 +180,9 @@ impl RedisStore {
     pub async fn ping(&self) -> StorageResult<()> {
         match self.exec(&["PING"]).await? {
             Resp::Simple(reply) if reply == "PONG" => Ok(()),
-            _ => Err(StorageError::OperationFailed("Unexpected Redis PING response".into())),
+            _ => Err(StorageError::OperationFailed(
+                "Unexpected Redis PING response".into(),
+            )),
         }
     }
 

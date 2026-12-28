@@ -18,7 +18,6 @@ use axum::{
 use digest_auth::{AuthContext, HttpMethod, WwwAuthenticateHeader};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
@@ -36,6 +35,7 @@ use wvp_cascade::{
     extract_sip_frame, parse_parent_sdp, rand_hex16, sip_user_from,
 };
 use wvp_sip::{time::epoch_to_iso, xml_escape};
+use wvp_storage::DbPool;
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -391,19 +391,12 @@ impl CascadePool {
         }
     }
 
-    async fn forward_playback_info(
-        &self,
-        platform_id: &str,
-        call_id: &str,
-        body: &str,
-    ) -> bool {
+    async fn forward_playback_info(&self, platform_id: &str, call_id: &str, body: &str) -> bool {
         let tx = {
             let mut inner = self.0.lock().await;
-            let Some(sess) = inner
-                .sessions
-                .values_mut()
-                .find(|s| s.platform_id == platform_id && s.call_id == call_id && s.kind == "playback")
-            else {
+            let Some(sess) = inner.sessions.values_mut().find(|s| {
+                s.platform_id == platform_id && s.call_id == call_id && s.kind == "playback"
+            }) else {
                 return false;
             };
             sess.last_info = body.lines().next().unwrap_or("").chars().take(80).collect();
@@ -499,7 +492,15 @@ fn build_register(
         transport: &cfg.transport,
         advertise_ip: &adv,
     };
-    build_cascade_register(&ep, local_addr, call_id, from_tag, cseq, expires, auth_header)
+    build_cascade_register(
+        &ep,
+        local_addr,
+        call_id,
+        from_tag,
+        cseq,
+        expires,
+        auth_header,
+    )
 }
 
 fn build_message(cfg: &PlatformCfg, local_addr: SocketAddr, cseq: u32, body: &str) -> String {
@@ -599,8 +600,15 @@ async fn run_platform_worker(
     loop {
         update_platform_status(&ctx.db, &cfg.id, "registering", "", None, None).await;
         let Some((mut transport, local_addr)) = Transport::connect(&cfg).await else {
-            update_platform_status(&ctx.db, &cfg.id, "error", "无法连接上级 SIP 地址", None, None)
-                .await;
+            update_platform_status(
+                &ctx.db,
+                &cfg.id,
+                "error",
+                "无法连接上级 SIP 地址",
+                None,
+                None,
+            )
+            .await;
             tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
                     Some(WorkerCmd::Shutdown) | None => break,
@@ -612,7 +620,15 @@ async fn run_platform_worker(
 
         let mut registered = false;
         let mut waiting_reg_cseq = cseq;
-        let reg_pkt = build_register(&cfg, local_addr, &reg_call_id, &reg_tag, cseq, cfg.expires, None);
+        let reg_pkt = build_register(
+            &cfg,
+            local_addr,
+            &reg_call_id,
+            &reg_tag,
+            cseq,
+            cfg.expires,
+            None,
+        );
         cseq += 1;
         let _ = transport.send(&reg_pkt).await;
 
@@ -1138,7 +1154,11 @@ async fn handle_parent_invite(
         active_pin = Some(pin_reason.clone());
         existing
     } else if source_type == "proxy" {
-        let Ok((st, m, _)) = ctx.streams.ensure_proxy_for_live(&ctx.app, &channel_id).await else {
+        let Ok((st, m, _)) = ctx
+            .streams
+            .ensure_proxy_for_live(&ctx.app, &channel_id)
+            .await
+        else {
             return msg.response("480 Temporarily Unavailable", "", "");
         };
         (st, m)
@@ -1148,13 +1168,23 @@ async fn handle_parent_invite(
         };
         (st, m)
     } else if source_type == "onvif" {
-        let Ok((st, m)) = ctx.app.onvif.ensure_stream_for_live(&ctx.app, &channel_id).await else {
+        let Ok((st, m)) = ctx
+            .app
+            .onvif
+            .ensure_stream_for_live(&ctx.app, &channel_id)
+            .await
+        else {
             return msg.response("480 Temporarily Unavailable", "", "");
         };
         cold_source_kind = Some("onvif");
         (st, m)
     } else if source_type == "vendor" {
-        let Ok((st, m)) = ctx.app.vendor.ensure_stream_for_live(&ctx.app, &channel_id).await else {
+        let Ok((st, m)) = ctx
+            .app
+            .vendor
+            .ensure_stream_for_live(&ctx.app, &channel_id)
+            .await
+        else {
             return msg.response("480 Temporarily Unavailable", "", "");
         };
         cold_source_kind = Some("vendor");
@@ -1290,16 +1320,16 @@ pub async fn list_platforms(
     Query(pq): Query<CascadeListQuery>,
 ) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = wvp_storage::db::query("SELECT * FROM cascade_platforms ORDER BY created DESC, id DESC")
-        .fetch_all(&a.db)
-        .await
-        .map_err(internal)?;
+    let rows =
+        wvp_storage::db::query("SELECT * FROM cascade_platforms ORDER BY created DESC, id DESC")
+            .fetch_all(&a.db)
+            .await
+            .map_err(internal)?;
     let sessions = a.cascade.0.lock().await;
-    let kw = pq
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let kw =
+        pq.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
     let status_f = pq
         .status
         .as_deref()
@@ -1341,12 +1371,13 @@ pub async fn list_platforms(
         if !status_ok {
             continue;
         }
-        let ch_count: i64 =
-            wvp_storage::db::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
-                .bind(&id)
-                .fetch_one(&a.db)
-                .await
-                .unwrap_or(0);
+        let ch_count: i64 = wvp_storage::db::query_scalar(
+            "SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?",
+        )
+        .bind(&id)
+        .fetch_one(&a.db)
+        .await
+        .unwrap_or(0);
         let active_pushes = sessions
             .sessions
             .values()
@@ -1534,14 +1565,20 @@ pub async fn create_platform(
         .fetch_optional(&a.db)
         .await
     {
-        a.cascade.spawn_worker(&a, PlatformCfg::from_row(&row)).await;
+        a.cascade
+            .spawn_worker(&a, PlatformCfg::from_row(&row))
+            .await;
     }
     audit::record(
         &a.db,
         &actor,
         "cascade.platform.add",
         &id,
-        &format!("server={} gatekeeper={}", p.server_id.trim(), p.gatekeeper_mode),
+        &format!(
+            "server={} gatekeeper={}",
+            p.server_id.trim(),
+            p.gatekeeper_mode
+        ),
     )
     .await;
     Ok((Code::CREATED, Json(json!({"id": id, "name": name}))))
@@ -1600,14 +1637,49 @@ pub async fn update_platform(
         .ok_or(Code::NOT_FOUND)?;
     let cur = PlatformCfg::from_row(&row);
 
-    let name = p.name.as_deref().map(str::trim).unwrap_or(&cur.name).to_owned();
-    let server_id = p.server_id.as_deref().map(str::trim).unwrap_or(&cur.server_id).to_owned();
-    let server_domain = p.server_domain.as_deref().map(str::trim).unwrap_or(&cur.server_domain).to_owned();
-    let server_ip = p.server_ip.as_deref().map(str::trim).unwrap_or(&cur.server_ip).to_owned();
+    let name = p
+        .name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.name)
+        .to_owned();
+    let server_id = p
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.server_id)
+        .to_owned();
+    let server_domain = p
+        .server_domain
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.server_domain)
+        .to_owned();
+    let server_ip = p
+        .server_ip
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.server_ip)
+        .to_owned();
     let server_port = p.server_port.unwrap_or(i64::from(cur.server_port));
-    let local_id = p.local_id.as_deref().map(str::trim).unwrap_or(&cur.local_id).to_owned();
-    let local_domain = p.local_domain.as_deref().map(str::trim).unwrap_or(&cur.local_domain).to_owned();
-    let username = p.username.as_deref().map(str::trim).unwrap_or(&cur.username).to_owned();
+    let local_id = p
+        .local_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.local_id)
+        .to_owned();
+    let local_domain = p
+        .local_domain
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.local_domain)
+        .to_owned();
+    let username = p
+        .username
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&cur.username)
+        .to_owned();
     let password = match p.password.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => cur.password.clone(),
@@ -1681,10 +1753,11 @@ pub async fn update_platform(
     .map_err(internal)?;
 
     if enabled {
-        if let Ok(Some(updated_row)) = wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
+        if let Ok(Some(updated_row)) =
+            wvp_storage::db::query("SELECT * FROM cascade_platforms WHERE id=?")
+                .bind(&id)
+                .fetch_optional(&a.db)
+                .await
         {
             a.cascade
                 .spawn_worker(&a, PlatformCfg::from_row(&updated_row))
@@ -1740,7 +1813,9 @@ pub async fn reconnect_platform(
             .await
             .map_err(internal)?
             .ok_or(Code::NOT_FOUND)?;
-        a.cascade.spawn_worker(&a, PlatformCfg::from_row(&row)).await;
+        a.cascade
+            .spawn_worker(&a, PlatformCfg::from_row(&row))
+            .await;
     }
     audit::record(&a.db, &actor, "cascade.platform.reconnect", &id, "").await;
     Ok(Code::ACCEPTED)
@@ -1853,12 +1928,13 @@ pub async fn save_platform_channels(
         .await
         .map_err(internal)?;
     for item in &p.items {
-        let ch_exists: bool =
-            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
-                .bind(item.channel_id.trim())
-                .fetch_one(&mut tx)
-                .await
-                .map_err(internal)?;
+        let ch_exists: bool = wvp_storage::db::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)",
+        )
+        .bind(item.channel_id.trim())
+        .fetch_one(&mut tx)
+        .await
+        .map_err(internal)?;
         if !ch_exists {
             return Err(Code::BAD_REQUEST);
         }
@@ -1897,12 +1973,13 @@ pub async fn delete_platform_channel(
     a.cascade
         .cleanup_channel_on_platform(&a.live, &id, &channel_id)
         .await;
-    let res = wvp_storage::db::query("DELETE FROM cascade_channels WHERE platform_id=? AND channel_id=?")
-        .bind(&id)
-        .bind(&channel_id)
-        .execute(&a.db)
-        .await
-        .map_err(internal)?;
+    let res =
+        wvp_storage::db::query("DELETE FROM cascade_channels WHERE platform_id=? AND channel_id=?")
+            .bind(&id)
+            .bind(&channel_id)
+            .execute(&a.db)
+            .await
+            .map_err(internal)?;
     if res.rows_affected() == 0 {
         return Err(Code::NOT_FOUND);
     }

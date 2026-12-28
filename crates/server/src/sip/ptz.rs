@@ -58,7 +58,13 @@ pub async fn forward_raw_cmd(
     let pkt = message(&sender, peer, channel, clean);
     sender.0.send((peer, pkt)).await.is_ok()
 }
-async fn send_xml(state: &Shared, device: &str, channel: &str, sn: u32, body: &str) -> Result<(), Code> {
+async fn send_xml(
+    state: &Shared,
+    device: &str,
+    channel: &str,
+    sn: u32,
+    body: &str,
+) -> Result<(), Code> {
     let s = state.read().await;
     let peer = s
         .devices
@@ -74,7 +80,12 @@ async fn send_xml(state: &Shared, device: &str, channel: &str, sn: u32, body: &s
         .try_send((peer, packet))
         .map_err(|_| Code::SERVICE_UNAVAILABLE)
 }
-async fn send_ptz_cmd(state: &Shared, device: &str, channel: &str, command: &str) -> Result<(), Code> {
+async fn send_ptz_cmd(
+    state: &Shared,
+    device: &str,
+    channel: &str,
+    command: &str,
+) -> Result<(), Code> {
     let sn = rand::random::<u32>() % 999999 + 1;
     let body = format!(
         "<?xml version=\"1.0\"?>\r\n<Control><CmdType>DeviceControl</CmdType><SN>{sn}</SN><DeviceID>{channel}</DeviceID><PTZCmd>{command}</PTZCmd><Info><ControlPriority>5</ControlPriority></Info></Control>\r\n"
@@ -588,8 +599,14 @@ mod tests {
         );
 
         // Focus / Iris / Wiper
-        assert_eq!(encode_aux("focus_near", 0x20, 1).unwrap(), "A50F014220000017");
-        assert_eq!(encode_aux("focus_far", 0x20, 1).unwrap(), "A50F014120000016");
+        assert_eq!(
+            encode_aux("focus_near", 0x20, 1).unwrap(),
+            "A50F014220000017"
+        );
+        assert_eq!(
+            encode_aux("focus_far", 0x20, 1).unwrap(),
+            "A50F014120000016"
+        );
         assert_eq!(encode_aux("iris_in", 0x10, 1).unwrap(), "A50F014400100009");
         assert_eq!(encode_aux("iris_out", 0x10, 1).unwrap(), "A50F01480010000D");
         assert_eq!(encode_aux("fi_stop", 0, 1).unwrap(), "A50F0140000000F5");

@@ -60,10 +60,12 @@ impl Registrar {
         // Device-level 2022 ops responses/notifications (Upgrade / SDCardStatus / RecordPlanOpt / AlarmParamOpt)
         if cmd == "DeviceUpgrade" {
             let notif = gb2022::parse_upgrade_notify_xml(body)?;
-            let _ = wvp_storage::db::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
-                .bind(device_id)
-                .execute(&self.db)
-                .await;
+            let _ = wvp_storage::db::query(
+                "INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)",
+            )
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
             let _ = wvp_storage::db::query(
                 "UPDATE device_gb2022_ops SET upgrade_status=?,upgrade_progress=?,upgrade_message=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
             )
@@ -80,10 +82,12 @@ impl Registrar {
         if let Some(cards) = gb2022::parse_sd_status_xml(body)
             && let Ok(raw) = serde_json::to_string(&cards)
         {
-            let _ = wvp_storage::db::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
-                .bind(device_id)
-                .execute(&self.db)
-                .await;
+            let _ = wvp_storage::db::query(
+                "INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)",
+            )
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
             let _ = wvp_storage::db::query(
                 "UPDATE device_gb2022_ops SET sd_cards_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
             )
@@ -96,10 +100,12 @@ impl Registrar {
         if let Some(rec) = gb2022::parse_device_record_config_xml(body)
             && let Ok(raw) = serde_json::to_string(&rec)
         {
-            let _ = wvp_storage::db::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
-                .bind(device_id)
-                .execute(&self.db)
-                .await;
+            let _ = wvp_storage::db::query(
+                "INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)",
+            )
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
             let _ = wvp_storage::db::query(
                 "UPDATE device_gb2022_ops SET device_record_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
             )
@@ -112,10 +118,12 @@ impl Registrar {
         if let Some(alm) = gb2022::parse_device_alarm_config_xml(body)
             && let Ok(raw) = serde_json::to_string(&alm)
         {
-            let _ = wvp_storage::db::query("INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)")
-                .bind(device_id)
-                .execute(&self.db)
-                .await;
+            let _ = wvp_storage::db::query(
+                "INSERT OR IGNORE INTO device_gb2022_ops(device_id) VALUES(?)",
+            )
+            .bind(device_id)
+            .execute(&self.db)
+            .await;
             let _ = wvp_storage::db::query(
                 "UPDATE device_gb2022_ops SET device_alarm_json=?,updated=CURRENT_TIMESTAMP WHERE device_id=?",
             )
@@ -151,10 +159,12 @@ impl Registrar {
             .flatten()?,
         };
 
-        let _ = wvp_storage::db::query("INSERT OR IGNORE INTO channel_gb2022_configs(channel_id) VALUES(?)")
-            .bind(&channel_id)
-            .execute(&self.db)
-            .await;
+        let _ = wvp_storage::db::query(
+            "INSERT OR IGNORE INTO channel_gb2022_configs(channel_id) VALUES(?)",
+        )
+        .bind(&channel_id)
+        .execute(&self.db)
+        .await;
 
         if cmd == "PTZPosition" {
             let pos = gb2022::parse_ptz_position_xml(body)?;

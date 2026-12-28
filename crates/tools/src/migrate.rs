@@ -129,7 +129,11 @@ pub async fn migrate_legacy_dump(
     let mut ch_lookup = std::collections::HashMap::<(String, String), String>::new();
     for c in &dump.channels {
         let cid = format!("migch-{}", rand_hex32());
-        let st = if c.status.is_empty() { "ON" } else { c.status.trim() };
+        let st = if c.status.is_empty() {
+            "ON"
+        } else {
+            c.status.trim()
+        };
         sqlx::query(
             "INSERT INTO channels(channel_id,device_id,code,name,parent,source_type,status,revision) VALUES(?,?,?,?,?,'gb28181',?,1) ON CONFLICT(device_id,code) DO UPDATE SET name=excluded.name,status=excluded.status",
         )
@@ -142,15 +146,20 @@ pub async fn migrate_legacy_dump(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        let actual_id: String = sqlx::query_scalar(
-            "SELECT channel_id FROM channels WHERE device_id=? AND code=?",
-        )
-        .bind(c.device_id.trim())
-        .bind(c.channel_code.trim())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        ch_lookup.insert((c.device_id.trim().to_owned(), c.channel_code.trim().to_owned()), actual_id);
+        let actual_id: String =
+            sqlx::query_scalar("SELECT channel_id FROM channels WHERE device_id=? AND code=?")
+                .bind(c.device_id.trim())
+                .bind(c.channel_code.trim())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        ch_lookup.insert(
+            (
+                c.device_id.trim().to_owned(),
+                c.channel_code.trim().to_owned(),
+            ),
+            actual_id,
+        );
     }
 
     for u in &dump.users {
@@ -188,7 +197,10 @@ pub async fn migrate_legacy_dump(
             sample_path = mapped.clone();
         }
         let ch_id = ch_lookup
-            .get(&(r.device_id.trim().to_owned(), r.channel_code.trim().to_owned()))
+            .get(&(
+                r.device_id.trim().to_owned(),
+                r.channel_code.trim().to_owned(),
+            ))
             .cloned()
             .unwrap_or_else(|| r.channel_code.trim().to_owned());
         let id = format!("migrec-{}", rand_hex16());

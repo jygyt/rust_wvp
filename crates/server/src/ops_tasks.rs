@@ -49,7 +49,8 @@ pub(crate) async fn record_ops_task(
 pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
     let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
-    let (all_ch, allowed_ch) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+    let (all_ch, allowed_ch) =
+        auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
 
     let ops_rows = if is_mgr {
         wvp_storage::db::query(
@@ -180,10 +181,7 @@ pub async fn list_tasks(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         .iter()
         .filter(|t| matches!(t["status"].as_str(), Some("failed" | "partial")))
         .count()
-        + downloads
-            .iter()
-            .filter(|d| d["status"] == "failed")
-            .count()
+        + downloads.iter().filter(|d| d["status"] == "failed").count()
         + s3_jobs.iter().filter(|j| j["status"] == "failed").count();
 
     Ok(Json(json!({
@@ -231,16 +229,7 @@ pub async fn run_batch_ops(
         let uploaded = rep["uploaded"].as_u64().unwrap_or(0) as usize;
         let failed = rep["failed"].as_u64().unwrap_or(0) as usize;
         let details = vec![rep];
-        let id = record_ops_task(
-            &a.db,
-            kind,
-            title,
-            &actor,
-            uploaded,
-            failed,
-            &details,
-        )
-        .await;
+        let id = record_ops_task(&a.db, kind, title, &actor, uploaded, failed, &details).await;
         audit::record(
             &a.db,
             &actor,
@@ -304,16 +293,7 @@ pub async fn run_batch_ops(
     }
 
     let total = p.device_ids.len();
-    let id = record_ops_task(
-        &a.db,
-        kind,
-        title,
-        &actor,
-        succeeded,
-        failed,
-        &details,
-    )
-    .await;
+    let id = record_ops_task(&a.db, kind, title, &actor, succeeded, failed, &details).await;
     audit::record(
         &a.db,
         &actor,

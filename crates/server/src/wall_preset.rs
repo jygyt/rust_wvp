@@ -106,12 +106,13 @@ pub async fn save(
         }
         // Verify caller has same-role live:play permission on every channel saved into the preset.
         auth::authorize(&a, &h, "live:play", cid).await?;
-        let exists: bool =
-            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
-                .bind(cid)
-                .fetch_one(&a.db)
-                .await
-                .map_err(internal)?;
+        let exists: bool = wvp_storage::db::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)",
+        )
+        .bind(cid)
+        .fetch_one(&a.db)
+        .await
+        .map_err(internal)?;
         if !exists {
             return Err(Code::NOT_FOUND);
         }
@@ -228,12 +229,13 @@ pub async fn restore(
         if slot_idx < 0 || slot_idx >= layout {
             continue;
         }
-        let exists: bool =
-            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
-                .bind(&ch_id)
-                .fetch_one(&a.db)
-                .await
-                .map_err(internal)?;
+        let exists: bool = wvp_storage::db::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)",
+        )
+        .bind(&ch_id)
+        .fetch_one(&a.db)
+        .await
+        .map_err(internal)?;
         if !exists {
             missing.push(json!({"slot": slot_idx, "channel_id": ch_id}));
             continue;

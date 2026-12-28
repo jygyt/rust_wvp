@@ -56,7 +56,11 @@ fn compress(v: &mut [u32; 8], block: &[u8; 64]) {
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *v;
     for j in 0..64 {
-        let tj = if j < 16 { 0x79cc_4519u32 } else { 0x7a87_9d8au32 };
+        let tj = if j < 16 {
+            0x79cc_4519u32
+        } else {
+            0x7a87_9d8au32
+        };
         let a12 = a.rotate_left(12);
         let ss1 = a12
             .wrapping_add(e)

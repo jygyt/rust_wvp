@@ -7,7 +7,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -23,6 +22,7 @@ use tokio::{
     sync::{Mutex, mpsc, oneshot},
 };
 use wvp_adapter_jt808 as jt;
+use wvp_storage::DbPool;
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -167,13 +167,14 @@ impl Jt808Pool {
         channel_id: &str,
         is_sub: bool,
     ) -> Result<(String, Media), Code> {
-        let (device_id, ch_code): (String, String) =
-            wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=? AND source_type='jt808'")
-                .bind(channel_id)
-                .fetch_optional(&a.db)
-                .await
-                .map_err(internal)?
-                .ok_or(Code::NOT_FOUND)?;
+        let (device_id, ch_code): (String, String) = wvp_storage::db::query_as(
+            "SELECT device_id,code FROM channels WHERE channel_id=? AND source_type='jt808'",
+        )
+        .bind(channel_id)
+        .fetch_optional(&a.db)
+        .await
+        .map_err(internal)?
+        .ok_or(Code::NOT_FOUND)?;
         let phone: String =
             wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE gb_device_id=?")
                 .bind(&device_id)
@@ -230,14 +231,7 @@ impl Jt808Pool {
             }
         };
 
-        let body = jt::encode_live_av_req(
-            &ingress_ip,
-            ingress_port,
-            0,
-            ch_no,
-            0,
-            u8::from(is_sub),
-        );
+        let body = jt::encode_live_av_req(&ingress_ip, ingress_port, 0, ch_no, 0, u8::from(is_sub));
         self.send_packet(&norm, jt::MSG_LIVE_AV_REQ, body)
             .await
             .ok_or(Code::CONFLICT)?;
@@ -323,7 +317,11 @@ async fn ensure_terminal_and_channels(
     sync_virtual_gb_channels(
         db,
         &gb_dev,
-        if plate_no.is_empty() { phone_norm } else { plate_no },
+        if plate_no.is_empty() {
+            phone_norm
+        } else {
+            plate_no
+        },
         ch_cnt.clamp(1, 16) as u8,
     )
     .await?;
@@ -650,15 +648,9 @@ pub async fn list_terminals(
     axum::extract::Query(pq): axum::extract::Query<Jt808ListQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (rows, total, counts) = crate::listing::jt808_terminals(
-        &a.db,
-        &user,
-        &pq.q,
-        &pq.status,
-        pq.page,
-        pq.page_size,
-    )
-    .await?;
+    let (rows, total, counts) =
+        crate::listing::jt808_terminals(&a.db, &user, &pq.q, &pq.status, pq.page, pq.page_size)
+            .await?;
     let out: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -897,12 +889,13 @@ pub async fn query_records(
     Json(p): Json<QueryRecsInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&a.db)
-        .await
-        .map_err(internal)?
-        .ok_or(Code::NOT_FOUND)?;
+    let phone: String =
+        wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
     let norm = normalize_phone(&phone);
     let body = jt::encode_query_resources(
         p.channel,
@@ -929,7 +922,12 @@ pub async fn query_records(
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    a.jt808.inner.lock().await.pending_queries.remove(&(norm, seq));
+    a.jt808
+        .inner
+        .lock()
+        .await
+        .pending_queries
+        .remove(&(norm, seq));
     Ok(Json(json!({"items": items})))
 }
 
@@ -952,12 +950,13 @@ pub async fn playback_start(
     Json(p): Json<PlaybackInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&a.db)
-        .await
-        .map_err(internal)?
-        .ok_or(Code::NOT_FOUND)?;
+    let phone: String =
+        wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
     let norm = normalize_phone(&phone);
     let (ip, port) = {
         let inner = a.jt808.inner.lock().await;
@@ -1005,12 +1004,13 @@ pub async fn playback_control(
     Json(p): Json<PlaybackCtrlInput>,
 ) -> Result<Code, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&a.db)
-        .await
-        .map_err(internal)?
-        .ok_or(Code::NOT_FOUND)?;
+    let phone: String =
+        wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
     let norm = normalize_phone(&phone);
     let body = jt::encode_playback_ctrl(p.channel, p.ctrl, p.fast_rate, &p.drag_time);
     a.jt808
@@ -1043,12 +1043,13 @@ pub async fn file_upload(
     Json(p): Json<UploadInput>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "live:play", "*").await?;
-    let phone: String = wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&a.db)
-        .await
-        .map_err(internal)?
-        .ok_or(Code::NOT_FOUND)?;
+    let phone: String =
+        wvp_storage::db::query_scalar("SELECT phone FROM jt808_terminals WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&a.db)
+            .await
+            .map_err(internal)?
+            .ok_or(Code::NOT_FOUND)?;
     let norm = normalize_phone(&phone);
     let body = jt::encode_file_upload_req(
         &p.ftp_ip,

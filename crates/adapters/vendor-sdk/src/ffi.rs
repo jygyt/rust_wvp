@@ -58,7 +58,12 @@ pub trait VendorSdkDriver: Send + Sync {
         start_time: &str,
         end_time: &str,
     ) -> Result<String, String>;
-    async fn ptz_control(&self, device_code: &str, channel_no: u32, cmd: &str) -> Result<(), String>;
+    async fn ptz_control(
+        &self,
+        device_code: &str,
+        channel_no: u32,
+        cmd: &str,
+    ) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,7 +172,11 @@ impl VendorSdkDriver for MockVendorDriver {
         end_time: &str,
     ) -> Result<String, String> {
         let code = device_code.trim();
-        if code.is_empty() || channel_no == 0 || start_time.trim().is_empty() || end_time.trim().is_empty() {
+        if code.is_empty()
+            || channel_no == 0
+            || start_time.trim().is_empty()
+            || end_time.trim().is_empty()
+        {
             return Err("invalid playback parameters".into());
         }
         Ok(format!(
@@ -178,7 +187,12 @@ impl VendorSdkDriver for MockVendorDriver {
         ))
     }
 
-    async fn ptz_control(&self, device_code: &str, channel_no: u32, cmd: &str) -> Result<(), String> {
+    async fn ptz_control(
+        &self,
+        device_code: &str,
+        channel_no: u32,
+        cmd: &str,
+    ) -> Result<(), String> {
         if device_code.trim().is_empty() || channel_no == 0 {
             return Err("invalid device_code or channel_no".into());
         }

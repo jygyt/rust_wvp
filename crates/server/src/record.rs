@@ -10,7 +10,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -21,6 +20,7 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::Instant,
 };
+use wvp_storage::DbPool;
 
 const PB_TTL: Duration = Duration::from_secs(60);
 
@@ -1102,14 +1102,12 @@ pub async fn download_list(
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
     let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
-    let (all_ch, allowed_ch) =
-        auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    let (all_ch, allowed_ch) = auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
     let paginated = q.page.is_some() || q.page_size.is_some();
-    let kw = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let kw =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
     let status_f = q
         .status
         .as_deref()
@@ -1131,7 +1129,9 @@ pub async fn download_list(
         if !is_mgr && creator != user && !(all_ch || allowed_ch.contains(&ch)) {
             continue;
         }
-        let ch_name = r.get::<Option<String>, _>("channel_name").unwrap_or_default();
+        let ch_name = r
+            .get::<Option<String>, _>("channel_name")
+            .unwrap_or_default();
         let st: String = r.get("status");
         let err: String = r.get("error");
         if let Some(ref sf) = status_f
@@ -1200,11 +1200,13 @@ pub async fn download_cancel(
     if !ok {
         return Err(Code::FORBIDDEN);
     }
-    wvp_storage::db::query("UPDATE download_tasks SET status='cancelled',updated=CURRENT_TIMESTAMP WHERE id=?")
-        .bind(&task_id)
-        .execute(&a.db)
-        .await
-        .map_err(internal)?;
+    wvp_storage::db::query(
+        "UPDATE download_tasks SET status='cancelled',updated=CURRENT_TIMESTAMP WHERE id=?",
+    )
+    .bind(&task_id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
     let tx = a
         .record
         .0

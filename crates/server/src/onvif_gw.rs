@@ -9,7 +9,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -20,6 +19,7 @@ use wvp_adapter_onvif::{
     OnvifClient, UtcDateTime, WS_DISCOVERY_MULTICAST, discover as ws_discover,
     inject_rtsp_credentials,
 };
+use wvp_storage::DbPool;
 
 #[derive(Default)]
 struct Inner {
@@ -294,9 +294,15 @@ pub async fn discover_route(
         }
         (p.target.clone(), z)
     };
-    let target: SocketAddr = match target_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let target: SocketAddr = match target_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => parse_discovery_target(raw).ok_or(Code::BAD_REQUEST)?,
-        None => WS_DISCOVERY_MULTICAST.parse().map_err(|_| Code::BAD_REQUEST)?,
+        None => WS_DISCOVERY_MULTICAST
+            .parse()
+            .map_err(|_| Code::BAD_REQUEST)?,
     };
     let timeout = Duration::from_millis(p.timeout_ms.unwrap_or(1200).clamp(150, 5000));
     let devices = ws_discover(target, timeout)
@@ -456,7 +462,9 @@ fn format_onvif_soap_error(raw: &str) -> String {
             "摄像机 ONVIF 账户因多次密码错误已被锁定（重启摄像机可立即解除，或等待锁定解除后核对设备 Web 端「网络 → 高级配置 → 集成协议 → ONVIF」中的独立账户密码）。原始错误：{raw}"
         );
     }
-    if lower.contains("notauthorized") || lower.contains("http 401") || lower.contains("unauthorized")
+    if lower.contains("notauthorized")
+        || lower.contains("http 401")
+        || lower.contains("unauthorized")
     {
         return format!(
             "摄像机 ONVIF 鉴权失败：请确认设备 Web 端「集成协议」已启用 ONVIF，并核对 ONVIF 独立账户与密码（部分海康/大华机型 ONVIF 密码与 Web 登录密码独立）。原始错误：{raw}"
@@ -525,17 +533,18 @@ async fn enroll_one(a: &App, p: &EnrollInput) -> Result<Value, (Code, String)> {
     let display_name = if !p.name.trim().is_empty() {
         p.name.trim().to_owned()
     } else if !info.model.is_empty() {
-        format!("{} {}", info.manufacturer, info.model).trim().to_owned()
+        format!("{} {}", info.manufacturer, info.model)
+            .trim()
+            .to_owned()
     } else {
         id.clone()
     };
     let now = now_epoch();
 
-    let mut tx = a
-        .db
-        .begin()
-        .await
-        .map_err(|e| (internal(e), "数据库事务开启失败".into()))?;
+    let mut tx =
+        a.db.begin()
+            .await
+            .map_err(|e| (internal(e), "数据库事务开启失败".into()))?;
     let ins = wvp_storage::db::query(
         "INSERT INTO onvif_devices(id,name,xaddr,username,password,manufacturer,model,firmware,serial_number,media_xaddr,ptz_xaddr,imaging_xaddr,recording_xaddr,replay_xaddr,gb_device_id,network_zone,status,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'online',?) ON CONFLICT(xaddr) DO NOTHING",
     )
@@ -997,9 +1006,7 @@ pub async fn diagnose_route(
             return Err(Code::NOT_FOUND);
         }
     } else {
-        p.target
-            .as_deref()
-            .and_then(parse_discovery_target)
+        p.target.as_deref().and_then(parse_discovery_target)
     };
 
     let discovery_stage = if let Some(target) = disc_target {
@@ -1184,12 +1191,12 @@ pub async fn diagnose_route(
                     .unwrap_or_default();
                 let w = info.as_ref().map_or(0, |i| i.width);
                 let h_px = info.as_ref().map_or(0, |i| i.height);
-                let browser_hint = if vc.eq_ignore_ascii_case("H265") || vc.eq_ignore_ascii_case("HEVC")
-                {
-                    "检测到 H.265/HEVC，建议使用现代浏览器 MSE/WebCodecs 或开启转码"
-                } else {
-                    "视频编码可直接支持浏览器 WebRTC / WS-FLV 首帧出图"
-                };
+                let browser_hint =
+                    if vc.eq_ignore_ascii_case("H265") || vc.eq_ignore_ascii_case("HEVC") {
+                        "检测到 H.265/HEVC，建议使用现代浏览器 MSE/WebCodecs 或开启转码"
+                    } else {
+                        "视频编码可直接支持浏览器 WebRTC / WS-FLV 首帧出图"
+                    };
                 json!({
                     "ok": true,
                     "node_id": media.node_id(),
@@ -1263,12 +1270,13 @@ pub async fn delete_device(
     let Some(gb_dev_id) = gb_dev_id else {
         return Err(Code::NOT_FOUND);
     };
-    let ch_ids: Vec<String> =
-        wvp_storage::db::query_scalar("SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?")
-            .bind(&id)
-            .fetch_all(&a.db)
-            .await
-            .map_err(internal)?;
+    let ch_ids: Vec<String> = wvp_storage::db::query_scalar(
+        "SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?",
+    )
+    .bind(&id)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
     for ch in &ch_ids {
         a.live.revoke_channel(ch).await;
     }
@@ -1328,7 +1336,10 @@ pub async fn reboot(
 ) -> Result<Json<Value>, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
     let client = load_device_client(&a.db, &id).await?;
-    let msg = client.system_reboot().await.map_err(|_| Code::BAD_GATEWAY)?;
+    let msg = client
+        .system_reboot()
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?;
     audit::record(&a.db, &actor, "onvif.device.reboot", &id, &msg).await;
     Ok(Json(json!({"message": msg})))
 }
@@ -1471,7 +1482,9 @@ pub async fn ai_ptz_move(a: &App, channel_id: &str, dir: &str) -> Result<(), Str
     if pan == 0.0 && tilt == 0.0 && zoom == 0.0 {
         client.ptz_stop(&ptz_ep, &token).await
     } else {
-        client.ptz_continuous_move(&ptz_ep, &token, pan, tilt, zoom).await
+        client
+            .ptz_continuous_move(&ptz_ep, &token, pan, tilt, zoom)
+            .await
     }
 }
 
@@ -1487,7 +1500,9 @@ pub async fn ai_preset_goto(a: &App, channel_id: &str, preset: u8) -> Result<(),
         return Err("onvif channel not found".into());
     };
     let client = OnvifClient::new(xaddr, user, pass);
-    client.ptz_goto_preset(&ptz_ep, &token, &preset.to_string()).await
+    client
+        .ptz_goto_preset(&ptz_ep, &token, &preset.to_string())
+        .await
 }
 
 #[derive(Deserialize)]

@@ -19,7 +19,10 @@ fn next_sn() -> u32 {
     rand::random::<u32>() % 999_999 + 1
 }
 
-async fn resolve_channel(db: &wvp_storage::DbPool, channel_id: &str) -> Result<(String, String), Code> {
+async fn resolve_channel(
+    db: &wvp_storage::DbPool,
+    channel_id: &str,
+) -> Result<(String, String), Code> {
     wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
         .bind(channel_id)
         .fetch_optional(db)
@@ -65,12 +68,12 @@ pub async fn get_config(
     let (encode, osd, mask, flip_mode, ptz_pos, last_snap_url, last_snap_at, updated) =
         match cfg_row {
             Some(r) => {
-                let enc: Value =
-                    serde_json::from_str(&r.get::<String, _>("encode_json")).unwrap_or_else(|_| json!({}));
-                let osd: Value =
-                    serde_json::from_str(&r.get::<String, _>("osd_json")).unwrap_or_else(|_| json!({}));
-                let mask: Value =
-                    serde_json::from_str(&r.get::<String, _>("mask_json")).unwrap_or_else(|_| json!({}));
+                let enc: Value = serde_json::from_str(&r.get::<String, _>("encode_json"))
+                    .unwrap_or_else(|_| json!({}));
+                let osd: Value = serde_json::from_str(&r.get::<String, _>("osd_json"))
+                    .unwrap_or_else(|_| json!({}));
+                let mask: Value = serde_json::from_str(&r.get::<String, _>("mask_json"))
+                    .unwrap_or_else(|_| json!({}));
                 let pan: Option<f64> = r.get("ptz_pan");
                 let tilt: Option<f64> = r.get("ptz_tilt");
                 let zoom: Option<f64> = r.get("ptz_zoom");
@@ -208,7 +211,10 @@ pub async fn ptz_precise(
         &actor,
         "gb2022.ptz_precise",
         &channel_id,
-        &format!("mode={} p={:.1} t={:.1} z={:.1}", p.mode, p.pan, p.tilt, p.zoom),
+        &format!(
+            "mode={} p={:.1} t={:.1} z={:.1}",
+            p.mode, p.pan, p.tilt, p.zoom
+        ),
     )
     .await;
     Ok(Code::ACCEPTED)
@@ -271,7 +277,10 @@ pub async fn save_encode(
         &actor,
         "gb2022.encode.save",
         &channel_id,
-        &format!("main={} {}x{}@{}", p.main.codec, p.main.width, p.main.height, p.main.fps),
+        &format!(
+            "main={} {}x{}@{}",
+            p.main.codec, p.main.width, p.main.height, p.main.fps
+        ),
     )
     .await;
     Ok(Code::ACCEPTED)
@@ -372,11 +381,12 @@ pub async fn save_flip(
 }
 
 async fn ensure_ops_row(db: &wvp_storage::DbPool, device_id: &str) -> Result<(), Code> {
-    let exists: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
-        .bind(device_id)
-        .fetch_one(db)
-        .await
-        .map_err(internal)?;
+    let exists: bool =
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+            .bind(device_id)
+            .fetch_one(db)
+            .await
+            .map_err(internal)?;
     if !exists {
         return Err(Code::NOT_FOUND);
     }
@@ -574,8 +584,7 @@ pub async fn save_device_alarm(
     let actor = auth::authorize(&a, &h, "device:add", &device_id).await?;
     ensure_ops_row(&a.db, &device_id).await?;
     let sn = next_sn();
-    let xml =
-        gb2022::build_device_alarm_config_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
+    let xml = gb2022::build_device_alarm_config_xml(&device_id, sn, &p).ok_or(Code::BAD_REQUEST)?;
     sip::gb2022::send_xml(&a.presence, &device_id, &device_id, sn, &xml).await?;
     let raw = serde_json::to_string(&p).map_err(internal)?;
     wvp_storage::db::query(

@@ -178,10 +178,7 @@ pub async fn flow_report(
     Json(event): Json<FlowEvent>,
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node).await?;
-    if event.is_player
-        && !event.id.is_empty()
-        && managed(&event.app, &event.vhost, &event.stream)
-    {
+    if event.is_player && !event.id.is_empty() && managed(&event.app, &event.vhost, &event.stream) {
         a.live.detach_session(&event.stream, &event.id).await;
     }
     Ok(Json(json!({"code":0,"msg":"success"})))

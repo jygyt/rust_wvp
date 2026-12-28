@@ -271,15 +271,23 @@ pub fn parse_osd_config_xml(body: &str) -> Option<OsdConfig> {
     let root = doc.root_element();
     let node = xml_child(root, "OSDConfig")?;
     let show_time = matches!(xml_text(node, "ShowTime"), Some("1" | "true" | "ON"));
-    let time_pos_x = xml_text(node, "TimePosX").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let time_pos_y = xml_text(node, "TimePosY").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let time_pos_x = xml_text(node, "TimePosX")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let time_pos_y = xml_text(node, "TimePosY")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let mut items = Vec::new();
     if let Some(list) = xml_child(node, "Items") {
         for it in list.children().filter(|c| c.has_tag_name("Item")) {
             items.push(OsdItem {
                 text: xml_text(it, "Text").unwrap_or_default().to_owned(),
-                pos_x: xml_text(it, "PosX").and_then(|v| v.parse().ok()).unwrap_or(0),
-                pos_y: xml_text(it, "PosY").and_then(|v| v.parse().ok()).unwrap_or(0),
+                pos_x: xml_text(it, "PosX")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+                pos_y: xml_text(it, "PosY")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
                 enabled: matches!(xml_text(it, "Enabled"), Some("1" | "true" | "ON")),
             });
         }
@@ -298,7 +306,11 @@ pub fn build_mask_config_xml(device_code: &str, sn: u32, cfg: &MaskConfig) -> Op
     }
     let mut areas_xml = String::new();
     for a in &cfg.areas {
-        if a.width == 0 || a.height == 0 || a.x.saturating_add(a.width) > 10000 || a.y.saturating_add(a.height) > 10000 {
+        if a.width == 0
+            || a.height == 0
+            || a.x.saturating_add(a.width) > 10000
+            || a.y.saturating_add(a.height) > 10000
+        {
             return None;
         }
         areas_xml.push_str(&format!(
@@ -325,7 +337,12 @@ pub fn parse_mask_config_xml(body: &str) -> Option<MaskConfig> {
             let y = xml_text(a, "Y")?.parse().ok()?;
             let width = xml_text(a, "Width")?.parse().ok()?;
             let height = xml_text(a, "Height")?.parse().ok()?;
-            areas.push(MaskArea { x, y, width, height });
+            areas.push(MaskArea {
+                x,
+                y,
+                width,
+                height,
+            });
         }
     }
     Some(MaskConfig { enabled, areas })
@@ -462,11 +479,7 @@ pub struct DeviceAlarmConfig {
     pub interval_secs: u32,
 }
 
-pub fn build_smart_track_xml(
-    device_code: &str,
-    sn: u32,
-    cfg: &SmartTrackConfig,
-) -> Option<String> {
+pub fn build_smart_track_xml(device_code: &str, sn: u32, cfg: &SmartTrackConfig) -> Option<String> {
     let mode = cfg.mode.trim().to_ascii_lowercase();
     if !matches!(mode.as_str(), "off" | "auto" | "manual")
         || cfg.duration_secs > 3600
@@ -482,12 +495,7 @@ pub fn build_smart_track_xml(
     ))
 }
 
-pub fn build_sd_manage_xml(
-    device_code: &str,
-    sn: u32,
-    slot: u8,
-    action: &str,
-) -> Option<String> {
+pub fn build_sd_manage_xml(device_code: &str, sn: u32, slot: u8, action: &str) -> Option<String> {
     let act = action.trim().to_ascii_lowercase();
     if !(1..=8).contains(&slot) || !matches!(act.as_str(), "format" | "unmount" | "repair") {
         return None;
@@ -504,10 +512,16 @@ pub fn parse_sd_status_xml(body: &str) -> Option<Vec<SdCardInfo>> {
     let container = xml_child(root, "SDCardStatus")?;
     let mut cards = Vec::new();
     for card in container.children().filter(|c| c.has_tag_name("Card")) {
-        let slot = xml_text(card, "Slot").and_then(|v| v.parse().ok()).unwrap_or(1);
+        let slot = xml_text(card, "Slot")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
         let status = xml_text(card, "Status").unwrap_or("unknown").to_owned();
-        let total_mb = xml_text(card, "TotalMB").and_then(|v| v.parse().ok()).unwrap_or(0);
-        let free_mb = xml_text(card, "FreeMB").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let total_mb = xml_text(card, "TotalMB")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let free_mb = xml_text(card, "FreeMB")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let format = xml_text(card, "Format").unwrap_or("").to_owned();
         cards.push(SdCardInfo {
             slot,
@@ -611,7 +625,9 @@ pub fn parse_device_record_config_xml(body: &str) -> Option<DeviceRecordConfig> 
         retention_days: xml_text(node, "RetentionDays")
             .and_then(|v| v.parse().ok())
             .unwrap_or(7),
-        schedule: xml_text(node, "Schedule").unwrap_or("00:00-23:59").to_owned(),
+        schedule: xml_text(node, "Schedule")
+            .unwrap_or("00:00-23:59")
+            .to_owned(),
     })
 }
 
@@ -676,10 +692,22 @@ mod tests {
             GbVersion::V2016
         );
 
-        let ptz_xml = build_precise_ptz_xml("34020000001320000101", 11, "absolute", 120.5, -15.0, 4.5, 128).unwrap();
+        let ptz_xml = build_precise_ptz_xml(
+            "34020000001320000101",
+            11,
+            "absolute",
+            120.5,
+            -15.0,
+            4.5,
+            128,
+        )
+        .unwrap();
         assert!(ptz_xml.contains("<PTZPreciseCtrl>"));
         assert!(ptz_xml.contains("<Mode>Absolute</Mode>"));
-        assert!(build_precise_ptz_xml("34020000001320000101", 11, "invalid", 0.0, 0.0, 1.0, 1).is_none());
+        assert!(
+            build_precise_ptz_xml("34020000001320000101", 11, "invalid", 0.0, 0.0, 1.0, 1)
+                .is_none()
+        );
 
         let pos = parse_ptz_position_xml(
             "<Response><CmdType>PTZPosition</CmdType><SN>12</SN><DeviceID>34020000001320000101</DeviceID><Pan>120.5</Pan><Tilt>-15.0</Tilt><Zoom>4.5</Zoom></Response>",
@@ -836,7 +864,12 @@ mod tests {
         };
         let rec_xml = build_device_record_config_xml("34020000001320000001", 26, &rec).unwrap();
         assert_eq!(
-            parse_device_record_config_xml(&rec_xml.replace("<Control>", "<Response>").replace("</Control>", "</Response>")).unwrap(),
+            parse_device_record_config_xml(
+                &rec_xml
+                    .replace("<Control>", "<Response>")
+                    .replace("</Control>", "</Response>")
+            )
+            .unwrap(),
             rec
         );
 
@@ -850,7 +883,12 @@ mod tests {
         };
         let alm_xml = build_device_alarm_config_xml("34020000001320000001", 27, &alm).unwrap();
         assert_eq!(
-            parse_device_alarm_config_xml(&alm_xml.replace("<Control>", "<Response>").replace("</Control>", "</Response>")).unwrap(),
+            parse_device_alarm_config_xml(
+                &alm_xml
+                    .replace("<Control>", "<Response>")
+                    .replace("</Control>", "</Response>")
+            )
+            .unwrap(),
             alm
         );
     }

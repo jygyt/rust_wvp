@@ -208,11 +208,15 @@ async fn live_target_stress_registers_real_sip_devices_and_delivers_real_rtp_to_
         "mock ZLM must receive real RFC 3550 RTP/PS packets on its UDP ports"
     );
 
-    let db_channels: i64 = query_scalar("SELECT COUNT(*) FROM channels WHERE source_type='gb28181'")
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
-    assert_eq!(db_channels, 18, "all 6x3=18 channels must persist via real Catalog");
+    let db_channels: i64 =
+        query_scalar("SELECT COUNT(*) FROM channels WHERE source_type='gb28181'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        db_channels, 18,
+        "all 6x3=18 channels must persist via real Catalog"
+    );
 
     http_srv.abort();
     zlm_srv.abort();

@@ -107,7 +107,8 @@ impl WorkerSupervisor {
             .ok_or_else(|| "worker stdout unavailable".to_owned())?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        let read_res = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await;
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await;
         let addr: SocketAddr = match read_res {
             Ok(Ok(n)) if n > 0 => {
                 let raw = line.trim();
@@ -188,7 +189,9 @@ impl WorkerSupervisor {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let mut st = self.inner.lock().await;
         self.ensure_running_locked(&mut st).await?;
-        let addr = st.addr.ok_or_else(|| "worker listen addr missing".to_owned())?;
+        let addr = st
+            .addr
+            .ok_or_else(|| "worker listen addr missing".to_owned())?;
         let id = st.next_id;
         st.next_id += 1;
         let req = RpcRequest {
@@ -212,7 +215,9 @@ impl WorkerSupervisor {
                 }
                 st.restart_count += 1;
                 self.spawn_locked(&mut st).await?;
-                let retry_addr = st.addr.ok_or_else(|| "worker restart addr missing".to_owned())?;
+                let retry_addr = st
+                    .addr
+                    .ok_or_else(|| "worker restart addr missing".to_owned())?;
                 let resp = Self::rpc_once(retry_addr, &req).await?;
                 if resp.ok {
                     Ok(resp.result)

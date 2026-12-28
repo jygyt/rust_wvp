@@ -129,8 +129,8 @@ fn declared_gb_charset(raw: &[u8], content_type: Option<&str>) -> Option<bool> {
         .position(|w| w == b"\r\n\r\n")
         .map(|off| &raw[off + 4..])
         .unwrap_or(raw);
-    let head = String::from_utf8_lossy(&body_slice[..body_slice.len().min(256)])
-        .to_ascii_lowercase();
+    let head =
+        String::from_utf8_lossy(&body_slice[..body_slice.len().min(256)]).to_ascii_lowercase();
     if let Some(xml_start) = head.find("<?xml")
         && let Some(xml_end) = head[xml_start..].find("?>")
     {
@@ -198,8 +198,8 @@ pub fn decode_sip_body<'a>(
         None => match std::str::from_utf8(raw) {
             Ok(s) => {
                 if looks_like_gb_misdecoded_as_utf8(s)
-                    && let Some(gb) =
-                        encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw)
+                    && let Some(gb) = encoding_rs::GB18030
+                        .decode_without_bom_handling_and_without_replacement(raw)
                     && has_cjk(&gb)
                 {
                     return Some(gb);
@@ -273,7 +273,9 @@ pub mod ptz {
             "delete" => 0x83,
             _ => return None,
         };
-        Some(finalize_cmd([0xa5, 0x0f, 0x01, cmd, 0x00, preset_id, 0x00, 0]))
+        Some(finalize_cmd([
+            0xa5, 0x0f, 0x01, cmd, 0x00, preset_id, 0x00, 0,
+        ]))
     }
 
     pub fn encode_cruise(
@@ -296,15 +298,21 @@ pub mod ptz {
                 let s = speed.filter(|&v| (1..=4095).contains(&v))?;
                 let low = (s & 0xff) as u8;
                 let high = (((s >> 8) & 0x0f) as u8) << 4;
-                Some(finalize_cmd([0xa5, 0x0f, 0x01, 0x86, group_id, low, high, 0]))
+                Some(finalize_cmd([
+                    0xa5, 0x0f, 0x01, 0x86, group_id, low, high, 0,
+                ]))
             }
             "stay" => {
                 let t = stay_secs.filter(|&v| (1..=4095).contains(&v))?;
                 let low = (t & 0xff) as u8;
                 let high = (((t >> 8) & 0x0f) as u8) << 4;
-                Some(finalize_cmd([0xa5, 0x0f, 0x01, 0x87, group_id, low, high, 0]))
+                Some(finalize_cmd([
+                    0xa5, 0x0f, 0x01, 0x87, group_id, low, high, 0,
+                ]))
             }
-            "start" => Some(finalize_cmd([0xa5, 0x0f, 0x01, 0x88, group_id, 0x00, 0x00, 0])),
+            "start" => Some(finalize_cmd([
+                0xa5, 0x0f, 0x01, 0x88, group_id, 0x00, 0x00, 0,
+            ])),
             "stop" => encode("stop", 0),
             _ => None,
         }
@@ -386,8 +394,14 @@ mod tests {
         let cleaned = sanitize_sip(
             "REGISTER sip:x SIP/2.0\r\nAuthorization: Digest response=\"secret\"\r\n\r\n<Password>p1</Password>",
         );
-        assert!(!cleaned.contains("secret") && !cleaned.contains("p1"), "{cleaned}");
-        assert_eq!(ptz::encode("right", 32).as_deref(), Some("A50F0101200000D6"));
+        assert!(
+            !cleaned.contains("secret") && !cleaned.contains("p1"),
+            "{cleaned}"
+        );
+        assert_eq!(
+            ptz::encode("right", 32).as_deref(),
+            Some("A50F0101200000D6")
+        );
         let ep = time::iso_to_epoch("2026-12-25T10:30:00").unwrap();
         assert_eq!(time::epoch_to_iso(ep), "2026-12-25T10:30:00");
     }
@@ -398,7 +412,10 @@ mod tests {
         let mut declared = b"<?xml version=\"1.0\" encoding=\"GB2312\"?><Response><Name>".to_vec();
         declared.extend_from_slice(&[0xC7, 0xB0, 0xCC, 0xA8]);
         declared.extend_from_slice(b"</Name></Response>");
-        assert!(std::str::from_utf8(&declared).is_ok(), "precondition: bytes collide with UTF-8");
+        assert!(
+            std::str::from_utf8(&declared).is_ok(),
+            "precondition: bytes collide with UTF-8"
+        );
         let decoded = decode_sip_body(&declared, None).unwrap();
         assert!(decoded.contains("<Name>前台</Name>"), "got: {decoded}");
 
@@ -410,7 +427,8 @@ mod tests {
         assert!(decoded2.contains("<Name>前台</Name>"), "got: {decoded2}");
 
         // Explicit UTF-8 with Latin diacritics MUST remain UTF-8 untouched.
-        let utf8_latin = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Name>Café</Name></Response>";
+        let utf8_latin =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Name>Café</Name></Response>";
         assert_eq!(
             decode_sip_body(utf8_latin.as_bytes(), None).unwrap(),
             utf8_latin

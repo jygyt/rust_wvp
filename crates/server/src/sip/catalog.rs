@@ -73,7 +73,10 @@ fn parse(body: &str, id: &str) -> Option<Page> {
                 .take(64)
                 .collect::<String>()
         };
-        let ptz_type = ext_field("PTZType").parse::<i64>().unwrap_or(0).clamp(0, 99);
+        let ptz_type = ext_field("PTZType")
+            .parse::<i64>()
+            .unwrap_or(0)
+            .clamp(0, 99);
         let resolution = ext_field("Resolution");
         let ext = wvp_sip::gb2022::CatalogExt2022 {
             ptz_type,
@@ -199,7 +202,13 @@ impl Registrar {
             (st.events.clone(), st.status(id), st.transport(id))
         };
         if let Some(bus) = ev_bus {
-            bus.publish_device_changed(id, "catalog", Some(dev_status), dev_transport, Some(status));
+            bus.publish_device_changed(
+                id,
+                "catalog",
+                Some(dev_status),
+                dev_transport,
+                Some(status),
+            );
             if saved {
                 bus.publish_channels_changed(id, None, "sync");
             }
@@ -261,9 +270,7 @@ impl Registrar {
             if !digits(code, 20) || count > LIMIT {
                 return None;
             }
-            let event = text(node, "Event")
-                .unwrap_or("UPDATE")
-                .to_ascii_uppercase();
+            let event = text(node, "Event").unwrap_or("UPDATE").to_ascii_uppercase();
             if event == "DEL" {
                 if wvp_storage::db::query("DELETE FROM channels WHERE device_id=? AND code=?")
                     .bind(id)

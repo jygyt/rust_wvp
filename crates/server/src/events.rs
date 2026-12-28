@@ -255,7 +255,10 @@ pub async fn sse_stream(
                                         .send(Ok(Event::default()
                                             .id(seq.to_string())
                                             .event("auth_revoked")
-                                            .data(json!({"reason": "revoked", "seq": seq}).to_string())))
+                                            .data(
+                                                json!({"reason": "revoked", "seq": seq})
+                                                    .to_string(),
+                                            )))
                                         .await;
                                     break;
                                 }
@@ -285,10 +288,9 @@ pub async fn sse_stream(
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     let seq = events.current_seq();
-                    let sse = Event::default()
-                        .id(seq.to_string())
-                        .event("resync")
-                        .data(json!({"reason": "lagged", "missed": missed, "seq": seq}).to_string());
+                    let sse = Event::default().id(seq.to_string()).event("resync").data(
+                        json!({"reason": "lagged", "missed": missed, "seq": seq}).to_string(),
+                    );
                     if tx.send(Ok(sse)).await.is_err() {
                         break;
                     }
@@ -298,6 +300,9 @@ pub async fn sse_stream(
         }
     });
 
-    Ok(Sse::new(MpscEventStream { rx: out_rx })
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    Ok(Sse::new(MpscEventStream { rx: out_rx }).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    ))
 }

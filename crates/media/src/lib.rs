@@ -291,11 +291,7 @@ impl Media {
             RtpMode::TcpPassive => "1",
             RtpMode::TcpActive => "2",
         };
-        let mut params = vec![
-            ("port", "0"),
-            ("tcp_mode", tcp_mode),
-            ("stream_id", stream),
-        ];
+        let mut params = vec![("port", "0"), ("tcp_mode", tcp_mode), ("stream_id", stream)];
         if self.strict_ssrc {
             params.push(("ssrc", ssrc));
         }
@@ -422,7 +418,8 @@ impl Media {
                 ("stream", stream),
             ],
         )
-        .await?["status"].as_bool()
+        .await?["status"]
+            .as_bool()
     }
     pub async fn start_record(&self, stream: &str, max_second: u32) -> bool {
         let secs = max_second.clamp(10, 3600).to_string();
@@ -891,17 +888,19 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let app = Router::new().route(
             "/index/api/{method}",
-            post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
-                let tx = tx.clone();
-                async move {
-                    tx.send((method.clone(), body)).await.unwrap();
-                    Json(match method.as_str() {
-                        "openRtpServer" => json!({"code":0,"port":30032}),
-                        "connectRtpServer" => json!({"code":0}),
-                        _ => json!({"code":-1}),
-                    })
-                }
-            }),
+            post(
+                move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send((method.clone(), body)).await.unwrap();
+                        Json(match method.as_str() {
+                            "openRtpServer" => json!({"code":0,"port":30032}),
+                            "connectRtpServer" => json!({"code":0}),
+                            _ => json!({"code":-1}),
+                        })
+                    }
+                },
+            ),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let node = Media::local(addr).with_overrides(Some(RtpMode::TcpActive), Some(false));
@@ -999,11 +998,17 @@ mod tests {
         assert!(node.start_record("wvp_rec_1", 300).await);
         let (m1, f1) = rx.recv().await.unwrap();
         assert_eq!(m1, "startRecord");
-        assert!(f1.contains("type=1") && f1.contains("stream=wvp_rec_1"), "{f1}");
+        assert!(
+            f1.contains("type=1") && f1.contains("stream=wvp_rec_1"),
+            "{f1}"
+        );
         assert!(node.stop_record("wvp_rec_1").await);
         let (m2, f2) = rx.recv().await.unwrap();
         assert_eq!(m2, "stopRecord");
-        assert!(f2.contains("type=1") && f2.contains("stream=wvp_rec_1"), "{f2}");
+        assert!(
+            f2.contains("type=1") && f2.contains("stream=wvp_rec_1"),
+            "{f2}"
+        );
         task.abort();
     }
 
@@ -1043,10 +1048,16 @@ mod tests {
         assert!(f1.contains("rtp_type=0"), "{f1}");
         assert!(f1.contains("enable_hls=1"), "{f1}");
         assert!(f1.contains("enable_mp4=0"), "{f1}");
-        assert!(node.del_stream_proxy("__defaultVhost__/rtp/wvp_proxy_1").await);
+        assert!(
+            node.del_stream_proxy("__defaultVhost__/rtp/wvp_proxy_1")
+                .await
+        );
         let (m2, f2) = rx.recv().await.unwrap();
         assert_eq!(m2, "delStreamProxy");
-        assert!(f2.contains("key=__defaultVhost__%2Frtp%2Fwvp_proxy_1"), "{f2}");
+        assert!(
+            f2.contains("key=__defaultVhost__%2Frtp%2Fwvp_proxy_1"),
+            "{f2}"
+        );
         task.abort();
     }
 
@@ -1067,7 +1078,9 @@ mod tests {
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let node = Media::local(addr);
-        let bytes = node.get_snap("rtmp://127.0.0.1:1935/rtp/wvp_snap_1", 5, 5).await;
+        let bytes = node
+            .get_snap("rtmp://127.0.0.1:1935/rtp/wvp_snap_1", 5, 5)
+            .await;
         assert_eq!(
             bytes.as_deref(),
             Some(&[0xFFu8, 0xD8, 0xFF, 0xE0, 0x01, 0x02][..])
@@ -1170,7 +1183,14 @@ mod tests {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let node = Media::local(addr);
         let port = node
-            .start_send_rtp("wvp_live_1", "0200001234", "127.0.0.1", 40000, true, Some(31004))
+            .start_send_rtp(
+                "wvp_live_1",
+                "0200001234",
+                "127.0.0.1",
+                40000,
+                true,
+                Some(31004),
+            )
             .await;
         assert_eq!(port, Some(31004));
         let form = rx.recv().await.unwrap();
@@ -1204,8 +1224,14 @@ mod tests {
         assert_eq!(info.audio_codec, "PCMA");
         assert_eq!(info.width, 2560);
         assert_eq!(info.height, 1440);
-        assert!(node.ts_playback("wvp_hevc_1", "tok1").ends_with("/rtp/wvp_hevc_1.live.ts?token=tok1"));
-        assert!(node.fmp4_hls_playback("wvp_hevc_1", "tok2").ends_with("/rtp/wvp_hevc_1/hls.fmp4.m3u8?token=tok2"));
+        assert!(
+            node.ts_playback("wvp_hevc_1", "tok1")
+                .ends_with("/rtp/wvp_hevc_1.live.ts?token=tok1")
+        );
+        assert!(
+            node.fmp4_hls_playback("wvp_hevc_1", "tok2")
+                .ends_with("/rtp/wvp_hevc_1/hls.fmp4.m3u8?token=tok2")
+        );
         assert_eq!(normalize_video_codec(Some(0), Some("H264")), "H264");
         assert_eq!(normalize_video_codec(Some(1), Some("HEVC")), "H265");
         task.abort();

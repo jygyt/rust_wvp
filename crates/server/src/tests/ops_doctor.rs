@@ -18,13 +18,17 @@ async fn doctor_detects_placeholder_secrets_missing_recordings_and_probes_media_
     let zlm_addr = listener.local_addr().unwrap();
     let mock = Router::new().route(
         "/index/api/{method}",
-        post(|axum::extract::Path(method): axum::extract::Path<String>| async move {
-            Json(match method.as_str() {
-                "getServerConfig" => json!({"code":0,"data":[{"general.mediaServerId":"zlm-doc"}]}),
-                "getMediaList" | "listRtpServer" => json!({"code":0,"data":[]}),
-                _ => json!({"code":0}),
-            })
-        }),
+        post(
+            |axum::extract::Path(method): axum::extract::Path<String>| async move {
+                Json(match method.as_str() {
+                    "getServerConfig" => {
+                        json!({"code":0,"data":[{"general.mediaServerId":"zlm-doc"}]})
+                    }
+                    "getMediaList" | "listRtpServer" => json!({"code":0,"data":[]}),
+                    _ => json!({"code":0}),
+                })
+            },
+        ),
     );
     let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
@@ -43,10 +47,12 @@ async fn doctor_detects_placeholder_secrets_missing_recordings_and_probes_media_
         .execute(&app.db)
         .await
         .unwrap();
-    query("INSERT INTO devices(id,name,source_type) VALUES('34020000001320000001','Cam1','gb28181')")
-        .execute(&app.db)
-        .await
-        .unwrap();
+    query(
+        "INSERT INTO devices(id,name,source_type) VALUES('34020000001320000001','Cam1','gb28181')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
     query("INSERT INTO channels(channel_id,device_id,code,name,parent,source_type,status,revision) VALUES('ch-doc-1','34020000001320000001','34020000001310000001','CH1','34020000001320000001','gb28181','ON',1)")
         .execute(&app.db)
         .await
@@ -70,7 +76,10 @@ async fn doctor_detects_placeholder_secrets_missing_recordings_and_probes_media_
         ffmpeg_bin: "ffmpeg".into(),
     })
     .await;
-    assert!(!bad.ok, "placeholder secrets in production must fail doctor: {bad:?}");
+    assert!(
+        !bad.ok,
+        "placeholder secrets in production must fail doctor: {bad:?}"
+    );
     assert!(
         bad.errors.iter().any(|e| e.contains("WVP_HOOK_KEY")),
         "expected WVP_HOOK_KEY error in {:?}",

@@ -8,12 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    process::Stdio,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
 use tokio::{
     process::{Child, Command},
     sync::Mutex,
@@ -42,7 +37,11 @@ fn find_ffmpeg_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(exe_name);
@@ -96,11 +95,18 @@ impl FfmpegTranscodeWorker {
             return Ok(existing.job.clone());
         }
         if jobs.len() >= self.max_jobs {
-            return Err(format!("transcode worker pool at capacity ({})", self.max_jobs));
+            return Err(format!(
+                "transcode worker pool at capacity ({})",
+                self.max_jobs
+            ));
         }
 
         let push_token = format!("{:032x}", rand::random::<u128>());
-        let sep = if target_rtmp_base.contains('?') { "&" } else { "?" };
+        let sep = if target_rtmp_base.contains('?') {
+            "&"
+        } else {
+            "?"
+        };
         let target_rtmp_url = format!("{target_rtmp_base}{sep}token={push_token}");
 
         let mut cmd = Command::new(bin);
@@ -117,7 +123,14 @@ impl FfmpegTranscodeWorker {
             }
             _ => {}
         }
-        cmd.args(["-fflags", "nobuffer", "-flags", "low_delay", "-i", source_url]);
+        cmd.args([
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-i",
+            source_url,
+        ]);
         let vcodec = match self.hwaccel.as_str() {
             "nvenc" | "cuda" => "h264_nvenc",
             "vaapi" => "h264_vaapi",
@@ -126,7 +139,14 @@ impl FfmpegTranscodeWorker {
         };
         cmd.args(["-c:v", vcodec]);
         if vcodec == "libx264" {
-            cmd.args(["-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"]);
+            cmd.args([
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
         }
         cmd.args(["-c:a", "aac", "-ar", "44100", "-f", "flv", &target_rtmp_url])
             .stdout(Stdio::null())
@@ -144,7 +164,8 @@ impl FfmpegTranscodeWorker {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let clean: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
+                    let clean: String =
+                        line.chars().filter(|c| !c.is_control()).take(240).collect();
                     if !clean.is_empty() {
                         tracing::warn!(stream = %stream_tag, ffmpeg_stderr = %clean, "ffmpeg_transcode_stderr");
                         *err_slot.lock().await = Some(clean);
@@ -180,7 +201,12 @@ impl FfmpegTranscodeWorker {
     }
 
     pub async fn last_error(&self, job_id: &str) -> Option<String> {
-        let slot = self.jobs.lock().await.get(job_id).map(|rj| rj.last_error.clone())?;
+        let slot = self
+            .jobs
+            .lock()
+            .await
+            .get(job_id)
+            .map(|rj| rj.last_error.clone())?;
         slot.lock().await.clone()
     }
 

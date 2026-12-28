@@ -6,8 +6,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::time::{SystemTime, UNIX_EPOCH};
+use wvp_storage::DbPool;
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -99,8 +99,7 @@ pub async fn create(
 pub async fn list(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
     let is_mgr = auth::authorize(&a, &h, "user:manage", "*").await.is_ok();
-    let (all_ch, allowed_ch) =
-        auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    let (all_ch, allowed_ch) = auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
     let rows = wvp_storage::db::query(
         "SELECT s.id,s.channel_id,c.name AS channel_name,s.profile,s.label,s.created_by,s.expires_at,s.revoked,s.created FROM share_tokens s LEFT JOIN channels c ON c.channel_id=s.channel_id ORDER BY s.created DESC, s.id DESC LIMIT 200",
     )
@@ -151,9 +150,14 @@ pub async fn revoke(
     let Some((channel_id, created_by)) = row else {
         return Err(Code::NOT_FOUND);
     };
-    let can = (created_by == caller && auth::authorize(&a, &h, "live:play", &channel_id).await.is_ok())
+    let can = (created_by == caller
+        && auth::authorize(&a, &h, "live:play", &channel_id)
+            .await
+            .is_ok())
         || auth::authorize(&a, &h, "user:manage", "*").await.is_ok()
-        || auth::authorize(&a, &h, "device:add", &channel_id).await.is_ok();
+        || auth::authorize(&a, &h, "device:add", &channel_id)
+            .await
+            .is_ok();
     if !can {
         return Err(Code::FORBIDDEN);
     }
@@ -220,13 +224,7 @@ pub async fn public_start(
     let owner = owner_for(&share.id);
     let lease = a
         .live
-        .start_any_for_owner(
-            &a,
-            &share.channel_id,
-            share.profile,
-            &owner,
-            &owner,
-        )
+        .start_any_for_owner(&a, &share.channel_id, share.profile, &owner, &owner)
         .await?;
     Ok(Json(json!({
         "lease": lease,
@@ -285,19 +283,17 @@ pub async fn public_offer(
     Ok(Json(res))
 }
 
-pub async fn public_stop(
-    State(a): State<App>,
-    Json(p): Json<PublicLease>,
-) -> Result<Code, Code> {
+pub async fn public_stop(State(a): State<App>, Json(p): Json<PublicLease>) -> Result<Code, Code> {
     if p.token.len() != 32 || !p.token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(Code::NO_CONTENT);
     }
-    if let Some((id, channel_id)) =
-        wvp_storage::db::query_as::<(String, String)>("SELECT id,channel_id FROM share_tokens WHERE token=?")
-            .bind(&p.token)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?
+    if let Some((id, channel_id)) = wvp_storage::db::query_as::<(String, String)>(
+        "SELECT id,channel_id FROM share_tokens WHERE token=?",
+    )
+    .bind(&p.token)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?
     {
         a.live
             .stop_for_owner(&channel_id, &p.lease, &owner_for(&id))

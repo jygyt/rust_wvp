@@ -109,11 +109,7 @@ fn add_mod(a: U256, b: U256, m: U256) -> U256 {
 #[inline]
 fn sub_mod(a: U256, b: U256, m: U256) -> U256 {
     let (d, borrow) = sub_raw(a, b);
-    if borrow {
-        add_raw(d, m).0
-    } else {
-        d
-    }
+    if borrow { add_raw(d, m).0 } else { d }
 }
 
 fn mul_wide(a: U256, b: U256) -> [u64; 8] {
@@ -121,9 +117,7 @@ fn mul_wide(a: U256, b: U256) -> [u64; 8] {
     for i in 0..4 {
         let mut carry = 0u128;
         for j in 0..4 {
-            let sum = u128::from(a[i]) * u128::from(b[j])
-                + u128::from(prod[i + j])
-                + carry;
+            let sum = u128::from(a[i]) * u128::from(b[j]) + u128::from(prod[i + j]) + carry;
             prod[i + j] = sum as u64;
             carry = sum >> 64;
         }
@@ -314,11 +308,7 @@ fn jac_add_affine(p: Jac, qx: U256, qy: U256) -> Jac {
     let u2 = mul_mod(qx, z1z1, P);
     let s2 = mul_mod(mul_mod(qy, p.z, P), z1z1, P);
     if p.x == u2 {
-        return if p.y == s2 {
-            jac_double(p)
-        } else {
-            Jac::INF
-        };
+        return if p.y == s2 { jac_double(p) } else { Jac::INF };
     }
     let h = sub_mod(u2, p.x, P);
     let hh = sqr_mod(h, P);

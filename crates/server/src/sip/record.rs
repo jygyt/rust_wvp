@@ -102,7 +102,11 @@ pub async fn begin_query(
         "MESSAGE sip:{channel}@{remote} SIP/2.0\r\nVia: SIP/2.0/{protocol} {local};branch=z9hG4bK{tag};rport\r\nMax-Forwards: 70\r\nFrom: <sip:{platform}@{realm}>;tag={tag}\r\nTo: <sip:{channel}@{realm}>\r\nCall-ID: {tag}@{local}\r\nCSeq: {sn} MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {len}\r\n\r\n{body}"
     );
     if sender.try_send((peer, packet)).is_err() {
-        state.write().await.record_queries.remove(&(device.to_owned(), sn));
+        state
+            .write()
+            .await
+            .record_queries
+            .remove(&(device.to_owned(), sn));
         return Err(Code::SERVICE_UNAVAILABLE);
     }
     Ok((sn, rx))
@@ -143,9 +147,7 @@ impl Registrar {
                 let end_epoch = iso_to_epoch(&end_time).unwrap_or(0);
                 let file_path = xml_text(node, "FilePath").unwrap_or_default().to_owned();
                 let item = RecordItem {
-                    device_id: xml_text(node, "DeviceID")
-                        .unwrap_or(device_id)
-                        .to_owned(),
+                    device_id: xml_text(node, "DeviceID").unwrap_or(device_id).to_owned(),
                     name: xml_text(node, "Name").unwrap_or_default().to_owned(),
                     file_path,
                     start_time,
@@ -217,8 +219,7 @@ pub fn format_mansrtsp(
         )),
         "scale" => {
             let s = scale.ok_or(Code::BAD_REQUEST)?;
-            let ok = s.is_finite()
-                && ((0.5..=4.0).contains(&s) || (-4.0..=-1.0).contains(&s));
+            let ok = s.is_finite() && ((0.5..=4.0).contains(&s) || (-4.0..=-1.0).contains(&s));
             if !ok {
                 return Err(Code::BAD_REQUEST);
             }
@@ -237,8 +238,7 @@ pub fn format_mansrtsp(
         }
         "keyframe" => {
             let s = scale.unwrap_or(4.0);
-            let ok = s.is_finite()
-                && ((1.0..=8.0).contains(&s) || (-4.0..=-1.0).contains(&s));
+            let ok = s.is_finite() && ((1.0..=8.0).contains(&s) || (-4.0..=-1.0).contains(&s));
             if !ok {
                 return Err(Code::BAD_REQUEST);
             }

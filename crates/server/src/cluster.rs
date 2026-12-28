@@ -67,7 +67,10 @@ fn verify_cluster_key(cfg: &ClusterConfig, headers: &HeaderMap) -> bool {
     let Some(expected) = cfg.cluster_key.as_deref() else {
         return false;
     };
-    let Some(supplied) = headers.get(CLUSTER_KEY_HEADER).and_then(|v| v.to_str().ok()) else {
+    let Some(supplied) = headers
+        .get(CLUSTER_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     supplied.len() == expected.len() && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))

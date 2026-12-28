@@ -24,13 +24,14 @@ jobs:
       - run: pnpm --dir web build
 
   rust:
-    name: Rust Clippy & Workspace Tests
+    name: Rust Format, Clippy & Workspace Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
       - run: cargo build --workspace --locked --bin wvp-vendor-worker
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked -- --test-threads=4

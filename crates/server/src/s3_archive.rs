@@ -1,23 +1,19 @@
 //! S3 / MinIO compatible cloud recording archive: pure-Rust AWS SigV4 signing,
 //! exponential-backoff async upload queue, transparent Range proxy serving, and remote lifecycle cleanup.
 use crate::{App, Code, audit, auth, internal};
-use axum::{
-    Json,
-    extract::State,
-    http::HeaderMap,
-};
+use axum::{Json, extract::State, http::HeaderMap};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use wvp_storage::DbPool;
 use std::{
     path::{Path as FsPath, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
 use subtle::ConstantTimeEq;
+use wvp_storage::DbPool;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -78,9 +74,8 @@ pub fn sign_sigv4(
 ) -> (String, String) {
     let date_stamp = &amz_date[..8];
     let payload_hash = sha256_hex(payload);
-    let canonical_headers = format!(
-        "host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    );
+    let canonical_headers =
+        format!("host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
@@ -90,7 +85,10 @@ pub fn sign_sigv4(
         "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -198,8 +196,8 @@ struct S3Client {
 impl S3Client {
     fn from_config(cfg: S3Config) -> Result<Self, String> {
         let base = Url::parse(cfg.endpoint.trim()).map_err(|_| "无效的 S3 Endpoint 地址")?;
-        let scheme_ok = base.scheme() == "https"
-            || (base.scheme() == "http" && cfg.allow_plain_http);
+        let scheme_ok =
+            base.scheme() == "https" || (base.scheme() == "http" && cfg.allow_plain_http);
         if !scheme_ok
             || base.host_str().is_none()
             || cfg.bucket.trim().is_empty()
@@ -360,12 +358,7 @@ fn mask_secret(s: &str) -> String {
     }
 }
 
-pub async fn enqueue_record(
-    db: &DbPool,
-    record_id: &str,
-    channel_id: &str,
-    file_name: &str,
-) {
+pub async fn enqueue_record(db: &DbPool, record_id: &str, channel_id: &str, file_name: &str) {
     let cfg = load_config(db).await;
     if !cfg.enabled {
         return;
@@ -396,11 +389,7 @@ pub async fn enqueue_record(
     .await;
 }
 
-pub async fn sync_queue_and_cleanup(
-    db: &DbPool,
-    record_root: &FsPath,
-    force_now: bool,
-) -> Value {
+pub async fn sync_queue_and_cleanup(db: &DbPool, record_root: &FsPath, force_now: bool) -> Value {
     let cfg = load_config(db).await;
     if !cfg.enabled {
         return json!({"enabled": false, "uploaded": 0, "failed": 0, "remote_deleted": 0});
@@ -660,7 +649,10 @@ pub async fn save_config(
         &actor,
         "record.s3.config",
         bucket,
-        &format!("enabled={} delete_local={}", p.enabled, p.delete_local_after_upload),
+        &format!(
+            "enabled={} delete_local={}",
+            p.enabled, p.delete_local_after_upload
+        ),
     )
     .await;
     Ok(Code::OK)

@@ -119,7 +119,9 @@ pub async fn save_config(
     let _guard = a.settings.lock.lock().await;
     let existing = a.settings.read().await?;
     let auto_sync_info = existing.as_ref().is_none_or(|cfg| cfg.auto_sync_info);
-    let prev_default_pw = existing.as_ref().and_then(|cfg| cfg.default_password.clone());
+    let prev_default_pw = existing
+        .as_ref()
+        .and_then(|cfg| cfg.default_password.clone());
     let prev_listen = existing.as_ref().map(|cfg| cfg.listen);
     let prev_tcp = existing.as_ref().map(|cfg| cfg.tcp);
     let prev_extern_ip = existing.as_ref().and_then(|cfg| cfg.extern_ip);
@@ -143,11 +145,12 @@ pub async fn save_config(
         if !digits(&id, 20) || password.trim().is_empty() || password.len() > 256 {
             return Err(Code::BAD_REQUEST);
         }
-        let known: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
-            .bind(&id)
-            .fetch_one(&a.db)
-            .await
-            .map_err(internal)?;
+        let known: bool =
+            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+                .bind(&id)
+                .fetch_one(&a.db)
+                .await
+                .map_err(internal)?;
         if !known {
             return Err(Code::BAD_REQUEST);
         }

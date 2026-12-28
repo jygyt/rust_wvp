@@ -9,7 +9,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -17,6 +16,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{sync::Mutex, time::Instant};
+use wvp_storage::DbPool;
 
 struct PlayToken {
     value: String,
@@ -111,10 +111,7 @@ struct Source {
     tracks: crate::zlm::MediaTrackInfo,
 }
 #[derive(Default, Clone)]
-pub struct Pool(
-    Arc<Mutex<HashMap<SourceKey, Source>>>,
-    Arc<[Mutex<()>; 32]>,
-);
+pub struct Pool(Arc<Mutex<HashMap<SourceKey, Source>>>, Arc<[Mutex<()>; 32]>);
 #[derive(Deserialize)]
 pub struct Start {
     channel_id: String,
@@ -475,13 +472,7 @@ impl Pool {
             .filter(|v| v.owner == owner && v.until > now)?;
         Some(viewer.mint_token(now))
     }
-    pub async fn attach_session(
-        &self,
-        channel: &str,
-        lease: &str,
-        owner: &str,
-        session_id: &str,
-    ) {
+    pub async fn attach_session(&self, channel: &str, lease: &str, owner: &str, session_id: &str) {
         if session_id.is_empty() {
             return;
         }
@@ -819,7 +810,8 @@ impl Pool {
     }
     async fn progress(&self, key: &SourceKey, stream: &str, stage: &'static str) {
         if let Some(src) = self.0.lock().await.get_mut(key)
-            && src.stream == stream && src.phase == "starting"
+            && src.stream == stream
+            && src.phase == "starting"
         {
             src.progress = stage;
         }
@@ -868,12 +860,7 @@ impl Pool {
         kick_all(expired).await;
         closing
     }
-    pub async fn recover(
-        &self,
-        db: DbPool,
-        presence: sip::Shared,
-        media: Option<Media>,
-    ) -> usize {
+    pub async fn recover(&self, db: DbPool, presence: sip::Shared, media: Option<Media>) -> usize {
         let Ok(rows) = wvp_storage::db::query(
             "SELECT call_id,device_id,channel_code,stream_id,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node FROM active_dialogs ORDER BY updated ASC",
         )
@@ -993,7 +980,13 @@ impl Pool {
             }
             self.progress(&key, &stream, "invite").await;
             let outcome = dialog
-                .invite(media.ip, port, &ssrc, media.rtp_mode, profile == Profile::Sub)
+                .invite(
+                    media.ip,
+                    port,
+                    &ssrc,
+                    media.rtp_mode,
+                    profile == Profile::Sub,
+                )
                 .await;
             sip_established = outcome.established;
             if sip_established {
@@ -1087,7 +1080,9 @@ impl Pool {
         if sip_established {
             let _ = teardown.await;
         }
-        if port.is_some() && let Some(db) = &db {
+        if port.is_some()
+            && let Some(db) = &db
+        {
             if closed {
                 delete_dialog(db, &stream).await;
             } else {
@@ -1211,7 +1206,12 @@ impl Pool {
             .acquire(channel_id, profile, owner, account, &domain)
             .await?;
         if let Some((stream, ssrc)) = launch {
-            if let Some(src) = self.0.lock().await.get_mut(&(channel_id.to_owned(), profile)) {
+            if let Some(src) = self
+                .0
+                .lock()
+                .await
+                .get_mut(&(channel_id.to_owned(), profile))
+            {
                 src.media = Some(media.clone());
             }
             let pool = self.clone();
@@ -1257,16 +1257,37 @@ impl Pool {
                 .await
             }
             Some("jt808") => {
-                self.start_proxied_for_owner(a, ProxiedKind::Jt808, channel_id, profile, owner, account)
-                    .await
+                self.start_proxied_for_owner(
+                    a,
+                    ProxiedKind::Jt808,
+                    channel_id,
+                    profile,
+                    owner,
+                    account,
+                )
+                .await
             }
             Some("onvif") => {
-                self.start_proxied_for_owner(a, ProxiedKind::Onvif, channel_id, profile, owner, account)
-                    .await
+                self.start_proxied_for_owner(
+                    a,
+                    ProxiedKind::Onvif,
+                    channel_id,
+                    profile,
+                    owner,
+                    account,
+                )
+                .await
             }
             Some("vendor") => {
-                self.start_proxied_for_owner(a, ProxiedKind::Vendor, channel_id, profile, owner, account)
-                    .await
+                self.start_proxied_for_owner(
+                    a,
+                    ProxiedKind::Vendor,
+                    channel_id,
+                    profile,
+                    owner,
+                    account,
+                )
+                .await
             }
             Some(_) => {
                 self.start_gb_for_app(a, channel_id, profile, owner, account)
@@ -1631,10 +1652,7 @@ impl Pool {
                 .media
                 .as_ref()
                 .map(|m| m.ts_playback(&src.stream, &ts_tok));
-            let hls = src
-                .media
-                .as_ref()
-                .map(|m| m.hls_playback(&src.stream, &ht));
+            let hls = src.media.as_ref().map(|m| m.hls_playback(&src.stream, &ht));
             let fmp4 = src
                 .media
                 .as_ref()
@@ -1859,10 +1877,7 @@ pub async fn renew(
                     .media
                     .as_ref()
                     .map(|m| m.ts_playback(&src.stream, &ts_tok));
-                let hls = src
-                    .media
-                    .as_ref()
-                    .map(|m| m.hls_playback(&src.stream, &ht));
+                let hls = src.media.as_ref().map(|m| m.hls_playback(&src.stream, &ht));
                 let fmp4 = src
                     .media
                     .as_ref()
@@ -2131,8 +2146,14 @@ mod tests {
             src.media = Some(media.clone());
             src.phase = "ready";
         }
-        let tok_a = pool.issue_token("ch1", &lease_a, "alice-session").await.unwrap();
-        let tok_b = pool.issue_token("ch1", &lease_b, "bob-session").await.unwrap();
+        let tok_a = pool
+            .issue_token("ch1", &lease_a, "alice-session")
+            .await
+            .unwrap();
+        let tok_b = pool
+            .issue_token("ch1", &lease_b, "bob-session")
+            .await
+            .unwrap();
         assert!(!pool.authorize_play("wvp_other", &tok_a, "sess-a").await);
         assert!(pool.authorize_play(&stream, &tok_a, "sess-a").await);
         // Single-use: replaying Alice's token must be rejected.
@@ -2218,7 +2239,10 @@ mod tests {
             src.media = Some(media);
             src.phase = "ready";
         }
-        let tok_a = pool.issue_token("ch1", &lease_a, "alice-tok").await.unwrap();
+        let tok_a = pool
+            .issue_token("ch1", &lease_a, "alice-tok")
+            .await
+            .unwrap();
         let tok_b = pool.issue_token("ch1", &lease_b, "bob-tok").await.unwrap();
         assert!(pool.authorize_play(&stream, &tok_a, "sess-expired").await);
         assert!(pool.authorize_play(&stream, &tok_b, "sess-active").await);
@@ -2255,7 +2279,13 @@ mod tests {
             .unwrap();
             let worker = tokio::spawn(async move {
                 let ok = dialog
-                    .invite(std::net::Ipv4Addr::LOCALHOST, 30100, "0200000001", RtpMode::Udp, false)
+                    .invite(
+                        std::net::Ipv4Addr::LOCALHOST,
+                        30100,
+                        "0200000001",
+                        RtpMode::Udp,
+                        false,
+                    )
                     .await
                     .established;
                 assert!(!ok);
@@ -2367,12 +2397,13 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().0, "getMediaInfo");
 
         // Wait briefly for established dialog metadata to be persisted.
-        let (established, to_header): (i64, String) =
-            wvp_storage::db::query_as("SELECT established,to_header FROM active_dialogs WHERE call_id=?")
-                .bind(&stream)
-                .fetch_one(&db)
-                .await
-                .unwrap();
+        let (established, to_header): (i64, String) = wvp_storage::db::query_as(
+            "SELECT established,to_header FROM active_dialogs WHERE call_id=?",
+        )
+        .bind(&stream)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(established, 1);
         assert!(to_header.contains(";tag=remote"));
 
@@ -2430,14 +2461,23 @@ mod tests {
         .unwrap();
         let worker = tokio::spawn(async move {
             let ok = dialog
-                .invite(std::net::Ipv4Addr::LOCALHOST, 30020, "0200000002", RtpMode::TcpPassive, false)
+                .invite(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    30020,
+                    "0200000002",
+                    RtpMode::TcpPassive,
+                    false,
+                )
                 .await
                 .established;
             assert!(ok);
             dialog.finish(ok, true).await;
         });
         let invite = receive(&ipc, "INVITE ").await;
-        assert!(invite.contains("m=video 30020 TCP/RTP/AVP 96\r\n"), "{invite}");
+        assert!(
+            invite.contains("m=video 30020 TCP/RTP/AVP 96\r\n"),
+            "{invite}"
+        );
         assert!(invite.contains("a=setup:passive\r\n"), "{invite}");
         assert!(invite.contains("a=connection:new\r\n"), "{invite}");
         assert!(!invite.contains("a=streamnumber:"), "{invite}");
@@ -2471,7 +2511,10 @@ mod tests {
             .unwrap();
         assert!(launch_main_1.is_some());
         assert!(launch_main_2.is_none(), "same profile must share source");
-        assert!(launch_sub.is_some(), "sub profile must open separate source");
+        assert!(
+            launch_sub.is_some(),
+            "sub profile must open separate source"
+        );
         assert_ne!(lease_main_1, lease_main_2);
         assert_ne!(lease_main_1, lease_sub);
         assert_ne!(
@@ -2490,7 +2533,13 @@ mod tests {
         .unwrap();
         let worker = tokio::spawn(async move {
             let ok = dialog
-                .invite(std::net::Ipv4Addr::LOCALHOST, 30030, "0200000003", RtpMode::Udp, true)
+                .invite(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    30030,
+                    "0200000003",
+                    RtpMode::Udp,
+                    true,
+                )
                 .await
                 .established;
             assert!(ok);
@@ -2553,11 +2602,17 @@ mod tests {
             let p = pool.clone();
             let stream = stream.clone();
             let ssrc = ssrc.clone();
-            async move { p.run(key, stream, ssrc, media, Vec::new(), dialog, None).await }
+            async move {
+                p.run(key, stream, ssrc, media, Vec::new(), dialog, None)
+                    .await
+            }
         });
 
         let invite = receive(&ipc, "INVITE ").await;
-        assert!(invite.contains("m=video 30040 TCP/RTP/AVP 96\r\n"), "{invite}");
+        assert!(
+            invite.contains("m=video 30040 TCP/RTP/AVP 96\r\n"),
+            "{invite}"
+        );
         assert!(invite.contains("a=setup:active\r\n"), "{invite}");
         let (m1, f1) = rx.recv().await.unwrap();
         assert_eq!(m1, "openRtpServer");

@@ -3,23 +3,23 @@ use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
 };
-use md5::{Digest as _, Md5};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, header},
 };
+use md5::{Digest as _, Md5};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
+use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
+use wvp_storage::DbPool;
 
 const LOGIN_RATE_LIMIT: usize = 5;
 const LOGIN_IP_RATE_LIMIT: usize = 30;
@@ -271,16 +271,26 @@ async fn verify_password(password: String, saved: String) -> Result<bool, Code> 
             let mut h = Md5::new();
             h.update(password.as_bytes());
             let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            bool::from(hex.as_bytes().ct_eq(expected.trim().to_ascii_lowercase().as_bytes()))
+            bool::from(
+                hex.as_bytes()
+                    .ct_eq(expected.trim().to_ascii_lowercase().as_bytes()),
+            )
         } else if let Some(expected) = legacy.strip_prefix("sha256:") {
             let mut h = Sha256::new();
             h.update(password.as_bytes());
             let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            bool::from(hex.as_bytes().ct_eq(expected.trim().to_ascii_lowercase().as_bytes()))
+            bool::from(
+                hex.as_bytes()
+                    .ct_eq(expected.trim().to_ascii_lowercase().as_bytes()),
+            )
         } else {
             false
         };
-        return if ok { Ok(true) } else { Err(Code::UNAUTHORIZED) };
+        return if ok {
+            Ok(true)
+        } else {
+            Err(Code::UNAUTHORIZED)
+        };
     }
     if password.is_empty() || password.len() > 128 {
         return Err(Code::BAD_REQUEST);
@@ -310,7 +320,14 @@ async fn verify_and_upgrade_password(
             .bind(username)
             .execute(db)
             .await;
-        crate::audit::record(db, username, "auth.password.upgraded", username, "legacy->argon2").await;
+        crate::audit::record(
+            db,
+            username,
+            "auth.password.upgraded",
+            username,
+            "legacy->argon2",
+        )
+        .await;
     }
     Ok(())
 }
@@ -428,12 +445,13 @@ pub async fn account_with_token(
         .await
         .map_err(|_| Code::UNAUTHORIZED)?;
     let username = info.login_id.to_string();
-    let active: bool =
-        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND disabled=0)")
-            .bind(&username)
-            .fetch_one(&a.db)
-            .await
-            .map_err(internal)?;
+    let active: bool = wvp_storage::db::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND disabled=0)",
+    )
+    .bind(&username)
+    .fetch_one(&a.db)
+    .await
+    .map_err(internal)?;
     if active {
         Ok(username)
     } else {
@@ -469,11 +487,7 @@ pub async fn has_any_role_with_action_with_token(
     .fetch_one(&a.db)
     .await
     .map_err(internal)?;
-    if has {
-        Ok(user)
-    } else {
-        Err(Code::FORBIDDEN)
-    }
+    if has { Ok(user) } else { Err(Code::FORBIDDEN) }
 }
 
 pub async fn has_any_role_with_action(
@@ -560,7 +574,9 @@ pub async fn login_issue_token(
         a.login_limiter.record_failure(username).await;
         return Err(Code::UNAUTHORIZED);
     };
-    if let Err(code) = verify_and_upgrade_password(&a.db, username, password.to_owned(), saved).await {
+    if let Err(code) =
+        verify_and_upgrade_password(&a.db, username, password.to_owned(), saved).await
+    {
         if code == Code::UNAUTHORIZED {
             a.login_limiter.record_failure(username).await;
         }
@@ -658,16 +674,20 @@ pub async fn login(
         .execute(&mut tx)
         .await
         .map_err(internal)?;
-        wvp_storage::db::query("INSERT OR IGNORE INTO user_roles(username,role) VALUES('admin','administrator')")
+        wvp_storage::db::query(
+            "INSERT OR IGNORE INTO user_roles(username,role) VALUES('admin','administrator')",
+        )
+        .execute(&mut tx)
+        .await
+        .map_err(internal)?;
+        for action in ACTIONS {
+            wvp_storage::db::query(
+                "INSERT OR IGNORE INTO role_permissions(role,action) VALUES('administrator',?)",
+            )
+            .bind(action)
             .execute(&mut tx)
             .await
             .map_err(internal)?;
-        for action in ACTIONS {
-            wvp_storage::db::query("INSERT OR IGNORE INTO role_permissions(role,action) VALUES('administrator',?)")
-                .bind(action)
-                .execute(&mut tx)
-                .await
-                .map_err(internal)?;
         }
         wvp_storage::db::query(
             "INSERT OR IGNORE INTO role_channel_scopes(role,scope) VALUES('administrator','*')",
@@ -677,7 +697,9 @@ pub async fn login(
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     } else {
-        a.login_limiter.check_with_ip(&username, Some(&client_ip)).await?;
+        a.login_limiter
+            .check_with_ip(&username, Some(&client_ip))
+            .await?;
         let row: Option<(String, i64)> =
             wvp_storage::db::query_as("SELECT hash,disabled FROM users WHERE username=?")
                 .bind(&username)
@@ -685,12 +707,16 @@ pub async fn login(
                 .await
                 .map_err(internal)?;
         let Some((saved, disabled)) = row else {
-            a.login_limiter.record_failure_with_ip(&username, Some(&client_ip)).await;
+            a.login_limiter
+                .record_failure_with_ip(&username, Some(&client_ip))
+                .await;
             return Err(Code::UNAUTHORIZED);
         };
         if let Err(code) = verify_and_upgrade_password(&a.db, &username, p.password, saved).await {
             if code == Code::UNAUTHORIZED {
-                a.login_limiter.record_failure_with_ip(&username, Some(&client_ip)).await;
+                a.login_limiter
+                    .record_failure_with_ip(&username, Some(&client_ip))
+                    .await;
             }
             return Err(code);
         }
@@ -804,12 +830,13 @@ async fn validate_scopes(db: &DbPool, scopes: &[String]) -> Result<Vec<String>, 
                 normalized.push(key);
             }
         } else {
-            let exists: bool =
-                wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)")
-                    .bind(s)
-                    .fetch_one(db)
-                    .await
-                    .map_err(internal)?;
+            let exists: bool = wvp_storage::db::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id=?)",
+            )
+            .bind(s)
+            .fetch_one(db)
+            .await
+            .map_err(internal)?;
             if !exists {
                 return Err(Code::BAD_REQUEST);
             }
@@ -830,12 +857,13 @@ pub async fn list_roles(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
             .map_err(internal)?;
     let mut out = Vec::with_capacity(roles.len());
     for (name, description) in roles {
-        let actions: Vec<String> =
-            wvp_storage::db::query_scalar("SELECT action FROM role_permissions WHERE role=? ORDER BY action")
-                .bind(&name)
-                .fetch_all(&a.db)
-                .await
-                .map_err(internal)?;
+        let actions: Vec<String> = wvp_storage::db::query_scalar(
+            "SELECT action FROM role_permissions WHERE role=? ORDER BY action",
+        )
+        .bind(&name)
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
         let scopes: Vec<String> = wvp_storage::db::query_scalar(
             "SELECT scope FROM role_channel_scopes WHERE role=? ORDER BY scope",
         )
@@ -843,12 +871,13 @@ pub async fn list_roles(State(a): State<App>, h: HeaderMap) -> Result<Json<Value
         .fetch_all(&a.db)
         .await
         .map_err(internal)?;
-        let users: Vec<String> =
-            wvp_storage::db::query_scalar("SELECT username FROM user_roles WHERE role=? ORDER BY username")
-                .bind(&name)
-                .fetch_all(&a.db)
-                .await
-                .map_err(internal)?;
+        let users: Vec<String> = wvp_storage::db::query_scalar(
+            "SELECT username FROM user_roles WHERE role=? ORDER BY username",
+        )
+        .bind(&name)
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?;
         out.push(json!({
             "name": name,
             "description": description,
@@ -1021,11 +1050,10 @@ pub async fn list_users(
     .fetch_all(&a.db)
     .await
     .map_err(internal)?;
-    let kw = pq
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let kw =
+        pq.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
     let status_f = pq
         .status
         .as_deref()
@@ -1109,11 +1137,12 @@ async fn ensure_roles_exist(db: &DbPool, roles: &[String]) -> Result<Vec<String>
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
     for r in roles {
-        let exists: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE name=?)")
-            .bind(r)
-            .fetch_one(db)
-            .await
-            .map_err(internal)?;
+        let exists: bool =
+            wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE name=?)")
+                .bind(r)
+                .fetch_one(db)
+                .await
+                .map_err(internal)?;
         if !exists {
             return Err(Code::BAD_REQUEST);
         }
@@ -1238,11 +1267,7 @@ pub async fn update_user_access(
         a.live.revoke_account(&username).await;
         a.record.revoke_account(&username).await;
         a.talk.revoke_account(&a.presence, &username).await;
-        let _ = a
-            .auth
-            .manager
-            .set_permissions(&username, Vec::new())
-            .await;
+        let _ = a.auth.manager.set_permissions(&username, Vec::new()).await;
         a.events.notify_auth_changed(&username);
     } else {
         sync_and_reconcile_user(&a, &username).await?;

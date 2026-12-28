@@ -232,21 +232,20 @@ impl Dialog {
                 }
             };
             let (tx, rx) = mpsc::channel(8);
-            state.routes.insert(
-                record.call_id.clone(),
-                Route {
-                    peer,
-                    tx,
-                    tag,
-                },
-            );
+            state
+                .routes
+                .insert(record.call_id.clone(), Route { peer, tx, tag });
             (output, local, peer, rx)
         };
         let cseq = record.cseq.max(2);
         let proto = peer.protocol();
         let bye = format!(
             "BYE {} SIP/2.0\r\nVia: SIP/2.0/{proto} {local};branch=z9hG4bK{}RECOVER;rport\r\nMax-Forwards: 70\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {cseq} BYE\r\nContent-Length: 0\r\n\r\n",
-            record.remote_target, record.call_id, record.from_header, record.to_header, record.call_id
+            record.remote_target,
+            record.call_id,
+            record.from_header,
+            record.to_header,
+            record.call_id
         );
         let attempts: &[Duration] = if peer.connection.is_none() {
             &[

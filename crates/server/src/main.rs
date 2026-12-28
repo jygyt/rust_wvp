@@ -27,8 +27,6 @@ mod talk;
 mod transcode;
 mod vendor_gw;
 mod wall_preset;
-use wvp_media as zlm;
-use wvp_storage as store;
 use auth::{account, authorize};
 use axum::{
     Json, Router,
@@ -41,8 +39,10 @@ use listing::count_external_protocols;
 use sa_token_plugin_axum::{SaTokenState, TokenStyle, TokenValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::sync::Arc;
+use wvp_media as zlm;
+use wvp_storage as store;
+use wvp_storage::DbPool;
 
 #[derive(Clone)]
 struct App {
@@ -307,7 +307,10 @@ async fn devices(
         .into_iter()
         .map(|r| {
             let id: String = r.get("id");
-            let (dev_status, dev_sync) = stats.states.get(&id).copied()
+            let (dev_status, dev_sync) = stats
+                .states
+                .get(&id)
+                .copied()
                 .unwrap_or_else(|| (state.status(&id), state.sync_status(&id)));
             json!({
                 "id": id,
@@ -519,7 +522,9 @@ async fn export_devices_csv(
     .await
     .map_err(internal)?;
     let state = a.presence.read().await;
-    let mut out = String::from("\u{FEFF}id,name,status,manufacturer,model,network_zone,rtp_mode,gb_version,gb35114,created\r\n");
+    let mut out = String::from(
+        "\u{FEFF}id,name,status,manufacturer,model,network_zone,rtp_mode,gb_version,gb35114,created\r\n",
+    );
     for r in rows {
         let id: String = r.get("id");
         let cols = [
@@ -702,17 +707,19 @@ async fn channels_tree(
         let civil: String = r.get("civil_code");
         let bg: String = r.get("business_group");
         let count = r.get::<i64, _>("direct_count") as usize;
-        let leaf = (!q.summary).then(|| json!({
-            "id": r.get::<String, _>("channel_id"),
-            "device": dev_id,
-            "code": r.get::<String, _>("code"),
-            "name": r.get::<String, _>("name"),
-            "parent": parent,
-            "civil_code": civil,
-            "business_group": bg,
-            "source_type": r.get::<String, _>("source_type"),
-            "status": r.get::<String, _>("status"),
-        }));
+        let leaf = (!q.summary).then(|| {
+            json!({
+                "id": r.get::<String, _>("channel_id"),
+                "device": dev_id,
+                "code": r.get::<String, _>("code"),
+                "name": r.get::<String, _>("name"),
+                "parent": parent,
+                "civil_code": civil,
+                "business_group": bg,
+                "source_type": r.get::<String, _>("source_type"),
+                "status": r.get::<String, _>("status"),
+            })
+        });
         match mode {
             "civil" => {
                 if civil.is_empty() {
@@ -841,11 +848,12 @@ async fn add_channel(
     {
         return Err(Code::BAD_REQUEST);
     }
-    let dev_exists: bool = wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
-        .bind(&p.device_id)
-        .fetch_one(&a.db)
-        .await
-        .map_err(internal)?;
+    let dev_exists: bool =
+        wvp_storage::db::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?)")
+            .bind(&p.device_id)
+            .fetch_one(&a.db)
+            .await
+            .map_err(internal)?;
     if !dev_exists {
         return Err(Code::NOT_FOUND);
     }
@@ -970,7 +978,9 @@ async fn update_channel(
         || !(1..=128).contains(&name.chars().count())
         || civil.chars().count() > 32
         || group.chars().count() > 64
-        || p.parent.as_deref().is_some_and(|v| v.trim().chars().count() > 64)
+        || p.parent
+            .as_deref()
+            .is_some_and(|v| v.trim().chars().count() > 64)
     {
         return Err(err(
             Code::BAD_REQUEST,
@@ -1001,11 +1011,10 @@ async fn update_channel(
         _ => return Err(err(Code::BAD_REQUEST, "无效通道状态")),
     };
 
-    let mut tx = a
-        .db
-        .begin()
-        .await
-        .map_err(|e| err(internal(e), "开启数据库事务失败"))?;
+    let mut tx =
+        a.db.begin()
+            .await
+            .map_err(|e| err(internal(e), "开启数据库事务失败"))?;
 
     let code_clash: bool = wvp_storage::db::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM channels WHERE device_id=? AND code=? AND channel_id<>?)",
@@ -1033,10 +1042,7 @@ async fn update_channel(
         .await
         .map_err(|e| err(internal(e), "检查拉流代理国标编码冲突失败"))?;
         if proxy_clash {
-            return Err(err(
-                Code::CONFLICT,
-                "该 20 位国标编码已被其他拉流代理占用",
-            ));
+            return Err(err(Code::CONFLICT, "该 20 位国标编码已被其他拉流代理占用"));
         }
         wvp_storage::db::query(
             "UPDATE stream_proxies SET gb_code=?,name=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
@@ -1057,10 +1063,7 @@ async fn update_channel(
         .await
         .map_err(|e| err(internal(e), "检查推流通道国标编码冲突失败"))?;
         if push_clash {
-            return Err(err(
-                Code::CONFLICT,
-                "该 20 位国标编码已被其他推流通道占用",
-            ));
+            return Err(err(Code::CONFLICT, "该 20 位国标编码已被其他推流通道占用"));
         }
         wvp_storage::db::query(
             "UPDATE push_streams SET gb_code=?,name=?,updated=CURRENT_TIMESTAMP WHERE channel_id=?",
@@ -1252,12 +1255,13 @@ async fn update_device_config(
     Json(p): Json<DeviceConfigUpdate>,
 ) -> Result<Code, Code> {
     let actor = authorize(&a, &h, "device:add", &id).await?;
-    let current: Option<(String, String, Option<i64>, String)> =
-        wvp_storage::db::query_as("SELECT name,rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?;
+    let current: Option<(String, String, Option<i64>, String)> = wvp_storage::db::query_as(
+        "SELECT name,rtp_mode,strict_ssrc,network_zone FROM devices WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
     let Some((cur_name, cur_mode, cur_ssrc, cur_zone)) = current else {
         return Err(Code::NOT_FOUND);
     };
@@ -1295,15 +1299,17 @@ async fn update_device_config(
         }
         None => cur_zone,
     };
-    wvp_storage::db::query("UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=?,network_zone=? WHERE id=?")
-        .bind(&next_name)
-        .bind(&next_mode)
-        .bind(next_ssrc)
-        .bind(&next_zone)
-        .bind(&id)
-        .execute(&a.db)
-        .await
-        .map_err(internal)?;
+    wvp_storage::db::query(
+        "UPDATE devices SET name=?,rtp_mode=?,strict_ssrc=?,network_zone=? WHERE id=?",
+    )
+    .bind(&next_name)
+    .bind(&next_mode)
+    .bind(next_ssrc)
+    .bind(&next_zone)
+    .bind(&id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
     let detail = format!(
         "rtp_mode={} strict_ssrc={}",
         if next_mode.is_empty() {
@@ -1353,12 +1359,13 @@ async fn add(State(a): State<App>, h: HeaderMap, Json(d): Json<Device>) -> Resul
         return Err(Code::BAD_REQUEST);
     }
     let name = d.name.trim().to_owned();
-    let r = wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?) ON CONFLICT DO NOTHING")
-        .bind(&d.id)
-        .bind(&name)
-        .execute(&a.db)
-        .await
-        .map_err(internal)?;
+    let r =
+        wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?) ON CONFLICT DO NOTHING")
+            .bind(&d.id)
+            .bind(&name)
+            .execute(&a.db)
+            .await
+            .map_err(internal)?;
     if r.rows_affected() == 0 {
         Err(Code::CONFLICT)
     } else {
@@ -1388,11 +1395,12 @@ async fn delete_device(
     let Some(name) = existing else {
         return Err(Code::NOT_FOUND);
     };
-    let ch_ids: Vec<String> = wvp_storage::db::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
-        .bind(&id)
-        .fetch_all(&a.db)
-        .await
-        .unwrap_or_default();
+    let ch_ids: Vec<String> =
+        wvp_storage::db::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
+            .bind(&id)
+            .fetch_all(&a.db)
+            .await
+            .unwrap_or_default();
     for ch_id in &ch_ids {
         a.live.evict_channel(ch_id).await;
     }
@@ -1684,7 +1692,10 @@ async fn prometheus_metrics(
             .filter(|id| state.status(id) == "online")
             .count() as u64
     };
-    let live_sum = a.live.summary(true, &std::collections::HashSet::new()).await;
+    let live_sum = a
+        .live
+        .summary(true, &std::collections::HashSet::new())
+        .await;
     let media_sum = a.media.summary(&a.db).await;
     let storage_sum = a.cloud_record.storage_summary(&a.db).await;
     let cascade_active = a.cascade.active_session_count().await;
@@ -1761,10 +1772,7 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
         .route("/api/v1/public/share/webrtc", post(share::public_offer))
         .route("/api/v1/public/share/stop", post(share::public_stop))
         .route("/api/v1/devices/{id}/sip-logs", get(sip_logs))
-        .route(
-            "/api/v1/roles",
-            get(auth::list_roles).post(auth::save_role),
-        )
+        .route("/api/v1/roles", get(auth::list_roles).post(auth::save_role))
         .route("/api/v1/roles/{name}/delete", post(auth::delete_role))
         .route(
             "/api/v1/users",
@@ -1815,18 +1823,30 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
         )
         .route("/api/v1/channels/{id}/ptz/aux", post(sip::ptz::aux_control))
         .route("/api/v1/channels/{id}/gb2022", get(gb2022::get_config))
-        .route("/api/v1/channels/{id}/gb2022/query", post(gb2022::query_device))
+        .route(
+            "/api/v1/channels/{id}/gb2022/query",
+            post(gb2022::query_device),
+        )
         .route(
             "/api/v1/channels/{id}/gb2022/ptz-precise",
             post(gb2022::ptz_precise),
         )
-        .route("/api/v1/channels/{id}/gb2022/snapshot", post(gb2022::snapshot))
-        .route("/api/v1/channels/{id}/gb2022/encode", post(gb2022::save_encode))
+        .route(
+            "/api/v1/channels/{id}/gb2022/snapshot",
+            post(gb2022::snapshot),
+        )
+        .route(
+            "/api/v1/channels/{id}/gb2022/encode",
+            post(gb2022::save_encode),
+        )
         .route("/api/v1/channels/{id}/gb2022/osd", post(gb2022::save_osd))
         .route("/api/v1/channels/{id}/gb2022/mask", post(gb2022::save_mask))
         .route("/api/v1/channels/{id}/gb2022/flip", post(gb2022::save_flip))
         .route("/api/v1/devices/{id}/gb2022-ops", get(gb2022::get_ops))
-        .route("/api/v1/devices/{id}/gb2022-ops/query", post(gb2022::query_ops))
+        .route(
+            "/api/v1/devices/{id}/gb2022-ops/query",
+            post(gb2022::query_ops),
+        )
         .route(
             "/api/v1/devices/{id}/gb2022-ops/smart-track",
             post(gb2022::smart_track),
@@ -1872,7 +1892,10 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
             "/api/v1/channels/{id}/playback/stop",
             post(record::playback_stop),
         )
-        .route("/api/v1/channels/{id}/downloads", post(record::download_start))
+        .route(
+            "/api/v1/channels/{id}/downloads",
+            post(record::download_start),
+        )
         .route("/api/v1/downloads", get(record::download_list))
         .route(
             "/api/v1/downloads/{id}/cancel",
@@ -1888,10 +1911,7 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
             post(cloud_record::reconcile),
         )
         .route("/api/v1/cloud-records", get(cloud_record::list_records))
-        .route(
-            "/api/v1/cloud-records/storage",
-            get(cloud_record::storage),
-        )
+        .route("/api/v1/cloud-records/storage", get(cloud_record::storage))
         .route(
             "/api/v1/cloud-records/{id}/file",
             get(cloud_record::serve_file),
@@ -1984,7 +2004,10 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
             "/api/v1/media/nodes",
             get(media_pool::list_nodes).post(media_pool::create_node),
         )
-        .route("/api/v1/media/nodes/probe", post(media_pool::probe_all_route))
+        .route(
+            "/api/v1/media/nodes/probe",
+            post(media_pool::probe_all_route),
+        )
         .route(
             "/api/v1/media/nodes/{id}/update",
             post(media_pool::update_node),
@@ -2183,10 +2206,7 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
             get(ai_assistant::get_config).post(ai_assistant::set_config),
         )
         .route("/api/v1/ai/chat", post(ai_assistant::chat))
-        .route(
-            "/api/v1/ai/proposals",
-            get(ai_assistant::list_proposals),
-        )
+        .route("/api/v1/ai/proposals", get(ai_assistant::list_proposals))
         .route(
             "/api/v1/ai/proposals/{id}/confirm",
             post(ai_assistant::confirm_proposal),
@@ -2234,7 +2254,11 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
                     let req_id = h
                         .get("x-request-id")
                         .and_then(|v| v.to_str().ok())
-                        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 64
+                                && s.bytes().all(|b| b.is_ascii_graphic())
+                        })
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("{:016x}", rand::random::<u64>()));
                     let method = req.method().to_string();
@@ -2269,25 +2293,27 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
         .route("/internal/cluster/forward", post(cluster::forward_handler))
         .with_state(a.clone())
         .merge(compat::router(a))
-        .fallback_service(tower_http::services::ServeDir::new("web/dist").not_found_service(
-            axum::routing::get(|uri: axum::http::Uri| async move {
-                let p = uri.path();
-                if p.starts_with("/api/")
-                    || p.starts_with("/hooks/")
-                    || p.starts_with("/internal/")
-                    || p == "/metrics"
-                {
-                    return axum::response::IntoResponse::into_response(Code::NOT_FOUND);
-                }
-                match tokio::fs::read("web/dist/index.html").await {
-                    Ok(bytes) => axum::response::IntoResponse::into_response((
-                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                        bytes,
-                    )),
-                    Err(_) => axum::response::IntoResponse::into_response(Code::NOT_FOUND),
-                }
-            }),
-        ))
+        .fallback_service(
+            tower_http::services::ServeDir::new("web/dist").not_found_service(axum::routing::get(
+                |uri: axum::http::Uri| async move {
+                    let p = uri.path();
+                    if p.starts_with("/api/")
+                        || p.starts_with("/hooks/")
+                        || p.starts_with("/internal/")
+                        || p == "/metrics"
+                    {
+                        return axum::response::IntoResponse::into_response(Code::NOT_FOUND);
+                    }
+                    match tokio::fs::read("web/dist/index.html").await {
+                        Ok(bytes) => axum::response::IntoResponse::into_response((
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            bytes,
+                        )),
+                        Err(_) => axum::response::IntoResponse::into_response(Code::NOT_FOUND),
+                    }
+                },
+            )),
+        )
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -2319,7 +2345,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let out = cli_args
                     .get(2)
                     .map(std::path::PathBuf::from)
-                    .ok_or_else(|| std::io::Error::other("usage: wvp-server --backup <output_path>"))?;
+                    .ok_or_else(|| {
+                        std::io::Error::other("usage: wvp-server --backup <output_path>")
+                    })?;
                 let db_url = std::env::var("WVP_DATABASE_URL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -2342,7 +2370,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let path = cli_args
                     .get(2)
                     .map(std::path::PathBuf::from)
-                    .ok_or_else(|| std::io::Error::other("usage: wvp-server --verify-backup <backup_path>"))?;
+                    .ok_or_else(|| {
+                        std::io::Error::other("usage: wvp-server --verify-backup <backup_path>")
+                    })?;
                 let report = backup::verify_and_drill_restore(&path)
                     .await
                     .map_err(std::io::Error::other)?;
@@ -2420,8 +2450,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(addr_808) = std::env::var("WVP_JT808_LISTEN")
         && !addr_808.trim().is_empty()
     {
-        let addr_1078 = std::env::var("WVP_JT1078_LISTEN")
-            .unwrap_or_else(|_| "127.0.0.1:10780".into());
+        let addr_1078 =
+            std::env::var("WVP_JT1078_LISTEN").unwrap_or_else(|_| "127.0.0.1:10780".into());
         if let Err(e) = app
             .jt808
             .start_listeners(&app, addr_808.trim(), addr_1078.trim())

@@ -139,11 +139,7 @@ pub struct IsupCmsServer {
 }
 
 impl IsupCmsServer {
-    pub async fn start_tcp(
-        &self,
-        listen: &str,
-        ehome_key: String,
-    ) -> Result<SocketAddr, String> {
+    pub async fn start_tcp(&self, listen: &str, ehome_key: String) -> Result<SocketAddr, String> {
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|e| format!("isup bind {listen} failed: {e}"))?;
@@ -325,7 +321,8 @@ impl IsupCmsServer {
                             .to_owned();
                         let provided_key = frame.payload["ehome_key"].as_str().unwrap_or("");
                         if dev_code.is_empty()
-                            || (!ehome_key.is_empty() && !constant_time_eq(&ehome_key, provided_key))
+                            || (!ehome_key.is_empty()
+                                && !constant_time_eq(&ehome_key, provided_key))
                         {
                             let _ = out_tx.send(IsupFrame {
                                 version: frame.version,
@@ -335,7 +332,10 @@ impl IsupCmsServer {
                             });
                             continue;
                         }
-                        let model = frame.payload["model"].as_str().unwrap_or("ISUP-IPC").to_owned();
+                        let model = frame.payload["model"]
+                            .as_str()
+                            .unwrap_or("ISUP-IPC")
+                            .to_owned();
                         let channels: Vec<VendorChannelMeta> = frame
                             .payload
                             .get("channels")

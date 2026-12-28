@@ -254,10 +254,7 @@ fn validate_rtp_ps_packet(buf: &[u8], expected_ssrc: u32) -> bool {
     let version = buf[0] >> 6;
     let pt = buf[1] & 0x7f;
     let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    version == 2
-        && pt == 96
-        && ssrc == expected_ssrc
-        && &buf[12..16] == b"\x00\x00\x01\xBA"
+    version == 2 && pt == 96 && ssrc == expected_ssrc && &buf[12..16] == b"\x00\x00\x01\xBA"
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -415,9 +412,20 @@ fn build_simple_response(req: &str, status: &str, extra_headers: &str, body: &st
     out
 }
 
-fn sign_digest(challenge_hdr: &str, dev_id: &str, password: &str, uri: &str) -> Result<String, String> {
+fn sign_digest(
+    challenge_hdr: &str,
+    dev_id: &str,
+    password: &str,
+    uri: &str,
+) -> Result<String, String> {
     let mut prompt = digest_auth::parse(challenge_hdr).map_err(|e| format!("parse digest: {e}"))?;
-    let mut ctx = AuthContext::new_with_method(dev_id, password, uri, None::<&[u8]>, HttpMethod::from("REGISTER"));
+    let mut ctx = AuthContext::new_with_method(
+        dev_id,
+        password,
+        uri,
+        None::<&[u8]>,
+        HttpMethod::from("REGISTER"),
+    );
     ctx.set_custom_cnonce("stresscnonce01");
     let ans = prompt
         .respond(&ctx)
@@ -482,13 +490,7 @@ struct LoopbackRegistrarState {
 }
 
 impl LoopbackRegistrarState {
-    async fn handle_sip(
-        &self,
-        raw: &str,
-        peer: SocketAddr,
-        realm: &str,
-        password: &str,
-    ) -> String {
+    async fn handle_sip(&self, raw: &str, peer: SocketAddr, realm: &str, password: &str) -> String {
         let first = raw.lines().next().unwrap_or("");
         let method = first.split_whitespace().next().unwrap_or("");
         let from_user = sip_header(raw, "From")
@@ -537,10 +539,7 @@ impl LoopbackRegistrarState {
                 build_simple_response(raw, "401 Unauthorized", &www, "")
             }
             "MESSAGE" => {
-                let body = raw
-                    .split_once("\r\n\r\n")
-                    .map(|(_, b)| b)
-                    .unwrap_or("");
+                let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                 let cmd = extract_xml_tag(body, "CmdType").unwrap_or("");
                 if cmd.eq_ignore_ascii_case("Keepalive") {
                     if self.registered.lock().await.contains_key(&from_user) {
@@ -860,11 +859,19 @@ impl DeviceClient {
         if sip_status_code(&rep) == Some(200) {
             Ok(())
         } else {
-            Err(format!("keepalive rejected: {}", rep.lines().next().unwrap_or("")))
+            Err(format!(
+                "keepalive rejected: {}",
+                rep.lines().next().unwrap_or("")
+            ))
         }
     }
 
-    async fn report_catalog(&self, platform_id: &str, realm: &str, sn: u32) -> Result<usize, String> {
+    async fn report_catalog(
+        &self,
+        platform_id: &str,
+        realm: &str,
+        sn: u32,
+    ) -> Result<usize, String> {
         let total = self.channels.len();
         let mut sent = 0usize;
         for chunk in self.channels.chunks(10) {
@@ -880,7 +887,10 @@ impl DeviceClient {
             );
             let rep = self.exchange(&req).await?;
             if sip_status_code(&rep) != Some(200) {
-                return Err(format!("catalog rejected: {}", rep.lines().next().unwrap_or("")));
+                return Err(format!(
+                    "catalog rejected: {}",
+                    rep.lines().next().unwrap_or("")
+                ));
             }
             sent += chunk.len();
         }
@@ -1216,9 +1226,10 @@ async fn run_loopback_stress(cfg: StressConfig) -> Result<StressReport, String> 
         let interval = Duration::from_secs(cfg.keepalive_interval_secs.max(1));
         let mut round = 2u32;
         while soak_start.elapsed() < Duration::from_secs(cfg.soak_secs) {
-            tokio::time::sleep(interval.min(
-                Duration::from_secs(cfg.soak_secs).saturating_sub(soak_start.elapsed()),
-            ))
+            tokio::time::sleep(
+                interval
+                    .min(Duration::from_secs(cfg.soak_secs).saturating_sub(soak_start.elapsed())),
+            )
             .await;
             let list = clients.lock().await.clone();
             for c in &list {
@@ -1328,7 +1339,10 @@ async fn run_loopback_stress(cfg: StressConfig) -> Result<StressReport, String> 
 /// Live-target mode: drives real simulated GB/T 28181 devices over UDP/TCP directly
 /// against a running `wvp-server` SIP registrar (and optional HTTP API for concurrent
 /// live-session first-frame latency & leak verification).
-async fn run_live_target_stress(cfg: StressConfig, target: SocketAddr) -> Result<StressReport, String> {
+async fn run_live_target_stress(
+    cfg: StressConfig,
+    target: SocketAddr,
+) -> Result<StressReport, String> {
     let start = Instant::now();
     let sem = Arc::new(Semaphore::new(cfg.concurrency.clamp(1, 256)));
     let reg_ok = Arc::new(AtomicUsize::new(0));
@@ -1383,7 +1397,10 @@ async fn run_live_target_stress(cfg: StressConfig, target: SocketAddr) -> Result
                 failed.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            reg_lats.lock().await.push(t0.elapsed().as_secs_f64() * 1000.0);
+            reg_lats
+                .lock()
+                .await
+                .push(t0.elapsed().as_secs_f64() * 1000.0);
             reg_ok.fetch_add(1, Ordering::Relaxed);
 
             ka_sent.fetch_add(1, Ordering::Relaxed);
@@ -1582,7 +1599,10 @@ async fn run_live_target_stress(cfg: StressConfig, target: SocketAddr) -> Result
                 }
                 if ready {
                     live_ok.fetch_add(1, Ordering::Relaxed);
-                    live_lats.lock().await.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    live_lats
+                        .lock()
+                        .await
+                        .push(t0.elapsed().as_secs_f64() * 1000.0);
                 } else {
                     failed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1637,7 +1657,12 @@ async fn run_live_target_stress(cfg: StressConfig, target: SocketAddr) -> Result
     let lok = live_ok.load(Ordering::Relaxed);
     let fl = failed.load(Ordering::Relaxed);
     let first_frame_p95 = round2(percentile(&live_sorted, 0.95));
-    let denom = cfg.devices + if cfg.api_base.is_some() { cfg.live_streams } else { 0 };
+    let denom = cfg.devices
+        + if cfg.api_base.is_some() {
+            cfg.live_streams
+        } else {
+            0
+        };
     let success_rate = if denom == 0 {
         100.0
     } else {
@@ -1750,7 +1775,11 @@ mod tests {
         assert_eq!(report.devices_registered, 20);
         assert_eq!(report.channels_reported, 100);
         assert_eq!(report.live_streams_ok, 10);
-        assert!(report.keepalive_ok >= 20, "keepalive_ok={}", report.keepalive_ok);
+        assert!(
+            report.keepalive_ok >= 20,
+            "keepalive_ok={}",
+            report.keepalive_ok
+        );
         assert!(report.rtp_packets_sent >= 10);
         assert!(report.rtp_packets_received >= 10);
         assert!(report.rtp_ssrc_matched >= 10);
@@ -1780,7 +1809,10 @@ mod tests {
         assert_eq!(pkt[1] & 0x7f, 96); // PT=96 (GB28181 PS)
         assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 7);
         assert_eq!(u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]), 90000);
-        assert_eq!(u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]), 0x01020304);
+        assert_eq!(
+            u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]),
+            0x01020304
+        );
         assert_eq!(&pkt[12..16], &[0x00, 0x00, 0x01, 0xBA]); // MPEG-PS pack header
 
         let sdp = "v=0\r\no=34020000002000000001 0 0 IN IP4 10.0.0.5\r\ns=Play\r\nc=IN IP4 10.0.0.5\r\nt=0 0\r\nm=video 30120 RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny=0200000123\r\n";

@@ -8,7 +8,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     collections::HashMap,
     path::{Path as FsPath, PathBuf},
@@ -17,6 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
+use wvp_storage::DbPool;
 
 const DEFAULT_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default soft watermark
 
@@ -243,11 +243,7 @@ impl CloudRecordPool {
     }
 
     #[cfg(test)]
-    pub async fn configure_for_test(
-        &self,
-        record_root: PathBuf,
-        watermark_bytes: u64,
-    ) {
+    pub async fn configure_for_test(&self, record_root: PathBuf, watermark_bytes: u64) {
         let mut inner = self.0.lock().await;
         inner.record_root = record_root;
         inner.watermark_bytes = watermark_bytes;
@@ -458,9 +454,13 @@ impl CloudRecordPool {
                 continue;
             }
             // A restarted camera may reuse its previous stream ID.
-            let reused = self.0.lock().await.active.values().any(|a| {
-                a.stream == stream && a.media.node_id() == node
-            });
+            let reused = self
+                .0
+                .lock()
+                .await
+                .active
+                .values()
+                .any(|a| a.stream == stream && a.media.node_id() == node);
             if !reused {
                 let media = if node.is_empty() {
                     Media::load().await
@@ -479,12 +479,14 @@ impl CloudRecordPool {
                     continue;
                 }
             }
-            wvp_storage::db::query("DELETE FROM pending_record_stops WHERE node_id=? AND stream_id=?")
-                .bind(node)
-                .bind(stream)
-                .execute(&app.db)
-                .await
-                .map_err(internal)?;
+            wvp_storage::db::query(
+                "DELETE FROM pending_record_stops WHERE node_id=? AND stream_id=?",
+            )
+            .bind(node)
+            .bind(stream)
+            .execute(&app.db)
+            .await
+            .map_err(internal)?;
         }
         Ok(failed)
     }
@@ -574,7 +576,11 @@ impl CloudRecordPool {
         // Tiered non-blocking cleanup: (1) per-channel retention_days, (2) per-channel max_bytes, (3) global high watermark.
         let (root, watermark, zlm_prefix) = {
             let inner = self.0.lock().await;
-            (inner.record_root.clone(), inner.watermark_bytes, inner.zlm_prefix.clone())
+            (
+                inner.record_root.clone(),
+                inner.watermark_bytes,
+                inner.zlm_prefix.clone(),
+            )
         };
         let mut to_delete: Vec<(String, String)> = Vec::new();
 
@@ -700,8 +706,7 @@ impl CloudRecordPool {
 
 pub async fn list_plans(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (all_ch, allowed) =
-        auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
     let rows = wvp_storage::db::query(
         "SELECT p.channel_id,c.name AS channel_name,p.enabled,p.profile,p.window_start,p.window_end,p.retention_days,p.max_bytes,p.recording,p.updated FROM record_plans p LEFT JOIN channels c ON c.channel_id=p.channel_id ORDER BY p.channel_id",
     )
@@ -835,19 +840,17 @@ pub async fn list_records(
     Query(q): Query<RecordFilter>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
-    let (all_ch, allowed) =
-        auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
+    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
     if let Some(ref ch) = q.channel_id
         && !(all_ch || allowed.contains(ch))
     {
         return Err(Code::FORBIDDEN);
     }
     let paginated = q.page.is_some() || q.page_size.is_some();
-    let kw = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let kw =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
     let sql = if paginated {
         "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC"
     } else {
@@ -866,7 +869,9 @@ pub async fn list_records(
         if !(all_ch || allowed.contains(&ch)) {
             continue;
         }
-        let ch_name = r.get::<Option<String>, _>("channel_name").unwrap_or_default();
+        let ch_name = r
+            .get::<Option<String>, _>("channel_name")
+            .unwrap_or_default();
         let file_name: String = r.get("file_name");
         let stream_id: String = r.get("stream_id");
         if !kw.is_empty()

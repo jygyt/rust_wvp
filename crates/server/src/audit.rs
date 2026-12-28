@@ -41,22 +41,13 @@ pub async fn list(
     Query(q): Query<Filter>,
 ) -> Result<Json<Value>, Code> {
     auth::authorize(&a, &h, "user:manage", "*").await?;
-    let actor = q
-        .actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let action = q
-        .action
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let kw_pat = q
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(escape_like_bang);
+    let actor = q.actor.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let action = q.action.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let kw_pat =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(escape_like_bang);
 
     let paginated = q.page.is_some() || q.page_size.is_some();
     if paginated {

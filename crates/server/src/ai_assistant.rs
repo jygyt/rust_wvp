@@ -80,7 +80,10 @@ pub fn scrub_secrets(input: &str) -> String {
             if val_start >= s.len() {
                 break;
             }
-            let quote = s[val_start..].chars().next().filter(|c| *c == '"' || *c == '\'');
+            let quote = s[val_start..]
+                .chars()
+                .next()
+                .filter(|c| *c == '"' || *c == '\'');
             if let Some(q) = quote {
                 val_start += q.len_utf8();
                 if s[val_start..].starts_with("[REDACTED]") {
@@ -212,7 +215,8 @@ pub async fn set_config(
         return Err(Code::BAD_REQUEST);
     }
     let base_url = p.base_url.trim().trim_end_matches('/');
-    if !base_url.is_empty() && !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+    if !base_url.is_empty() && !base_url.starts_with("http://") && !base_url.starts_with("https://")
+    {
         return Err(Code::BAD_REQUEST);
     }
     let existing = load_settings(&a.db).await;
@@ -317,14 +321,15 @@ async fn plan_with_llm(
     ctx: &ChatContext,
 ) -> Result<(String, Vec<PlannedTool>), String> {
     let scrubbed = scrub_secrets(user_msg);
-    let ctx_note = if !ctx.device_id.is_empty() || !ctx.channel_id.is_empty() || !ctx.active_tab.is_empty() {
-        format!(
-            "当前界面上下文：tab={}, device_id={}, channel_id={}",
-            ctx.active_tab, ctx.device_id, ctx.channel_id
-        )
-    } else {
-        String::new()
-    };
+    let ctx_note =
+        if !ctx.device_id.is_empty() || !ctx.channel_id.is_empty() || !ctx.active_tab.is_empty() {
+            format!(
+                "当前界面上下文：tab={}, device_id={}, channel_id={}",
+                ctx.active_tab, ctx.device_id, ctx.channel_id
+            )
+        } else {
+            String::new()
+        };
     if cfg.provider == "openai_compat" && !cfg.base_url.is_empty() {
         let model = if cfg.model.is_empty() {
             "gpt-4o-mini"
@@ -434,7 +439,8 @@ async fn plan_with_llm(
     let m = scrubbed.to_ascii_lowercase();
     let mut tools = Vec::new();
     let mut text = String::from("已按本地值守规则为您检索：");
-    if m.contains("诊断") || m.contains("排查") || m.contains("故障") || m.contains("diagnose") {
+    if m.contains("诊断") || m.contains("排查") || m.contains("故障") || m.contains("diagnose")
+    {
         tools.push(PlannedTool {
             name: "diagnose_device".into(),
             args: json!({"device_id": ctx.device_id}),
@@ -467,10 +473,26 @@ async fn plan_with_llm(
 
 fn control_policy(tool: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match tool {
-        "start_live" => Some(("live:play", "发起实时预览", "将申请观看租约并占用媒体节点带宽与设备推流路数。")),
-        "ptz_move" => Some(("ptz:control", "移动云台", "将向摄像机下发云台转向控制指令（350ms 后自动停转）。")),
-        "ptz_preset_goto" => Some(("ptz:control", "调用云台预置位", "将把摄像机转动到指定预置位角度。")),
-        "stop_session" => Some(("live:play", "断开活跃会话", "将立即踢断该通道当前所有活跃观看连接并释放流资源。")),
+        "start_live" => Some((
+            "live:play",
+            "发起实时预览",
+            "将申请观看租约并占用媒体节点带宽与设备推流路数。",
+        )),
+        "ptz_move" => Some((
+            "ptz:control",
+            "移动云台",
+            "将向摄像机下发云台转向控制指令（350ms 后自动停转）。",
+        )),
+        "ptz_preset_goto" => Some((
+            "ptz:control",
+            "调用云台预置位",
+            "将把摄像机转动到指定预置位角度。",
+        )),
+        "stop_session" => Some((
+            "live:play",
+            "断开活跃会话",
+            "将立即踢断该通道当前所有活跃观看连接并释放流资源。",
+        )),
         _ => None,
     }
 }
@@ -524,13 +546,14 @@ pub async fn chat(
                 return Err(Code::FORBIDDEN);
             }
             let pid = format!("aip-{:016x}", rand::random::<u64>());
-            let ch_name: String = wvp_storage::db::query_scalar("SELECT name FROM channels WHERE channel_id=?")
-                .bind(ch_id)
-                .fetch_optional(&a.db)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| ch_id.to_owned());
+            let ch_name: String =
+                wvp_storage::db::query_scalar("SELECT name FROM channels WHERE channel_id=?")
+                    .bind(ch_id)
+                    .fetch_optional(&a.db)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| ch_id.to_owned());
             let summary = format!("{title}：{ch_name}");
             let params_json = serde_json::to_string(&t.args).unwrap_or_else(|_| "{}".into());
             wvp_storage::db::query(
@@ -608,12 +631,17 @@ pub async fn chat(
                         "status": st.status(&did),
                     }));
                 }
-                tool_results.push(json!({"tool": "query_devices", "items": devs, "jump": "devices"}));
+                tool_results
+                    .push(json!({"tool": "query_devices", "items": devs, "jump": "devices"}));
             }
             "query_channels" => {
                 let (all_ch, allowed) =
                     auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-                let kw = t.args["keyword"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                let kw = t.args["keyword"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 let rows = wvp_storage::db::query(
                     "SELECT channel_id,device_id,code,name,status,source_type FROM channels ORDER BY device_id,code LIMIT 100",
                 )
@@ -667,13 +695,15 @@ pub async fn chat(
                         "status": r.get::<String, _>("status"),
                     }));
                 }
-                tool_results.push(json!({"tool": "query_alarms", "items": alarms, "jump": "alarms"}));
+                tool_results
+                    .push(json!({"tool": "query_alarms", "items": alarms, "jump": "alarms"}));
             }
             "query_records" => {
                 let ch_arg = t.args["channel_id"].as_str().unwrap_or("").trim();
                 if !ch_arg.is_empty() && auth::authorize(&a, &h, "live:play", ch_arg).await.is_err()
                 {
-                    audit::record(&a.db, &user, "ai.tool.denied", ch_arg, "tool=query_records").await;
+                    audit::record(&a.db, &user, "ai.tool.denied", ch_arg, "tool=query_records")
+                        .await;
                     return Err(Code::FORBIDDEN);
                 }
                 let (all_ch, allowed) =
@@ -704,7 +734,8 @@ pub async fn chat(
                         "archive_status": r.get::<String, _>("archive_status"),
                     }));
                 }
-                tool_results.push(json!({"tool": "query_records", "items": recs, "jump": "records"}));
+                tool_results
+                    .push(json!({"tool": "query_records", "items": recs, "jump": "records"}));
             }
             "diagnose_device" => {
                 let mut target_id = t.args["device_id"]
@@ -741,7 +772,10 @@ pub async fn chat(
                     }));
                     continue;
                 }
-                if auth::authorize(&a, &h, "device:list", &target_id).await.is_err() {
+                if auth::authorize(&a, &h, "device:list", &target_id)
+                    .await
+                    .is_err()
+                {
                     audit::record(
                         &a.db,
                         &user,
@@ -776,12 +810,13 @@ pub async fn chat(
                         st.traces(&target_id).len(),
                     )
                 };
-                let ch_total: i64 =
-                    wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
-                        .bind(&target_id)
-                        .fetch_one(&a.db)
-                        .await
-                        .unwrap_or(0);
+                let ch_total: i64 = wvp_storage::db::query_scalar(
+                    "SELECT COUNT(*) FROM channels WHERE device_id=?",
+                )
+                .bind(&target_id)
+                .fetch_one(&a.db)
+                .await
+                .unwrap_or(0);
                 let ch_on: i64 = wvp_storage::db::query_scalar(
                     "SELECT COUNT(*) FROM channels WHERE device_id=? AND status='ON'",
                 )
@@ -803,7 +838,10 @@ pub async fn chat(
                     ));
                 }
                 if gb35114 {
-                    findings.push("已开启 GB 35114 国密双向鉴权，请确认设备已烧录有效 SM2 证书且时钟未偏移。".into());
+                    findings.push(
+                        "已开启 GB 35114 国密双向鉴权，请确认设备已烧录有效 SM2 证书且时钟未偏移。"
+                            .into(),
+                    );
                 }
                 if matches!(sync.as_str(), "partial" | "failed") {
                     findings.push(format!(
@@ -814,7 +852,9 @@ pub async fn chat(
                     findings.push(format!("通道在线率 {ch_on}/{ch_total}，存在离线子通道。"));
                 }
                 if pending_alarms > 0 {
-                    findings.push(format!("存在 {pending_alarms} 条未确认告警，建议前往告警中心核查。"));
+                    findings.push(format!(
+                        "存在 {pending_alarms} 条未确认告警，建议前往告警中心核查。"
+                    ));
                 }
                 if findings.is_empty() {
                     findings.push(format!(
@@ -933,7 +973,14 @@ pub async fn confirm_proposal(
     };
     // Re-check same-role RBAC at confirmation time
     if auth::authorize(&a, &h, req_action, &ch_id).await.is_err() {
-        audit::record(&a.db, &caller, "ai.tool.denied", &ch_id, &format!("confirm {id}")).await;
+        audit::record(
+            &a.db,
+            &caller,
+            "ai.tool.denied",
+            &ch_id,
+            &format!("confirm {id}"),
+        )
+        .await;
         return Err(Code::FORBIDDEN);
     }
     let params: Value = serde_json::from_str(&params_json).unwrap_or_else(|_| json!({}));
@@ -961,15 +1008,13 @@ pub async fn confirm_proposal(
             .ok()
             .flatten();
             match dev_info {
-                Some((did, code, st)) if st == "gb28181" => {
-                    match wvp_sip::ptz::encode(&dir, 128) {
-                        Some(encoded) => crate::sip::ptz::pulse(&a.presence, &did, &code, &encoded)
-                            .await
-                            .map(|()| json!({"moved": dir, "channel_id": ch_id, "via": "gb28181"}))
-                            .map_err(|c| format!("device offline or ptz rejected ({})", c.as_u16())),
-                        None => Err(format!("unsupported ptz direction: {dir}")),
-                    }
-                }
+                Some((did, code, st)) if st == "gb28181" => match wvp_sip::ptz::encode(&dir, 128) {
+                    Some(encoded) => crate::sip::ptz::pulse(&a.presence, &did, &code, &encoded)
+                        .await
+                        .map(|()| json!({"moved": dir, "channel_id": ch_id, "via": "gb28181"}))
+                        .map_err(|c| format!("device offline or ptz rejected ({})", c.as_u16())),
+                    None => Err(format!("unsupported ptz direction: {dir}")),
+                },
                 Some((_, _, st)) if st == "onvif" => crate::onvif_gw::ai_ptz_move(&a, &ch_id, &dir)
                     .await
                     .map(|()| json!({"moved": dir, "channel_id": ch_id, "via": "onvif"})),
@@ -1053,12 +1098,13 @@ pub async fn reject_proposal(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Code> {
-    let row: Option<(String, String, String)> =
-        wvp_storage::db::query_as("SELECT username,target_channel_id,status FROM ai_proposals WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?;
+    let row: Option<(String, String, String)> = wvp_storage::db::query_as(
+        "SELECT username,target_channel_id,status FROM ai_proposals WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
     let Some((owner, ch_id, status)) = row else {
         return Err(Code::NOT_FOUND);
     };
@@ -1069,12 +1115,21 @@ pub async fn reject_proposal(
     if status != "pending" {
         return Err(Code::CONFLICT);
     }
-    wvp_storage::db::query("UPDATE ai_proposals SET status='rejected',decided_at=CURRENT_TIMESTAMP WHERE id=?")
-        .bind(&id)
-        .execute(&a.db)
-        .await
-        .map_err(internal)?;
-    audit::record(&a.db, &caller, "ai.proposal.reject", &ch_id, &format!("id={id}")).await;
+    wvp_storage::db::query(
+        "UPDATE ai_proposals SET status='rejected',decided_at=CURRENT_TIMESTAMP WHERE id=?",
+    )
+    .bind(&id)
+    .execute(&a.db)
+    .await
+    .map_err(internal)?;
+    audit::record(
+        &a.db,
+        &caller,
+        "ai.proposal.reject",
+        &ch_id,
+        &format!("id={id}"),
+    )
+    .await;
     Ok(Json(json!({"id": id, "status": "rejected"})))
 }
 

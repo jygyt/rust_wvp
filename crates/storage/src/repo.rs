@@ -63,7 +63,8 @@ pub fn parse_storage_config(
     }
 
     let raw_session = session_env.map(str::trim).unwrap_or("database");
-    if (raw_session.eq_ignore_ascii_case("postgres") || raw_session.eq_ignore_ascii_case("postgresql"))
+    if (raw_session.eq_ignore_ascii_case("postgres")
+        || raw_session.eq_ignore_ascii_case("postgresql"))
         && !database_url.starts_with("postgres://")
         && !database_url.starts_with("postgresql://")
     {
@@ -77,8 +78,7 @@ pub fn parse_storage_config(
         || raw_session.eq_ignore_ascii_case("postgresql")
     {
         SessionBackend::Database
-    } else if raw_session.eq_ignore_ascii_case("memory")
-        || raw_session.eq_ignore_ascii_case("mem")
+    } else if raw_session.eq_ignore_ascii_case("memory") || raw_session.eq_ignore_ascii_case("mem")
     {
         SessionBackend::Memory
     } else if raw_session.eq_ignore_ascii_case("redis") {
@@ -208,13 +208,11 @@ impl Repository for SqliteRepo {
     }
 
     async fn get_device(&self, id: &str) -> Result<Option<DeviceRecord>, String> {
-        let row = sqlx::query(
-            "SELECT id,name,source_type,network_zone FROM devices WHERE id=?",
-        )
-        .bind(id)
-        .fetch_optional(&self.0)
-        .await
-        .map_err(|e| e.to_string())?;
+        let row = sqlx::query("SELECT id,name,source_type,network_zone FROM devices WHERE id=?")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(row.map(|r| DeviceRecord {
             id: r.get("id"),
             name: r.get("name"),
@@ -291,7 +289,11 @@ impl Repository for SqliteRepo {
         target: &str,
         detail: &str,
     ) -> Result<(), String> {
-        let clean: String = detail.chars().filter(|c| !c.is_control()).take(240).collect();
+        let clean: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
         sqlx::query("INSERT INTO audit_logs(actor,action,target,detail) VALUES(?,?,?,?)")
             .bind(actor)
             .bind(action)
@@ -344,13 +346,11 @@ impl Repository for PgRepo {
     }
 
     async fn get_device(&self, id: &str) -> Result<Option<DeviceRecord>, String> {
-        let row = sqlx::query(
-            "SELECT id,name,source_type,network_zone FROM devices WHERE id=$1",
-        )
-        .bind(id)
-        .fetch_optional(&self.0)
-        .await
-        .map_err(|e| e.to_string())?;
+        let row = sqlx::query("SELECT id,name,source_type,network_zone FROM devices WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(row.map(|r| DeviceRecord {
             id: r.get("id"),
             name: r.get("name"),
@@ -427,7 +427,11 @@ impl Repository for PgRepo {
         target: &str,
         detail: &str,
     ) -> Result<(), String> {
-        let clean: String = detail.chars().filter(|c| !c.is_control()).take(240).collect();
+        let clean: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
         sqlx::query("INSERT INTO audit_logs(actor,action,target,detail) VALUES($1,$2,$3,$4)")
             .bind(actor)
             .bind(action)

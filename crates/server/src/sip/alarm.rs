@@ -111,7 +111,9 @@ impl Registrar {
                         channel_code: target_code,
                         longitude: lng,
                         latitude: lat,
-                        speed: text(root, "Speed").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                        speed: text(root, "Speed")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0.0),
                         direction: text(root, "Direction")
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(0.0),

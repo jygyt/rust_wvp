@@ -173,13 +173,20 @@ impl VendorPool {
                 Err(e) => stopped_health(vendor, lib_path, "error", &e),
             }
         } else {
-            stopped_health(vendor, lib_path, "worker_binary_missing", "wvp-vendor-worker not found")
+            stopped_health(
+                vendor,
+                lib_path,
+                "worker_binary_missing",
+                "wvp-vendor-worker not found",
+            )
         };
 
-        let old = self.0.lock().await.runtimes.insert(
-            gw_id.to_owned(),
-            RuntimeEntry { supervisor, isup },
-        );
+        let old = self
+            .0
+            .lock()
+            .await
+            .runtimes
+            .insert(gw_id.to_owned(), RuntimeEntry { supervisor, isup });
         if let Some(entry) = old {
             if let Some(sup) = entry.supervisor {
                 sup.shutdown().await;
@@ -870,15 +877,9 @@ pub async fn list_devices(
     axum::extract::Query(pq): axum::extract::Query<VendorListQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (rows, total, counts, mut channels_by_dev) = crate::listing::vendor_devices(
-        &a.db,
-        &user,
-        &pq.q,
-        &pq.status,
-        pq.page,
-        pq.page_size,
-    )
-    .await?;
+    let (rows, total, counts, mut channels_by_dev) =
+        crate::listing::vendor_devices(&a.db, &user, &pq.q, &pq.status, pq.page, pq.page_size)
+            .await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let vid: String = r.get("id");

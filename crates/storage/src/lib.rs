@@ -16,8 +16,8 @@ pub use repo::{
 };
 
 use sa_token_adapter::storage::*;
-use sqlx::{Row, SqlitePool};
 use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
 use std::time::Duration;
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -88,21 +88,53 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("channels", "ptz_type", "INTEGER NOT NULL DEFAULT 0"),
         ("channels", "resolution", "TEXT NOT NULL DEFAULT ''"),
         ("channels", "ext_2022_json", "TEXT NOT NULL DEFAULT '{}'"),
-        ("active_dialogs", "session_kind", "TEXT NOT NULL DEFAULT 'live'"),
+        (
+            "active_dialogs",
+            "session_kind",
+            "TEXT NOT NULL DEFAULT 'live'",
+        ),
         ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-        ("active_dialogs", "lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "active_dialogs",
+            "lease_epoch",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
         ("active_dialogs", "stream_gen", "INTEGER NOT NULL DEFAULT 0"),
         ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
-        ("cloud_records", "archive_status", "TEXT NOT NULL DEFAULT 'local'"),
+        (
+            "cloud_records",
+            "archive_status",
+            "TEXT NOT NULL DEFAULT 'local'",
+        ),
         ("media_nodes", "maintenance", "INTEGER NOT NULL DEFAULT 0"),
-        ("media_nodes", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
-        ("media_nodes", "fail_threshold", "INTEGER NOT NULL DEFAULT 3"),
-        ("stream_proxies", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        (
+            "media_nodes",
+            "consecutive_failures",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "media_nodes",
+            "fail_threshold",
+            "INTEGER NOT NULL DEFAULT 3",
+        ),
+        (
+            "stream_proxies",
+            "network_zone",
+            "TEXT NOT NULL DEFAULT 'lan'",
+        ),
         ("stream_proxies", "retry_at", "INTEGER NOT NULL DEFAULT 0"),
         ("stream_proxies", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-        ("push_streams", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        (
+            "push_streams",
+            "network_zone",
+            "TEXT NOT NULL DEFAULT 'lan'",
+        ),
         ("push_streams", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-        ("onvif_devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        (
+            "onvif_devices",
+            "network_zone",
+            "TEXT NOT NULL DEFAULT 'lan'",
+        ),
     ] {
         ensure_column(db, table, col, def).await?;
     }
@@ -402,9 +434,17 @@ mod tests {
         assert_eq!(fk, 1);
         assert_eq!(timeout, 5000);
         let store = Store(pool.clone());
-        store.set("k1", "v1", Some(Duration::from_secs(60))).await.unwrap();
+        store
+            .set("k1", "v1", Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
         assert_eq!(store.get("k1").await.unwrap().as_deref(), Some("v1"));
-        assert!(store.compare_and_swap("k1", Some("v1"), "v2", None).await.unwrap());
+        assert!(
+            store
+                .compare_and_swap("k1", Some("v1"), "v2", None)
+                .await
+                .unwrap()
+        );
         assert_eq!(store.get("k1").await.unwrap().as_deref(), Some("v2"));
         audit_record(&pool, "admin", "test.act", "t1", "ok\nline").await;
         let rec = audit_recent(&pool, 5).await;
@@ -415,14 +455,23 @@ mod tests {
     #[tokio::test]
     async fn t13_production_guard_rejects_in_memory_storage() {
         // Production + memory session storage MUST be rejected.
-        assert!(parse_storage_config(
-            Some("production"),
-            Some("postgres://user:pw@127.0.0.1:5432/wvp"),
-            Some("memory"),
-        )
-        .is_err());
+        assert!(
+            parse_storage_config(
+                Some("production"),
+                Some("postgres://user:pw@127.0.0.1:5432/wvp"),
+                Some("memory"),
+            )
+            .is_err()
+        );
         // Production + sqlite::memory: MUST be rejected.
-        assert!(parse_storage_config(Some("production"), Some("sqlite::memory:"), Some("database")).is_err());
+        assert!(
+            parse_storage_config(
+                Some("production"),
+                Some("sqlite::memory:"),
+                Some("database")
+            )
+            .is_err()
+        );
         // Production + persistent Postgres + database session storage MUST succeed.
         let cfg = parse_storage_config(
             Some("production"),
@@ -439,7 +488,10 @@ mod tests {
             Some("redis"),
         )
         .unwrap();
-        assert!(matches!(cfg_redis.session_backend, SessionBackend::Redis(_)));
+        assert!(matches!(
+            cfg_redis.session_backend,
+            SessionBackend::Redis(_)
+        ));
         let cfg_sqlite = parse_storage_config(
             Some("production"),
             Some("sqlite://data/wvp.db?mode=rwc"),

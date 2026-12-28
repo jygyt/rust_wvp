@@ -433,15 +433,11 @@ pub async fn start(
                 let media_c = media.clone();
                 let lease_c = lease.clone();
                 tokio::spawn(async move {
-                    if let Ok(Ok(target)) =
-                        tokio::time::timeout(Duration::from_secs(20), rx).await
+                    if let Ok(Ok(target)) = tokio::time::timeout(Duration::from_secs(20), rx).await
                     {
                         let still_same = {
                             let inner = pool.0.lock().await;
-                            inner
-                                .sessions
-                                .get(&ch)
-                                .is_some_and(|s| s.lease == lease_c)
+                            inner.sessions.get(&ch).is_some_and(|s| s.lease == lease_c)
                         };
                         if !still_same {
                             return;
@@ -532,9 +528,14 @@ pub async fn offer(
             return Err(Code::FORBIDDEN);
         }
         let tok = rand_hex();
-        s.talk_tokens.push((tok.clone(), now + Duration::from_secs(30)));
+        s.talk_tokens
+            .push((tok.clone(), now + Duration::from_secs(30)));
         s.expires = now + TALK_TTL;
-        (s.stream.clone(), s.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?, tok)
+        (
+            s.stream.clone(),
+            s.media.clone().ok_or(Code::SERVICE_UNAVAILABLE)?,
+            tok,
+        )
     };
     let (answer, session_id) = media
         .negotiate_push(&stream, &talk_token, p.sdp)

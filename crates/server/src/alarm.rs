@@ -9,7 +9,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wvp_storage::DbPool;
 use std::{
     collections::HashMap,
     f64::consts::PI,
@@ -18,6 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
+use wvp_storage::DbPool;
 
 const A: f64 = 6_378_245.0;
 const EE: f64 = 0.006_693_421_622_965_943;
@@ -27,12 +27,8 @@ fn out_of_china(lng: f64, lat: f64) -> bool {
 }
 
 fn transform_lat(lng: f64, lat: f64) -> f64 {
-    let mut ret = -100.0
-        + 2.0 * lng
-        + 3.0 * lat
-        + 0.2 * lat * lat
-        + 0.1 * lng * lat
-        + 0.2 * lng.abs().sqrt();
+    let mut ret =
+        -100.0 + 2.0 * lng + 3.0 * lat + 0.2 * lat * lat + 0.1 * lng * lat + 0.2 * lng.abs().sqrt();
     ret += (20.0 * (6.0 * lng * PI).sin() + 20.0 * (2.0 * lng * PI).sin()) * 2.0 / 3.0;
     ret += (20.0 * (lat * PI).sin() + 40.0 * (lat / 3.0 * PI).sin()) * 2.0 / 3.0;
     ret += (160.0 * (lat / 12.0 * PI).sin() + 320.0 * (lat * PI / 30.0).sin()) * 2.0 / 3.0;
@@ -40,12 +36,8 @@ fn transform_lat(lng: f64, lat: f64) -> f64 {
 }
 
 fn transform_lng(lng: f64, lat: f64) -> f64 {
-    let mut ret = 300.0
-        + lng
-        + 2.0 * lat
-        + 0.1 * lng * lng
-        + 0.1 * lng * lat
-        + 0.1 * lng.abs().sqrt();
+    let mut ret =
+        300.0 + lng + 2.0 * lat + 0.1 * lng * lng + 0.1 * lng * lat + 0.1 * lng.abs().sqrt();
     ret += (20.0 * (6.0 * lng * PI).sin() + 20.0 * (2.0 * lng * PI).sin()) * 2.0 / 3.0;
     ret += (20.0 * (lng * PI).sin() + 40.0 * (lng / 3.0 * PI).sin()) * 2.0 / 3.0;
     ret += (150.0 * (lng / 12.0 * PI).sin() + 300.0 * (lng / 30.0 * PI).sin()) * 2.0 / 3.0;
@@ -283,11 +275,12 @@ impl AlarmPool {
                 if tokio::fs::create_dir_all(&root).await.is_ok() {
                     let target = root.join(format!("{id}.jpg"));
                     if tokio::fs::write(&target, &bytes).await.is_ok() {
-                        let _ = wvp_storage::db::query("UPDATE alarms SET snapshot_path=? WHERE id=?")
-                            .bind(target.to_string_lossy().into_owned())
-                            .bind(&id)
-                            .execute(db)
-                            .await;
+                        let _ =
+                            wvp_storage::db::query("UPDATE alarms SET snapshot_path=? WHERE id=?")
+                                .bind(target.to_string_lossy().into_owned())
+                                .bind(&id)
+                                .execute(db)
+                                .await;
                     }
                 }
             }
@@ -385,7 +378,11 @@ pub async fn ingest_position(db: &DbPool, ev: PositionEvent) -> bool {
     .is_ok()
 }
 
-pub async fn count_pending(db: &DbPool, visible_all: bool, allowed: &std::collections::HashSet<String>) -> usize {
+pub async fn count_pending(
+    db: &DbPool,
+    visible_all: bool,
+    allowed: &std::collections::HashSet<String>,
+) -> usize {
     let rows: Vec<(String, String)> =
         wvp_storage::db::query_as("SELECT channel_id,device_id FROM alarms WHERE status='pending'")
             .fetch_all(db)
@@ -484,11 +481,10 @@ pub async fn list_alarms(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-    let kw = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let kw =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
 
     // When paginating, fetch all matching device/priority/time rows so status breakdown counts &
     // total pagination count are 100% accurate instead of being truncated at 300.
@@ -528,8 +524,12 @@ pub async fn list_alarms(
                 continue;
             }
         }
-        let dev_name = r.get::<Option<String>, _>("device_name").unwrap_or_default();
-        let ch_name = r.get::<Option<String>, _>("channel_name").unwrap_or_default();
+        let dev_name = r
+            .get::<Option<String>, _>("device_name")
+            .unwrap_or_default();
+        let ch_name = r
+            .get::<Option<String>, _>("channel_name")
+            .unwrap_or_default();
         let ch_code: String = r.get("channel_code");
         let desc: String = r.get("description");
         let alarm_type: String = r.get("alarm_type");
@@ -637,7 +637,11 @@ pub async fn confirm_alarms(
         let Some((dev, ch)) = row else {
             return Err(Code::NOT_FOUND);
         };
-        let scope = if ch.is_empty() { dev.as_str() } else { ch.as_str() };
+        let scope = if ch.is_empty() {
+            dev.as_str()
+        } else {
+            ch.as_str()
+        };
         actor = auth::authorize(&a, &h, "device:add", scope).await?;
     }
     let now = now_epoch();
@@ -675,16 +679,21 @@ pub async fn get_snapshot(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response<Body>, Code> {
-    let row: Option<(String, String, String)> =
-        wvp_storage::db::query_as("SELECT device_id,channel_id,snapshot_path FROM alarms WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&a.db)
-            .await
-            .map_err(internal)?;
+    let row: Option<(String, String, String)> = wvp_storage::db::query_as(
+        "SELECT device_id,channel_id,snapshot_path FROM alarms WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&a.db)
+    .await
+    .map_err(internal)?;
     let Some((dev, ch, snap_path)) = row else {
         return Err(Code::NOT_FOUND);
     };
-    let scope = if ch.is_empty() { dev.as_str() } else { ch.as_str() };
+    let scope = if ch.is_empty() {
+        dev.as_str()
+    } else {
+        ch.as_str()
+    };
     auth::authorize(&a, &h, "device:list", scope).await?;
     if snap_path.is_empty() {
         return Err(Code::NOT_FOUND);

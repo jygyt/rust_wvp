@@ -617,13 +617,12 @@ fn bind_pg<'a>(
 /// - `CURRENT_TIMESTAMP` identifier -> `to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
 pub fn translate_sqlite_to_pg(sql: &str) -> String {
     let trimmed = sql.trim();
-    let (body, append_conflict_nothing) = if trimmed.len() >= 22
-        && trimmed[..22].eq_ignore_ascii_case("INSERT OR IGNORE INTO ")
-    {
-        (format!("INSERT INTO {}", &trimmed[22..]), true)
-    } else {
-        (trimmed.to_owned(), false)
-    };
+    let (body, append_conflict_nothing) =
+        if trimmed.len() >= 22 && trimmed[..22].eq_ignore_ascii_case("INSERT OR IGNORE INTO ") {
+            (format!("INSERT INTO {}", &trimmed[22..]), true)
+        } else {
+            (trimmed.to_owned(), false)
+        };
 
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len() + 48);
@@ -673,8 +672,8 @@ pub fn translate_sqlite_to_pg(sql: &str) -> String {
             && i + 17 <= bytes.len()
             && body[i..i + 17].eq_ignore_ascii_case("CURRENT_TIMESTAMP")
         {
-            let prev_ident = i > 0
-                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let next_ident = i + 17 < bytes.len()
                 && (bytes[i + 17].is_ascii_alphanumeric() || bytes[i + 17] == b'_');
             if !prev_ident && !next_ident {
@@ -764,9 +763,7 @@ impl<'q> DbQuery<'q> {
             }
             DbExecRef::PostgresPool(p) => {
                 let pg_sql = translate_sqlite_to_pg(self.sql);
-                let res = bind_pg(sqlx::query(&pg_sql), &self.args)
-                    .execute(p)
-                    .await?;
+                let res = bind_pg(sqlx::query(&pg_sql), &self.args).execute(p).await?;
                 Ok(DbQueryResult {
                     rows_affected: res.rows_affected(),
                 })
@@ -904,7 +901,10 @@ impl<'q, T: FromDbCell> DbQueryScalar<'q, T> {
         self
     }
 
-    pub async fn fetch_one<'e, 't: 'e, E: IntoDbExec<'e, 't>>(self, exec: E) -> Result<T, sqlx::Error> {
+    pub async fn fetch_one<'e, 't: 'e, E: IntoDbExec<'e, 't>>(
+        self,
+        exec: E,
+    ) -> Result<T, sqlx::Error> {
         let row = self.inner.fetch_one(exec).await?;
         row.try_get_idx(0)
     }
@@ -946,7 +946,10 @@ impl<'q, T: FromDbRow> DbQueryAs<'q, T> {
         self
     }
 
-    pub async fn fetch_one<'e, 't: 'e, E: IntoDbExec<'e, 't>>(self, exec: E) -> Result<T, sqlx::Error> {
+    pub async fn fetch_one<'e, 't: 'e, E: IntoDbExec<'e, 't>>(
+        self,
+        exec: E,
+    ) -> Result<T, sqlx::Error> {
         let row = self.inner.fetch_one(exec).await?;
         T::from_db_row(&row)
     }
@@ -981,11 +984,15 @@ mod tests {
             "SELECT * FROM devices WHERE id=$1 AND name='what?' AND zone=$2"
         );
         assert_eq!(
-            translate_sqlite_to_pg("SELECT * FROM alarms WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR device_id=?2)"),
+            translate_sqlite_to_pg(
+                "SELECT * FROM alarms WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR device_id=?2)"
+            ),
             "SELECT * FROM alarms WHERE ($1 IS NULL OR status=$1) AND ($2 IS NULL OR device_id=$2)"
         );
         assert_eq!(
-            translate_sqlite_to_pg("INSERT OR IGNORE INTO roles(name,description) VALUES(?,'it''s ? ok')"),
+            translate_sqlite_to_pg(
+                "INSERT OR IGNORE INTO roles(name,description) VALUES(?,'it''s ? ok')"
+            ),
             "INSERT INTO roles(name,description) VALUES($1,'it''s ? ok') ON CONFLICT DO NOTHING"
         );
         assert_eq!(
@@ -1036,7 +1043,10 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let url = format!("sqlite://{}?mode=rwc", path.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            path.to_string_lossy().replace('\\', "/")
+        );
         let pool = DbPool::connect(&url).await.unwrap();
         pool.init_schema().await.unwrap();
 
@@ -1061,8 +1071,14 @@ mod tests {
                 .fetch_one(&mut **conn)
                 .await
                 .unwrap();
-            assert_eq!(fk, 1, "foreign_keys must be enabled on every pooled connection");
-            assert_eq!(timeout, 5000, "busy_timeout must be 5000ms on every pooled connection");
+            assert_eq!(
+                fk, 1,
+                "foreign_keys must be enabled on every pooled connection"
+            );
+            assert_eq!(
+                timeout, 5000,
+                "busy_timeout must be 5000ms on every pooled connection"
+            );
             assert_eq!(mode.to_ascii_lowercase(), "wal");
         }
         drop(conns);

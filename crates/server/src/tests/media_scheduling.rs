@@ -142,7 +142,8 @@ async fn consecutive_failures_degrade_before_eviction_and_auto_recover() {
         )
         .await,
     );
-    let (_a, _addr_a, ha) = MockZlm::spawn_and_register(&app, &admin, "node-a", "lan", 4, 100).await;
+    let (_a, _addr_a, ha) =
+        MockZlm::spawn_and_register(&app, &admin, "node-a", "lan", 4, 100).await;
     let (b, _addr_b, hb) = MockZlm::spawn_and_register(&app, &admin, "node-b", "lan", 1, 100).await;
 
     let probe0 = read_json(call(&app, "media/nodes/probe", &admin, Some(json!({}))).await).await;
@@ -176,13 +177,19 @@ async fn consecutive_failures_degrade_before_eviction_and_auto_recover() {
     assert_eq!(p2["degraded"], 1);
     assert_eq!(p2["offline"], 0);
     assert_eq!(p2["evicted_sessions"], 0);
-    assert_eq!(app.live.summary(true, &Default::default()).await["viewers"], 1);
+    assert_eq!(
+        app.live.summary(true, &Default::default()).await["viewers"],
+        1
+    );
 
     // Failure #3 (reaches threshold=3): transitions to offline and evicts orphan sessions!
     let p3 = read_json(call(&app, "media/nodes/probe", &admin, Some(json!({}))).await).await;
     assert_eq!(p3["offline"], 1);
     assert_eq!(p3["evicted_sessions"], 1);
-    assert_eq!(app.live.summary(true, &Default::default()).await["viewers"], 0);
+    assert_eq!(
+        app.live.summary(true, &Default::default()).await["viewers"],
+        0
+    );
 
     // Bring node-b back up -> next probe auto-recovers to online and resets consecutive_failures.
     b.down.store(false, Ordering::SeqCst);
@@ -215,8 +222,10 @@ async fn maintenance_mode_drains_without_evicting_and_blocks_new_streams() {
         )
         .await,
     );
-    let (_a, _addr_a, ha) = MockZlm::spawn_and_register(&app, &admin, "node-a", "lan", 40, 100).await;
-    let (_b, _addr_b, hb) = MockZlm::spawn_and_register(&app, &admin, "node-b", "lan", 0, 100).await;
+    let (_a, _addr_a, ha) =
+        MockZlm::spawn_and_register(&app, &admin, "node-a", "lan", 40, 100).await;
+    let (_b, _addr_b, hb) =
+        MockZlm::spawn_and_register(&app, &admin, "node-b", "lan", 0, 100).await;
     let _ = call(&app, "media/nodes/probe", &admin, Some(json!({}))).await;
 
     let media_b = app.media.media_by_id(&app.db, "node-b").await.unwrap();
@@ -235,7 +244,10 @@ async fn maintenance_mode_drains_without_evicting_and_blocks_new_streams() {
     assert_eq!(res.status(), Code::OK);
 
     // Existing live session stays intact!
-    assert_eq!(app.live.summary(true, &Default::default()).await["viewers"], 1);
+    assert_eq!(
+        app.live.summary(true, &Default::default()).await["viewers"],
+        1
+    );
 
     // New streams avoid maintenance node-b and choose node-a.
     let picked = read_json(call(&app, "media/resolve?zone=lan", &admin, None).await).await;
@@ -352,7 +364,9 @@ async fn unified_zlm_scheduling_for_playback_download_talk_proxy_alarm_and_sessi
         &app,
         &format!("channels/{ch_id}/downloads"),
         &admin,
-        Some(json!({"start_time":"2026-12-25T08:00:00","end_time":"2026-12-25T08:10:00","speed":4})),
+        Some(
+            json!({"start_time":"2026-12-25T08:00:00","end_time":"2026-12-25T08:10:00","speed":4}),
+        ),
     )
     .await;
     assert_eq!(dl_res.status(), Code::CREATED);
@@ -361,19 +375,17 @@ async fn unified_zlm_scheduling_for_playback_download_talk_proxy_alarm_and_sessi
 
     // Wait briefly for spawned SIP/ZLM tasks to call openRtpServer and save active_dialogs.
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let pb_node: String =
-        query_scalar("SELECT zlm_node FROM active_dialogs WHERE stream_id=?")
-            .bind(&pb_stream)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+    let pb_node: String = query_scalar("SELECT zlm_node FROM active_dialogs WHERE stream_id=?")
+        .bind(&pb_stream)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
     assert_eq!(pb_node, "node-b");
-    let dl_node: String =
-        query_scalar("SELECT zlm_node FROM active_dialogs WHERE stream_id=?")
-            .bind(&dl_stream)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+    let dl_node: String = query_scalar("SELECT zlm_node FROM active_dialogs WHERE stream_id=?")
+        .bind(&dl_stream)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
     assert_eq!(dl_node, "node-b");
 
     // 3. Voice talk (sendrecv) schedules on node-b (zone-b).
@@ -452,7 +464,10 @@ async fn unified_zlm_scheduling_for_playback_download_talk_proxy_alarm_and_sessi
         .fetch_one(&app.db)
         .await
         .unwrap();
-    assert!(!snap_path.is_empty(), "alarm must capture snapshot from source node");
+    assert!(
+        !snap_path.is_empty(),
+        "alarm must capture snapshot from source node"
+    );
     assert_eq!(b_zlm.count("getSnap"), 1);
     assert_eq!(a_zlm.count("getSnap"), 0);
 
@@ -529,7 +544,10 @@ async fn failover_retry_across_candidates_when_first_node_rejects_stream() {
     )
     .await;
     assert_eq!(proxy_res.status(), Code::CREATED);
-    let proxy_id = read_json(proxy_res).await["id"].as_str().unwrap().to_owned();
+    let proxy_id = read_json(proxy_res).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let start = call(
         &app,
@@ -538,7 +556,11 @@ async fn failover_retry_across_candidates_when_first_node_rejects_stream() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(start.status(), Code::OK, "must fail over to node-b on node-a error");
+    assert_eq!(
+        start.status(),
+        Code::OK,
+        "must fail over to node-b on node-a error"
+    );
     assert_eq!(a_zlm.count("addStreamProxy"), 1);
     assert_eq!(b_zlm.count("addStreamProxy"), 1);
     let assigned: String = query_scalar("SELECT zlm_node FROM stream_proxies WHERE id=?")

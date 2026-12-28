@@ -102,7 +102,10 @@ impl ZoneZlm {
 
 async fn spawn_mock_onvif_camera(model: &'static str) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let xaddr = format!("http://{}/onvif/device_service", listener.local_addr().unwrap());
+    let xaddr = format!(
+        "http://{}/onvif/device_service",
+        listener.local_addr().unwrap()
+    );
     let ep = xaddr.clone();
     let app = Router::new().route(
         "/onvif/device_service",
@@ -140,7 +143,8 @@ async fn read_json(res: axum::response::Response) -> Value {
 }
 
 #[tokio::test]
-async fn onvif_enrolls_with_network_zone_and_routes_live_to_matching_zlm_and_supports_zone_update() {
+async fn onvif_enrolls_with_network_zone_and_routes_live_to_matching_zlm_and_supports_zone_update()
+{
     let app = init("sqlite::memory:").await.unwrap();
     let admin = cookie(
         &call(
@@ -188,7 +192,13 @@ async fn onvif_enrolls_with_network_zone_and_routes_live_to_matching_zlm_and_sup
     assert_eq!(dev_zone, "zone-b");
 
     // Start live preview -> MUST pick node-b (zone-b match beats lower load on node-a!).
-    let sr = call(&app, "live-sessions", &admin, Some(json!({"channel_id": ch_id}))).await;
+    let sr = call(
+        &app,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": ch_id})),
+    )
+    .await;
     assert_eq!(sr.status(), Code::OK);
     assert_eq!(zb.count("addStreamProxy"), 1);
     assert_eq!(za.count("addStreamProxy"), 0);
@@ -206,7 +216,13 @@ async fn onvif_enrolls_with_network_zone_and_routes_live_to_matching_zlm_and_sup
     assert_eq!(list[0]["network_zone"], "zone-a");
     assert_eq!(list[0]["name"], "A区东门枪机");
 
-    let sr2 = call(&app, "live-sessions", &admin, Some(json!({"channel_id": ch_id}))).await;
+    let sr2 = call(
+        &app,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": ch_id})),
+    )
+    .await;
     assert_eq!(sr2.status(), Code::OK);
     assert_eq!(za.count("addStreamProxy"), 1);
 
@@ -309,7 +325,11 @@ async fn onvif_relays_crud_duplicate_detection_batch_enroll_and_staged_diagnose(
     assert_eq!(diag["stages"]["media_route"]["zone_matched"], true);
     assert_eq!(diag["stages"]["rtsp_pull"]["ok"], true);
     assert_eq!(zb.count("addStreamProxy"), 1);
-    assert_eq!(zb.count("delStreamProxy"), 1, "diagnostic pull must clean up temporary proxy");
+    assert_eq!(
+        zb.count("delStreamProxy"),
+        1,
+        "diagnostic pull must clean up temporary proxy"
+    );
 
     // 4. Batch enroll: 1 valid + 1 invalid -> enrolled=1, failed=1, duplicate=0.
     let br1 = call(

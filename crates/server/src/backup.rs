@@ -95,8 +95,7 @@ fn manifest_path_for(backup_path: &Path) -> PathBuf {
 pub(crate) async fn sha256_file(path: PathBuf) -> Result<(String, u64), String> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let file =
-            fs::File::open(&path).map_err(|e| format!("open backup file failed: {e}"))?;
+        let file = fs::File::open(&path).map_err(|e| format!("open backup file failed: {e}"))?;
         let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
@@ -122,7 +121,11 @@ pub(crate) async fn sha256_file(path: PathBuf) -> Result<(String, u64), String> 
     .map_err(|e| format!("sha256 task failed: {e}"))?
 }
 
-async fn write_bytes_async(path: PathBuf, content: String, label: &'static str) -> Result<(), String> {
+async fn write_bytes_async(
+    path: PathBuf,
+    content: String,
+    label: &'static str,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         fs::write(&path, content).map_err(|e| format!("{label} failed: {e}"))
     })
@@ -189,7 +192,8 @@ pub async fn create_sqlite_backup(db: &DbPool, out_path: &Path) -> Result<Backup
         fs::create_dir_all(parent).map_err(|e| format!("create backup dir failed: {e}"))?;
     }
     if out_path.exists() {
-        fs::remove_file(out_path).map_err(|e| format!("remove existing backup file failed: {e}"))?;
+        fs::remove_file(out_path)
+            .map_err(|e| format!("remove existing backup file failed: {e}"))?;
     }
     let out_str = out_path.to_string_lossy().replace('\\', "/");
     sqlx::query("VACUUM INTO ?")
@@ -330,10 +334,7 @@ pub async fn verify_and_drill_restore(backup_path: &Path) -> Result<RestoreDrill
     let manifest_file = manifest_path_for(backup_path);
     let saved_manifest: Option<BackupManifest> = if manifest_file.is_file() {
         let raw = read_string_async(manifest_file, "read manifest").await?;
-        Some(
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("parse manifest failed: {e}"))?,
-        )
+        Some(serde_json::from_str(&raw).map_err(|e| format!("parse manifest failed: {e}"))?)
     } else {
         None
     };
@@ -506,7 +507,10 @@ pub async fn restore_sqlite_backup(
 ) -> Result<RestoreReport, String> {
     let drill = verify_and_drill_restore(backup_path).await?;
     if !drill.ok {
-        return Err(format!("refusing to restore unverified backup: {}", drill.error));
+        return Err(format!(
+            "refusing to restore unverified backup: {}",
+            drill.error
+        ));
     }
     if drill.database != "sqlite" {
         return Err("binary restore only supports SQLite .db snapshots".into());
@@ -731,9 +735,7 @@ pub async fn trigger_backup(State(a): State<App>, h: HeaderMap) -> Result<Json<V
             .map_err(internal)?
     } else {
         let out = a.backup_dir.join(format!("wvp-{ts}-{suffix}.db"));
-        create_sqlite_backup(&a.db, &out)
-            .await
-            .map_err(internal)?
+        create_sqlite_backup(&a.db, &out).await.map_err(internal)?
     };
     audit::record(
         &a.db,

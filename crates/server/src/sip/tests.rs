@@ -241,10 +241,11 @@ async fn tcp_roundtrip() {
                 .starts_with("SIP/2.0 200")
         )
     }
-    let names: Vec<String> = wvp_storage::db::query_scalar("SELECT name FROM channels ORDER BY code")
-        .fetch_all(&db)
-        .await
-        .unwrap();
+    let names: Vec<String> =
+        wvp_storage::db::query_scalar("SELECT name FROM channels ORDER BY code")
+            .fetch_all(&db)
+            .await
+            .unwrap();
     assert_eq!(names, ["北门", "南门"]);
     assert_eq!(state.read().await.sync_status(ID), "complete");
     drop(stream);
@@ -283,8 +284,10 @@ async fn partial_preserves_old_channels() {
                 .starts_with("SIP/2.0 200")
         );
     }
-    let key =
-        || wvp_storage::db::query_scalar::<String>("SELECT channel_id FROM channels WHERE code=?").bind(A);
+    let key = || {
+        wvp_storage::db::query_scalar::<String>("SELECT channel_id FROM channels WHERE code=?")
+            .bind(A)
+    };
     let orig = key().fetch_one(&db).await.unwrap();
     assert!(state.write().await.request_sync(ID));
     let sn = query_sn(&service.poll_catalogs().await[0].1);
@@ -318,10 +321,11 @@ async fn partial_preserves_old_channels() {
     tokio::time::resume();
     service.poll_catalogs().await;
     assert_eq!(state.read().await.sync_status(ID), "partial");
-    let names: Vec<String> = wvp_storage::db::query_scalar("SELECT name FROM channels ORDER BY code")
-        .fetch_all(&db)
-        .await
-        .unwrap();
+    let names: Vec<String> =
+        wvp_storage::db::query_scalar("SELECT name FROM channels ORDER BY code")
+            .fetch_all(&db)
+            .await
+            .unwrap();
     assert_eq!(names, ["北门", "前台"]);
     assert!(state.write().await.request_sync(ID));
     let sn = query_sn(&service.poll_catalogs().await[0].1);
@@ -339,9 +343,7 @@ async fn partial_preserves_old_channels() {
     );
 }
 
-pub(crate) async fn camera_on_db(
-    db: DbPool,
-) -> (Shared, UdpSocket, tokio::task::JoinHandle<()>) {
+pub(crate) async fn camera_on_db(db: DbPool) -> (Shared, UdpSocket, tokio::task::JoinHandle<()>) {
     wvp_storage::db::query("INSERT OR IGNORE INTO devices(id,name) VALUES(?,'NVR')")
         .bind(ID)
         .execute(&db)
@@ -422,11 +424,13 @@ async fn t02_register_date_info_status_and_catalog_notify() {
     assert!(state.write().await.request_info(ID));
     let out = service.poll_catalogs().await;
     assert!(
-        out.iter().any(|(_, m)| m.contains("<CmdType>DeviceInfo</CmdType>")),
+        out.iter()
+            .any(|(_, m)| m.contains("<CmdType>DeviceInfo</CmdType>")),
         "missing DeviceInfo query: {out:?}"
     );
     assert!(
-        out.iter().any(|(_, m)| m.contains("<CmdType>DeviceStatus</CmdType>")),
+        out.iter()
+            .any(|(_, m)| m.contains("<CmdType>DeviceStatus</CmdType>")),
         "missing DeviceStatus query: {out:?}"
     );
 
@@ -589,11 +593,12 @@ async fn t02_register_date_info_status_and_catalog_notify() {
             .unwrap()
             .starts_with("SIP/2.0 200")
     );
-    let remaining: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
-        .bind(ID)
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let remaining: i64 =
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+            .bind(ID)
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert_eq!(remaining, 1);
 }
 
@@ -614,15 +619,9 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
         .unwrap();
 
     // 1. Multi-page cross-day RecordInfo query (SumNum=2 across 2 packets with duplicate dedup).
-    let (sn, rx) = record::begin_query(
-        &state,
-        ID,
-        A,
-        "2026-12-24T23:00:00",
-        "2026-12-25T02:00:00",
-    )
-    .await
-    .unwrap();
+    let (sn, rx) = record::begin_query(&state, ID, A, "2026-12-24T23:00:00", "2026-12-25T02:00:00")
+        .await
+        .unwrap();
     let p1 = format!(
         "<Response><CmdType>RecordInfo</CmdType><SN>{sn}</SN><DeviceID>{A}</DeviceID><SumNum>2</SumNum><RecordList Num=\"1\"><Item><DeviceID>{A}</DeviceID><Name>cam-a</Name><FilePath>/rec/1.mp4</FilePath><StartTime>2026-12-24T23:10:00</StartTime><EndTime>2026-12-24T23:55:00</EndTime><Type>all</Type><FileSize>102400</FileSize></Item></RecordList></Response>"
     );
@@ -632,7 +631,13 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
     assert!(
         service
             .process(
-                packet("MESSAGE", sn, "Content-Type: Application/MANSCDP+xml\r\n", &p1).as_bytes(),
+                packet(
+                    "MESSAGE",
+                    sn,
+                    "Content-Type: Application/MANSCDP+xml\r\n",
+                    &p1
+                )
+                .as_bytes(),
                 peer
             )
             .await
@@ -642,8 +647,13 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
     assert!(
         service
             .process(
-                packet("MESSAGE", sn + 1, "Content-Type: Application/MANSCDP+xml\r\n", &p2)
-                    .as_bytes(),
+                packet(
+                    "MESSAGE",
+                    sn + 1,
+                    "Content-Type: Application/MANSCDP+xml\r\n",
+                    &p2
+                )
+                .as_bytes(),
                 peer
             )
             .await
@@ -661,15 +671,10 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
     assert!(res.items[1].start_epoch > res.items[0].end_epoch);
 
     // 2. Empty segment response (SumNum=0).
-    let (sn_empty, rx_empty) = record::begin_query(
-        &state,
-        ID,
-        A,
-        "2026-12-20T00:00:00",
-        "2026-12-20T23:59:59",
-    )
-    .await
-    .unwrap();
+    let (sn_empty, rx_empty) =
+        record::begin_query(&state, ID, A, "2026-12-20T00:00:00", "2026-12-20T23:59:59")
+            .await
+            .unwrap();
     let empty_xml = format!(
         "<Response><CmdType>RecordInfo</CmdType><SN>{sn_empty}</SN><DeviceID>{A}</DeviceID><SumNum>0</SumNum><RecordList Num=\"0\"></RecordList></Response>"
     );
@@ -696,15 +701,10 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
     assert!(empty_res.complete && empty_res.items.is_empty());
 
     // 3. Silence timeout merges partial results cleanly.
-    let (sn_part, rx_part) = record::begin_query(
-        &state,
-        ID,
-        A,
-        "2026-12-21T00:00:00",
-        "2026-12-21T23:59:59",
-    )
-    .await
-    .unwrap();
+    let (sn_part, rx_part) =
+        record::begin_query(&state, ID, A, "2026-12-21T00:00:00", "2026-12-21T23:59:59")
+            .await
+            .unwrap();
     let part_xml = format!(
         "<Response><CmdType>RecordInfo</CmdType><SN>{sn_part}</SN><DeviceID>{A}</DeviceID><SumNum>3</SumNum><RecordList Num=\"1\"><Item><DeviceID>{A}</DeviceID><FilePath>/rec/p.mp4</FilePath><StartTime>2026-12-21T08:00:00</StartTime><EndTime>2026-12-21T08:30:00</EndTime></Item></RecordList></Response>"
     );
@@ -733,9 +733,12 @@ async fn t06_record_info_multipage_cross_day_empty_and_timeout_merge() {
 #[tokio::test]
 async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
-    let db = DbPool::connect(&format!("sqlite://{}/t09_sip.db?mode=rwc", dir.path().display()))
-        .await
-        .unwrap();
+    let db = DbPool::connect(&format!(
+        "sqlite://{}/t09_sip.db?mode=rwc",
+        dir.path().display()
+    ))
+    .await
+    .unwrap();
     db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
     wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?)")
         .bind(ID)
@@ -773,12 +776,14 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
     assert!(state.write().await.request_alarm_subscribe(ID));
     assert!(state.write().await.request_position_subscribe(ID, 5));
     let outbound = service.poll_catalogs().await;
-    assert!(outbound.iter().any(|(_, p)| p.starts_with("SUBSCRIBE ") && p.contains("Event: Alarm;")));
     assert!(
         outbound
             .iter()
-            .any(|(_, p)| p.starts_with("SUBSCRIBE ") && p.contains("Event: MobilePosition;") && p.contains("<Interval>5</Interval>"))
+            .any(|(_, p)| p.starts_with("SUBSCRIBE ") && p.contains("Event: Alarm;"))
     );
+    assert!(outbound.iter().any(|(_, p)| p.starts_with("SUBSCRIBE ")
+        && p.contains("Event: MobilePosition;")
+        && p.contains("<Interval>5</Interval>")));
     assert!(state.read().await.is_alarm_subscribed(ID));
     assert!(state.read().await.is_position_subscribed(ID));
 
@@ -800,11 +805,12 @@ async fn t09_alarm_and_mobile_position_subscribe_and_notify_roundtrip() {
             .unwrap();
         assert!(res.starts_with("SIP/2.0 200"), "{res}");
     }
-    let alarm_count: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM alarms WHERE device_id=?")
-        .bind(ID)
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let alarm_count: i64 =
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM alarms WHERE device_id=?")
+            .bind(ID)
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert_eq!(alarm_count, 1);
 
     // Send MobilePosition NOTIFY -> persisted with WGS-84 and GCJ-02 coordinates.
@@ -869,7 +875,9 @@ async fn sip_digest_qop_auth_registration() {
     // Tampered response rejected
     let bad_hdr = format!(
         "Authorization: {}\r\n",
-        auth_ok.to_string().replace(&auth_ok.response, "00000000000000000000000000000000")
+        auth_ok
+            .to_string()
+            .replace(&auth_ok.response, "00000000000000000000000000000000")
     );
     let r_bad = service
         .process(register(2, 3600, &bad_hdr).as_bytes(), peer)
@@ -895,9 +903,7 @@ async fn sip_digest_qop_auth_registration() {
 
 #[tokio::test]
 async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
-    use wvp_adapter_gb35114::gb35114::{
-        build_device_auth_proof, issue_device_cert, issue_root_ca,
-    };
+    use wvp_adapter_gb35114::gb35114::{build_device_auth_proof, issue_device_cert, issue_root_ca};
     let db = DbPool::connect_sqlite_memory().await.unwrap();
     db.execute_raw(wvp_storage::SCHEMA_SQL).await.unwrap();
     wvp_storage::db::query("INSERT INTO devices(id,name,gb35114_enabled) VALUES(?,'GM-IPC',1)")
@@ -934,7 +940,14 @@ async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
 
     for (id, role, dev_id, cert, priv_hex, is_ca) in [
         ("c1", "root_ca", "ROOT-CA", &ca, &ca_kp.priv_hex, 1i64),
-        ("c2", "platform", "34020000002000000001", &srv, &srv_kp.priv_hex, 0i64),
+        (
+            "c2",
+            "platform",
+            "34020000002000000001",
+            &srv,
+            &srv_kp.priv_hex,
+            0i64,
+        ),
         ("c3", "device", ID, &dev, &dev_kp.priv_hex, 0i64),
     ] {
         wvp_storage::db::query(
@@ -982,7 +995,10 @@ async fn gb35114_sip_register_enforces_sm2_mutual_auth() {
         .await
         .unwrap();
     assert!(chal.starts_with("SIP/2.0 401 "), "{chal}");
-    assert!(chal.contains("WWW-Authenticate: Capability algorithm=\"SM2\""), "{chal}");
+    assert!(
+        chal.contains("WWW-Authenticate: Capability algorithm=\"SM2\""),
+        "{chal}"
+    );
     let r1 = chal
         .split("random1=\"")
         .nth(1)
@@ -1060,7 +1076,9 @@ async fn udp_dialog_retransmits_bye_on_packet_loss() {
             }),
         );
     }
-    let dlg = Dialog::create(&state, ID, ID, "bye-retry-call").await.unwrap();
+    let dlg = Dialog::create(&state, ID, ID, "bye-retry-call")
+        .await
+        .unwrap();
     let handle = tokio::spawn(dlg.finish(true, true));
     // Drop first BYE packet without answering -> expect UDP retransmission within ~1s
     let (_, first_bye) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -1135,7 +1153,10 @@ async fn hikvision_register_compat_and_default_password_auto_enroll() {
     )
     .into_bytes();
     pkt1.push(0); // trailing NUL padding seen on some IPCs
-    let resp1 = reg.process(&pkt1, peer1).await.expect("must challenge with 401");
+    let resp1 = reg
+        .process(&pkt1, peer1)
+        .await
+        .expect("must challenge with 401");
     assert!(resp1.starts_with("SIP/2.0 401 Unauthorized"), "{resp1}");
     let www = resp1
         .lines()
@@ -1168,7 +1189,10 @@ async fn hikvision_register_compat_and_default_password_auto_enroll() {
          Expires: 3600\r\n\
          Content-Length: 0\r\n\r\n"
     );
-    let resp2 = reg.process(pkt2.as_bytes(), peer2).await.expect("must reply 200 OK");
+    let resp2 = reg
+        .process(pkt2.as_bytes(), peer2)
+        .await
+        .expect("must reply 200 OK");
     assert!(resp2.starts_with("SIP/2.0 200 OK"), "{resp2}");
     assert_eq!(presence.read().await.status(hik_id), "online");
 
@@ -1207,8 +1231,14 @@ async fn cleared_credentials_do_not_fall_back_to_registrar_startup_values() {
     let settings = settings::Settings::new(path.clone());
     std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
     let mut reg = Registrar::new(cfg, db, presence.clone()).await;
-    let peer = Peer { addr: "127.0.0.1:5061".parse().unwrap(), connection: None };
-    let first = reg.process(register(1, 3600, "").as_bytes(), peer).await.unwrap();
+    let peer = Peer {
+        addr: "127.0.0.1:5061".parse().unwrap(),
+        connection: None,
+    };
+    let first = reg
+        .process(register(1, 3600, "").as_bytes(), peer)
+        .await
+        .unwrap();
     assert!(first.starts_with("SIP/2.0 401"));
     let mut cfg: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     cfg.default_password = None;
@@ -1218,6 +1248,9 @@ async fn cleared_credentials_do_not_fall_back_to_registrar_startup_values() {
     let saved: Config = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     saved.validate().unwrap();
     assert!(saved.passwords.is_empty());
-    let reply = reg.process(register(2, 3600, "").as_bytes(), peer).await.unwrap();
+    let reply = reg
+        .process(register(2, 3600, "").as_bytes(), peer)
+        .await
+        .unwrap();
     assert!(reply.starts_with("SIP/2.0 403"), "{reply}");
 }

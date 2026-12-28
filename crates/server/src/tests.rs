@@ -100,10 +100,12 @@ async fn lifecycle() {
         call(&a, "devices", c, Some(device.clone())).await.status(),
         409
     );
-    wvp_storage::db::query("UPDATE role_channel_scopes SET scope='other' WHERE role='administrator'")
-        .execute(&a.db)
-        .await
-        .unwrap();
+    wvp_storage::db::query(
+        "UPDATE role_channel_scopes SET scope='other' WHERE role='administrator'",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
     assert_eq!(call(&a, "devices", c, Some(device)).await.status(), 403);
     assert_eq!(call(&a, sync, c, Some(json!({}))).await.status(), 403);
     assert_eq!(call(&a, "logout", c, Some(json!({}))).await.status(), 200);
@@ -203,9 +205,12 @@ async fn hook_play_auth_and_session_revoke_routes() {
     )
     .await;
     assert_eq!(renew_a.status(), 200);
-    let body_a: Value =
-        serde_json::from_slice(&axum::body::to_bytes(renew_a.into_body(), 4096).await.unwrap())
-            .unwrap();
+    let body_a: Value = serde_json::from_slice(
+        &axum::body::to_bytes(renew_a.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let url_a = body_a["url"].as_str().unwrap();
     let play_tok_a = url_a.split_once("?token=").unwrap().1;
 
@@ -239,8 +244,7 @@ async fn hook_play_auth_and_session_revoke_routes() {
     .await;
     assert_eq!(ok.status(), 200);
     let ok_json: Value =
-        serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 4096).await.unwrap())
-            .unwrap();
+        serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(ok_json["code"], 0);
 
     let replay = hook_post(
@@ -249,9 +253,12 @@ async fn hook_play_auth_and_session_revoke_routes() {
         json!({"mediaServerId":"node-1","app":"rtp","vhost":"__defaultVhost__","stream":stream,"id":"s-copy","params":format!("token={play_tok_a}")}),
     )
     .await;
-    let replay_json: Value =
-        serde_json::from_slice(&axum::body::to_bytes(replay.into_body(), 4096).await.unwrap())
-            .unwrap();
+    let replay_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(replay.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(replay_json["code"], 401);
 
     // on_stream_none_reader tells ZLM not to close behind WVP's back.
@@ -269,15 +276,15 @@ async fn hook_play_auth_and_session_revoke_routes() {
     // Viewer B lists active sessions and revokes Viewer A without losing its own lease.
     let listed = call(&a, "live-sessions", &cookie_b, None).await;
     assert_eq!(listed.status(), 200);
-    let sessions: Value =
-        serde_json::from_slice(&axum::body::to_bytes(listed.into_body(), 8192).await.unwrap())
-            .unwrap();
+    let sessions: Value = serde_json::from_slice(
+        &axum::body::to_bytes(listed.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let viewers = sessions[0]["viewers"].as_array().unwrap();
     assert_eq!(viewers.len(), 2);
-    let alice_id = viewers
-        .iter()
-        .find(|v| v["current"] == false)
-        .unwrap()["id"]
+    let alice_id = viewers.iter().find(|v| v["current"] == false).unwrap()["id"]
         .as_str()
         .unwrap();
 
@@ -305,10 +312,18 @@ async fn hook_play_auth_and_session_revoke_routes() {
         Some(json!({"lease": lease_b})),
     )
     .await;
-    let body_b: Value =
-        serde_json::from_slice(&axum::body::to_bytes(renew_b.into_body(), 4096).await.unwrap())
-            .unwrap();
-    let play_tok_b = body_b["url"].as_str().unwrap().split_once("?token=").unwrap().1;
+    let body_b: Value = serde_json::from_slice(
+        &axum::body::to_bytes(renew_b.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let play_tok_b = body_b["url"]
+        .as_str()
+        .unwrap()
+        .split_once("?token=")
+        .unwrap()
+        .1;
     let ok_b = hook_post(
         "on_play",
         &hook_key,
@@ -379,9 +394,24 @@ async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
         );
     }
     for (cid, dev, code, name) in [
-        ("ch-a", "34020000001320000001", "34020000001320000011", "东门通道A"),
-        ("ch-b", "34020000001320000001", "34020000001320000012", "西门通道B"),
-        ("ch-c", "34020000001320000002", "34020000001320000013", "北门通道C"),
+        (
+            "ch-a",
+            "34020000001320000001",
+            "34020000001320000011",
+            "东门通道A",
+        ),
+        (
+            "ch-b",
+            "34020000001320000001",
+            "34020000001320000012",
+            "西门通道B",
+        ),
+        (
+            "ch-c",
+            "34020000001320000002",
+            "34020000001320000013",
+            "北门通道C",
+        ),
     ] {
         wvp_storage::db::query(
             "INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES(?,?,?,?,'root','ON',1)",
@@ -470,9 +500,12 @@ async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
     // Scope pushdown: operator1 sees only ch-a and ch-b, never ch-c, and only device 01.
     let ch_res = call(&a, "channels", &op_cookie, None).await;
     assert_eq!(ch_res.status(), 200);
-    let ch_list: Value =
-        serde_json::from_slice(&axum::body::to_bytes(ch_res.into_body(), 8192).await.unwrap())
-            .unwrap();
+    let ch_list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let visible_ids: Vec<&str> = ch_list
         .as_array()
         .unwrap()
@@ -483,17 +516,20 @@ async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
     let own_device = ch_list[0]["device"].as_str().unwrap();
     for (id, expected) in [(own_device, 2), ("unrelated", 0)] {
         let res = call(&a, &format!("channels?device_id={id}"), &op_cookie, None).await;
-        let filtered: Value = serde_json::from_slice(
-            &axum::body::to_bytes(res.into_body(), 8192).await.unwrap(),
-        ).unwrap();
+        let filtered: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+                .unwrap();
         assert_eq!(filtered.as_array().unwrap().len(), expected);
     }
 
     let dev_res = call(&a, "devices", &op_cookie, None).await;
     assert_eq!(dev_res.status(), 200);
-    let dev_list: Value =
-        serde_json::from_slice(&axum::body::to_bytes(dev_res.into_body(), 8192).await.unwrap())
-            .unwrap();
+    let dev_list: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dev_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(dev_list.as_array().unwrap().len(), 1);
 
     // operator1 cannot access user management or unauthorized ch-c.
@@ -552,7 +588,11 @@ async fn same_role_scope_anti_escalation_and_revocation_kicks_zlm() {
         .issue_token("ch-b", &lease_admin_b, &admin_tok)
         .await
         .unwrap();
-    assert!(a.live.authorize_play(&stream_b, &tok_adm, "zlm-admin-b").await);
+    assert!(
+        a.live
+            .authorize_play(&stream_b, &tok_adm, "zlm-admin-b")
+            .await
+    );
 
     // Same-role anti-escalation:
     // PTZ on ch-a passes RBAC (device offline -> 409), while PTZ on ch-b MUST be 403!
@@ -731,10 +771,13 @@ async fn t01_audit_overview_sip_trace_and_revocable_share_kicks_zlm() {
     .unwrap();
 
     // Seed a sanitized SIP trace entry and query via device SIP logs API.
-    a.presence
-        .write()
-        .await
-        .record_trace("34020000001320000001", "IN", "UDP", "127.0.0.1:5061", raw);
+    a.presence.write().await.record_trace(
+        "34020000001320000001",
+        "IN",
+        "UDP",
+        "127.0.0.1:5061",
+        raw,
+    );
     let trace_res = call(
         &a,
         "devices/34020000001320000001/sip-logs",
@@ -838,7 +881,11 @@ async fn t01_audit_overview_sip_trace_and_revocable_share_kicks_zlm() {
     .unwrap();
     let guest_url = guest_renew_json["url"].as_str().unwrap();
     let play_tok = guest_url.split_once("?token=").unwrap().1;
-    assert!(a.live.authorize_play(&stream, play_tok, "zlm-guest-1").await);
+    assert!(
+        a.live
+            .authorize_play(&stream, play_tok, "zlm-guest-1")
+            .await
+    );
 
     // Overview endpoint summarizes devices, channels, active streams, and shares.
     let ov_res = call(&a, "overview", &admin_cookie, None).await;
@@ -948,11 +995,19 @@ async fn t01_audit_overview_sip_trace_and_revocable_share_kicks_zlm() {
         .next()
         .unwrap()
         .to_owned();
-    assert_eq!(call(&a, "audit-logs", &viewer_cookie, None).await.status(), 403);
     assert_eq!(
-        call(&a, "devices/34020000001320000001/sip-logs", &viewer_cookie, None)
-            .await
-            .status(),
+        call(&a, "audit-logs", &viewer_cookie, None).await.status(),
+        403
+    );
+    assert_eq!(
+        call(
+            &a,
+            "devices/34020000001320000001/sip-logs",
+            &viewer_cookie,
+            None
+        )
+        .await
+        .status(),
         403
     );
 
@@ -1355,7 +1410,10 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .unwrap();
     let q_pkt = std::str::from_utf8(&buf[..n]).unwrap();
     assert!(q_pkt.contains("<CmdType>PresetQuery</CmdType>"), "{q_pkt}");
-    assert!(q_pkt.contains("<DeviceID>34020000001320000010</DeviceID>"), "{q_pkt}");
+    assert!(
+        q_pkt.contains("<DeviceID>34020000001320000010</DeviceID>"),
+        "{q_pkt}"
+    );
 
     let preset_resp_body = "<Response><CmdType>PresetQuery</CmdType><SN>55</SN><DeviceID>34020000001320000010</DeviceID><PresetList Num=\"2\"><Item><PresetID>1</PresetID><PresetName>东门</PresetName></Item><Item><PresetID>2</PresetID><PresetName>岗亭</PresetName></Item></PresetList></Response>";
     let preset_pkt = format!(
@@ -1368,7 +1426,11 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .await
         .unwrap()
         .unwrap();
-    assert!(std::str::from_utf8(&buf[..n2]).unwrap().starts_with("SIP/2.0 200"));
+    assert!(
+        std::str::from_utf8(&buf[..n2])
+            .unwrap()
+            .starts_with("SIP/2.0 200")
+    );
 
     let list_res = call(&a, &format!("channels/{ch_id}/presets"), &admin, None).await;
     assert_eq!(list_res.status(), 200);
@@ -1397,7 +1459,11 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .await
         .unwrap()
         .unwrap();
-    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F018100030039</PTZCmd>"));
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("<PTZCmd>A50F018100030039</PTZCmd>")
+    );
 
     assert_eq!(
         call(
@@ -1425,7 +1491,11 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .await
         .unwrap()
         .unwrap();
-    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F01820003003A</PTZCmd>"));
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("<PTZCmd>A50F01820003003A</PTZCmd>")
+    );
 
     assert_eq!(
         call(
@@ -1442,7 +1512,11 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .await
         .unwrap()
         .unwrap();
-    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F01830003003B</PTZCmd>"));
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("<PTZCmd>A50F01830003003B</PTZCmd>")
+    );
 
     // 3. Cruise + HomePosition + Auxiliary (wiper_on).
     assert_eq!(
@@ -1460,7 +1534,11 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .await
         .unwrap()
         .unwrap();
-    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F01880100003E</PTZCmd>"));
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("<PTZCmd>A50F01880100003E</PTZCmd>")
+    );
 
     assert_eq!(
         call(
@@ -1478,7 +1556,13 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .unwrap()
         .unwrap();
     let home_pkt = std::str::from_utf8(&buf[..n]).unwrap();
-    assert!(home_pkt.contains("<HomePosition>") && home_pkt.contains("<Enabled>1</Enabled>") && home_pkt.contains("<ResetTime>30</ResetTime>") && home_pkt.contains("<PresetIndex>1</PresetIndex>"), "{home_pkt}");
+    assert!(
+        home_pkt.contains("<HomePosition>")
+            && home_pkt.contains("<Enabled>1</Enabled>")
+            && home_pkt.contains("<ResetTime>30</ResetTime>")
+            && home_pkt.contains("<PresetIndex>1</PresetIndex>"),
+        "{home_pkt}"
+    );
 
     assert_eq!(
         call(
@@ -1495,7 +1579,11 @@ async fn t04_preset_query_cruise_home_aux_roundtrip_and_rbac_403() {
         .await
         .unwrap()
         .unwrap();
-    assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("<PTZCmd>A50F018C01000042</PTZCmd>"));
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains("<PTZCmd>A50F018C01000042</PTZCmd>")
+    );
 
     // 4. Cross-role / missing ptz:control must return 403.
     assert_eq!(
@@ -1637,7 +1725,9 @@ async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
             }),
         );
     let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
-    a.talk.set_media_override_for_test(zlm::Media::local(zlm_addr)).await;
+    a.talk
+        .set_media_override_for_test(zlm::Media::local(zlm_addr))
+        .await;
 
     let (sip_state, ipc, sip_task) = sip::tests::camera_on_db(a.db.clone()).await;
     a.presence = sip_state;
@@ -1747,8 +1837,14 @@ async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
         .unwrap()
         .unwrap();
     let bcast_msg = std::str::from_utf8(&buf[..n]).unwrap();
-    assert!(bcast_msg.contains("<CmdType>Broadcast</CmdType>"), "{bcast_msg}");
-    assert!(bcast_msg.contains("<TargetID>34020000001320000010</TargetID>"), "{bcast_msg}");
+    assert!(
+        bcast_msg.contains("<CmdType>Broadcast</CmdType>"),
+        "{bcast_msg}"
+    );
+    assert!(
+        bcast_msg.contains("<TargetID>34020000001320000010</TargetID>"),
+        "{bcast_msg}"
+    );
 
     // 4. Device sends reverse INVITE with audio SDP -> platform answers 200 OK and calls ZLM startSendRtpTalk.
     let dev_sdp = "v=0\r\no=34020000001320000001 0 0 IN IP4 127.0.0.1\r\ns=Broadcast\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 43000 RTP/AVP 8\r\na=recvonly\r\na=rtpmap:8 PCMA/8000\r\n";
@@ -1768,10 +1864,11 @@ async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
     // Wait for ZLM startSendRtpTalk call.
     let mut saw_start_talk = false;
     for _ in 0..4 {
-        let (method, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (method, _, body) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), zlm_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
         if method == "startSendRtpTalk" {
             assert!(body.contains(&format!("stream={talk_stream}")), "{body}");
             assert!(body.contains("dst_port=43000"), "{body}");
@@ -1824,7 +1921,10 @@ async fn t05_broadcast_talk_exclusive_lock_push_token_and_cleanup() {
     assert_eq!(rtc_res.status(), 200);
 
     // 7. Admin logout releases the talk lock immediately and triggers ZLM cleanup so Bob can start.
-    assert_eq!(call(&a, "logout", &admin, Some(json!({}))).await.status(), 200);
+    assert_eq!(
+        call(&a, "logout", &admin, Some(json!({}))).await.status(),
+        200
+    );
     let status_after = call(&a, &format!("channels/{ch_id}/talk"), &bob, None).await;
     assert_eq!(status_after.status(), 200);
     let st_json: Value = serde_json::from_slice(
@@ -1893,18 +1993,20 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
     let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel(32);
     let mock_zlm = Router::new().route(
         "/index/api/{method}",
-        post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
-            let zlm_tx = zlm_tx.clone();
-            async move {
-                zlm_tx.send((method.clone(), body)).await.unwrap();
-                Json(match method.as_str() {
-                    "openRtpServer" => json!({"code":0,"port":32010}),
-                    "isMediaOnline" => json!({"code":0,"online":true}),
-                    "closeRtpServer" => json!({"code":0,"hit":1}),
-                    _ => json!({"code":0}),
-                })
-            }
-        }),
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                let zlm_tx = zlm_tx.clone();
+                async move {
+                    zlm_tx.send((method.clone(), body)).await.unwrap();
+                    Json(match method.as_str() {
+                        "openRtpServer" => json!({"code":0,"port":32010}),
+                        "isMediaOnline" => json!({"code":0,"online":true}),
+                        "closeRtpServer" => json!({"code":0,"hit":1}),
+                        _ => json!({"code":0}),
+                    })
+                }
+            },
+        ),
     );
     let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
     a.record
@@ -1970,7 +2072,10 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
     let lease = pb["lease"].as_str().unwrap().to_owned();
     let ssrc = pb["ssrc"].as_str().unwrap().to_owned();
     let stream = pb["stream"].as_str().unwrap().to_owned();
-    assert!(ssrc.starts_with('1'), "playback SSRC must start with 1: {ssrc}");
+    assert!(
+        ssrc.starts_with('1'),
+        "playback SSRC must start with 1: {ssrc}"
+    );
 
     let mut buf = [0u8; 4096];
     let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
@@ -2001,10 +2106,9 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
             Some(json!({"lease":lease})),
         )
         .await;
-        let rj: Value = serde_json::from_slice(
-            &axum::body::to_bytes(rr.into_body(), 4096).await.unwrap(),
-        )
-        .unwrap();
+        let rj: Value =
+            serde_json::from_slice(&axum::body::to_bytes(rr.into_body(), 4096).await.unwrap())
+                .unwrap();
         if rj["state"] == "ready" && rj["url"].is_string() {
             ready = true;
             break;
@@ -2015,10 +2119,19 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
 
     // 2. SIP INFO MANSRTSP: PAUSE, PLAY, Scale 2.0, Range Seek 120.
     for (payload, expected) in [
-        (json!({"lease":lease,"action":"pause"}), "PAUSE MANSRTSP/1.0"),
+        (
+            json!({"lease":lease,"action":"pause"}),
+            "PAUSE MANSRTSP/1.0",
+        ),
         (json!({"lease":lease,"action":"play"}), "Range: npt=now-"),
-        (json!({"lease":lease,"action":"scale","scale":2.0}), "Scale: 2.0"),
-        (json!({"lease":lease,"action":"seek","offset_secs":120}), "Range: npt=120-"),
+        (
+            json!({"lease":lease,"action":"scale","scale":2.0}),
+            "Scale: 2.0",
+        ),
+        (
+            json!({"lease":lease,"action":"seek","offset_secs":120}),
+            "Range: npt=120-",
+        ),
     ] {
         let res = call(
             &a,
@@ -2082,7 +2195,10 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
             break;
         }
     }
-    assert!(closed_pb, "expected closeRtpServer for playback stream {stream}");
+    assert!(
+        closed_pb,
+        "expected closeRtpServer for playback stream {stream}"
+    );
 
     // 4. Download task -> s=Download + a=downloadspeed:4 -> list -> cancel -> BYE + closeRtpServer.
     let dl_res = call(
@@ -2129,9 +2245,14 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
     assert!(list_text.contains(&dl_id), "{list_text}");
 
     assert_eq!(
-        call(&a, &format!("downloads/{dl_id}/cancel"), &admin, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &a,
+            &format!("downloads/{dl_id}/cancel"),
+            &admin,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         204
     );
     let n = tokio::time::timeout(std::time::Duration::from_secs(2), ipc.recv(&mut buf))
@@ -2153,7 +2274,10 @@ async fn t06_playback_sip_info_control_download_and_teardown() {
             break;
         }
     }
-    assert!(closed_dl, "expected closeRtpServer for download stream {dl_stream}");
+    assert!(
+        closed_dl,
+        "expected closeRtpServer for download stream {dl_stream}"
+    );
 
     sip_task.abort();
     zlm_srv.abort();
@@ -2174,16 +2298,18 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
     let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel(16);
     let mock_zlm = Router::new().route(
         "/index/api/{method}",
-        post(move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
-            let zlm_tx = zlm_tx.clone();
-            async move {
-                if method == "isRecording" {
-                    return Json(json!({"code":0,"status":true}));
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>, body: String| {
+                let zlm_tx = zlm_tx.clone();
+                async move {
+                    if method == "isRecording" {
+                        return Json(json!({"code":0,"status":true}));
+                    }
+                    zlm_tx.send((method.clone(), body)).await.unwrap();
+                    Json(json!({"code":0,"result":true}))
                 }
-                zlm_tx.send((method.clone(), body)).await.unwrap();
-                Json(json!({"code":0,"result":true}))
-            }
-        }),
+            },
+        ),
     );
     let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
     let media = zlm::Media::local(zlm_addr);
@@ -2268,7 +2394,11 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
     let old_file = rec_dir.join("old.mp4");
     let new_file = rec_dir.join("new.mp4");
     std::fs::write(&old_file, vec![b'O'; 80]).unwrap();
-    std::fs::write(&new_file, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+    std::fs::write(
+        &new_file,
+        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    )
+    .unwrap();
 
     let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2391,7 +2521,9 @@ async fn t07_cloud_record_hook_plan_pin_range_auth_and_disk_cleanup() {
             &a,
             "users",
             &admin,
-            Some(json!({"username":"guard2","password":"Guard2-strong-pass-123","roles":["floor2"]})),
+            Some(
+                json!({"username":"guard2","password":"Guard2-strong-pass-123","roles":["floor2"]})
+            ),
         )
         .await
         .status(),
@@ -2642,7 +2774,10 @@ async fn t08_proxy_crud_on_demand_reconnect_and_gb_binding() {
     .unwrap();
     let od_ch = od["channel_id"].as_str().unwrap().to_owned();
     assert_eq!(od["status"], "idle");
-    assert!(zlm_rx.try_recv().is_err(), "on-demand must not start eagerly");
+    assert!(
+        zlm_rx.try_recv().is_err(),
+        "on-demand must not start eagerly"
+    );
 
     online_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     let play_res = call(
@@ -2683,12 +2818,9 @@ async fn t08_proxy_crud_on_demand_reconnect_and_gb_binding() {
         )
         .await;
         assert_eq!(renew.status(), 200);
-        let rj: Value = serde_json::from_slice(
-            &axum::body::to_bytes(renew.into_body(), 4096)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let rj: Value =
+            serde_json::from_slice(&axum::body::to_bytes(renew.into_body(), 4096).await.unwrap())
+                .unwrap();
         if rj["state"] == "ready" {
             assert!(rj["url"].as_str().unwrap().contains("?token="));
             ready = true;
@@ -2810,13 +2942,16 @@ async fn t08_push_auth_on_publish_key_rotation_and_gb_binding() {
     let media = zlm::Media::local(listener.local_addr().unwrap());
     let online_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flag_srv = online_flag.clone();
-    let mock_zlm = Router::new().route(
-        "/index/api/isMediaOnline",
-        post(move || {
-            let f = flag_srv.clone();
-            async move { Json(json!({"code":0,"online":f.load(std::sync::atomic::Ordering::SeqCst)})) }
-        }),
-    );
+    let mock_zlm =
+        Router::new().route(
+            "/index/api/isMediaOnline",
+            post(move || {
+                let f = flag_srv.clone();
+                async move {
+                    Json(json!({"code":0,"online":f.load(std::sync::atomic::Ordering::SeqCst)}))
+                }
+            }),
+        );
     let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
     a.streams.configure_for_test(media.clone()).await;
 
@@ -2856,7 +2991,10 @@ async fn t08_push_auth_on_publish_key_rotation_and_gb_binding() {
     .await
     .unwrap();
     let list_str = std::str::from_utf8(&list_bytes).unwrap();
-    assert!(!list_str.contains(&key1), "GET must mask publish_key: {list_str}");
+    assert!(
+        !list_str.contains(&key1),
+        "GET must mask publish_key: {list_str}"
+    );
 
     let publish_hook = |app_name: &str, stream: &str, params: &str| {
         let app = a.clone();
@@ -2882,10 +3020,9 @@ async fn t08_push_auth_on_publish_key_rotation_and_gb_binding() {
                 ))
                 .unwrap();
             let res = router(app).oneshot(req).await.unwrap();
-            let body: Value = serde_json::from_slice(
-                &axum::body::to_bytes(res.into_body(), 1024).await.unwrap(),
-            )
-            .unwrap();
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024).await.unwrap())
+                    .unwrap();
             body["code"].as_i64().unwrap()
         }
     };
@@ -2893,7 +3030,10 @@ async fn t08_push_auth_on_publish_key_rotation_and_gb_binding() {
     // Illegal publishes must ALL be rejected with 401.
     assert_eq!(publish_hook("rtp", &stream_id, "").await, 401);
     assert_eq!(publish_hook("rtp", &stream_id, "token=wrongkey").await, 401);
-    assert_eq!(publish_hook("rtp", "wvp_push_ghost", &format!("token={key1}")).await, 401);
+    assert_eq!(
+        publish_hook("rtp", "wvp_push_ghost", &format!("token={key1}")).await,
+        401
+    );
     assert_eq!(publish_hook("live", "intruder", "").await, 401);
     assert_eq!(publish_hook("rtp", "wvp_proxy_fake", "").await, 401);
 
@@ -3013,8 +3153,18 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
 
     // Seed two devices and channels + a cloud record covering the alarm epoch.
     for (dev, ch, code, name) in [
-        ("34020000001320000001", "ch-al-1", "34020000001320000101", "东门球机"),
-        ("34020000001320000002", "ch-al-2", "34020000001320000102", "西门枪机"),
+        (
+            "34020000001320000001",
+            "ch-al-1",
+            "34020000001320000101",
+            "东门球机",
+        ),
+        (
+            "34020000001320000002",
+            "ch-al-2",
+            "34020000001320000102",
+            "西门枪机",
+        ),
     ] {
         wvp_storage::db::query("INSERT INTO devices(id,name) VALUES(?,?)")
             .bind(dev)
@@ -3063,7 +3213,9 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
     );
     let zlm_srv = tokio::spawn(async move { axum::serve(listener, mock_zlm).await.unwrap() });
 
-    a.alarms.configure_for_test(snap_root.clone(), media.clone()).await;
+    a.alarms
+        .configure_for_test(snap_root.clone(), media.clone())
+        .await;
     let _ = a
         .live
         .seed_ready_for_test("ch-al-1", &admin_tok, "admin", media)
@@ -3195,7 +3347,10 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
     assert!((wlat - 39.90923).abs() < 0.0001, "rt lat={wlat}");
 
     // Out-of-China coordinate stays unchanged.
-    assert_eq!(alarm::wgs84_to_gcj02(-122.4194, 37.7749), (-122.4194, 37.7749));
+    assert_eq!(
+        alarm::wgs84_to_gcj02(-122.4194, 37.7749),
+        (-122.4194, 37.7749)
+    );
 
     // HTTP convert endpoint works.
     let conv: Value = serde_json::from_slice(
@@ -3249,7 +3404,11 @@ async fn t09_alarm_dedup_snap_linkage_rbac_gps_convert_and_tracks() {
     assert_eq!(mcfg["zoom"], 13);
 
     // 4. GPS track ingestion & time-range query.
-    for (offset, lng, lat) in [(0, 116.390, 39.900), (60, 116.395, 39.905), (600, 116.410, 39.920)] {
+    for (offset, lng, lat) in [
+        (0, 116.390, 39.900),
+        (60, 116.395, 39.905),
+        (600, 116.410, 39.920),
+    ] {
         alarm::ingest_position(
             &a.db,
             alarm::PositionEvent {
@@ -3327,15 +3486,23 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
 
     // Remove migrated placeholder node so our dual mock ZLM nodes are the only active pool members.
     assert_eq!(
-        call(&a, "media/nodes/default-zlm/delete", &admin, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &a,
+            "media/nodes/default-zlm/delete",
+            &admin,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         204
     );
 
     // Spawn two local mock ZLM servers: node-a (higher load: 4 streams) and node-b (lower load: 1 stream).
     let (cfg_tx, mut cfg_rx) = tokio::sync::mpsc::channel(8);
-    let spawn_mock_zlm = |zlm_id: &'static str, streams: usize, rtp_used: usize, tx: Option<tokio::sync::mpsc::Sender<String>>| async move {
+    let spawn_mock_zlm = |zlm_id: &'static str,
+                          streams: usize,
+                          rtp_used: usize,
+                          tx: Option<tokio::sync::mpsc::Sender<String>>| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
@@ -3379,8 +3546,22 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
 
     // Register Node A and Node B with multi-network routes (lan / wan / gatekeeper).
     for (id, name, addr, wan_ip, wan_domain, gk_ip) in [
-        ("node-a", "华东节点A", addr_a, "203.0.113.11", "https://media-a.example.com:8443", "192.168.99.11"),
-        ("node-b", "华东节点B", addr_b, "203.0.113.12", "https://media-b.example.com:8443", "192.168.99.12"),
+        (
+            "node-a",
+            "华东节点A",
+            addr_a,
+            "203.0.113.11",
+            "https://media-a.example.com:8443",
+            "192.168.99.11",
+        ),
+        (
+            "node-b",
+            "华东节点B",
+            addr_b,
+            "203.0.113.12",
+            "https://media-b.example.com:8443",
+            "192.168.99.12",
+        ),
     ] {
         let res = call(
             &a,
@@ -3423,13 +3604,22 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     assert!(!nodes_txt.contains("zlm-top-secret-key"), "{nodes_txt}");
 
     // Apply baseline ZLM config + hooks on node-a.
-    let apply_res = call(&a, "media/nodes/node-a/apply-config", &admin, Some(json!({}))).await;
+    let apply_res = call(
+        &a,
+        "media/nodes/node-a/apply-config",
+        &admin,
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(apply_res.status(), 200);
     let sent_cfg = tokio::time::timeout(std::time::Duration::from_secs(2), cfg_rx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(sent_cfg.contains("general.wait_track_ready_ms=1000"), "{sent_cfg}");
+    assert!(
+        sent_cfg.contains("general.wait_track_ready_ms=1000"),
+        "{sent_cfg}"
+    );
     assert!(sent_cfg.contains("hook.enable=1"), "{sent_cfg}");
     assert!(sent_cfg.contains("on_play"), "{sent_cfg}");
 
@@ -3465,9 +3655,14 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     // Multi-network gatekeeper route resolution.
     let res_gk: Value = serde_json::from_slice(
         &axum::body::to_bytes(
-            call(&a, "media/resolve?zone=gatekeeper&node_id=node-a", &admin, None)
-                .await
-                .into_body(),
+            call(
+                &a,
+                "media/resolve?zone=gatekeeper&node_id=node-a",
+                &admin,
+                None,
+            )
+            .await
+            .into_body(),
             4096,
         )
         .await
@@ -3482,29 +3677,71 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     wvp_storage::db::query("INSERT INTO active_dialogs(call_id,channel_id,device_id,channel_code,stream_id,ssrc,rtp_port,from_header,to_header,remote_target,peer_addr,transport,cseq,established,zlm_node,updated)
         VALUES('late-close','ch','dev','code','wvp_late','123',30002,'','','','','udp',2,0,'missing',datetime('now','-60 seconds'))")
         .execute(&a.db).await.unwrap();
-    assert_eq!(a.live.recover(a.db.clone(), a.presence.clone(), Some(zlm::Media::local(addr_a))).await, 0);
-    let moved = wvp_storage::db::query("UPDATE active_dialogs SET zlm_node='node-b' WHERE call_id='late-close'")
-        .execute(&a.db).await.unwrap();
+    assert_eq!(
+        a.live
+            .recover(
+                a.db.clone(),
+                a.presence.clone(),
+                Some(zlm::Media::local(addr_a))
+            )
+            .await,
+        0
+    );
+    let moved = wvp_storage::db::query(
+        "UPDATE active_dialogs SET zlm_node='node-b' WHERE call_id='late-close'",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
     assert_eq!(moved.rows_affected(), 1);
     a.media.probe_all(&a.db, &a.presence, &a.live).await;
-    let remaining: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM active_dialogs WHERE call_id='late-close'")
-        .fetch_one(&a.db).await.unwrap();
+    let remaining: i64 = wvp_storage::db::query_scalar(
+        "SELECT COUNT(*) FROM active_dialogs WHERE call_id='late-close'",
+    )
+    .fetch_one(&a.db)
+    .await
+    .unwrap();
     assert_eq!(remaining, 0);
 
     // Equal candidates rotate on every call, including after other scheduling requests.
-    wvp_storage::db::query("UPDATE media_nodes SET active_streams=1").execute(&a.db).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET active_streams=1")
+        .execute(&a.db)
+        .await
+        .unwrap();
     let mut order = Vec::new();
     for _ in 0..6 {
-        let selected = a.media.select_media(&a.db, &a.live, "lan", None, None).await.unwrap();
+        let selected = a
+            .media
+            .select_media(&a.db, &a.live, "lan", None, None)
+            .await
+            .unwrap();
         order.push(selected.node_id().to_owned());
     }
     assert!(order.windows(2).all(|w| w[0] != w[1]));
-    wvp_storage::db::query("UPDATE media_nodes SET weight=200 WHERE id='node-b'").execute(&a.db).await.unwrap();
-    let selected = a.media.select_media(&a.db, &a.live, "lan", None, None).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET weight=200 WHERE id='node-b'")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    let selected = a
+        .media
+        .select_media(&a.db, &a.live, "lan", None, None)
+        .await
+        .unwrap();
     assert_eq!(selected.node_id(), "node-b");
-    wvp_storage::db::query("UPDATE media_nodes SET max_streams=1").execute(&a.db).await.unwrap();
-    assert!(a.media.select_media(&a.db, &a.live, "lan", None, None).await.is_none());
-    wvp_storage::db::query("UPDATE media_nodes SET max_streams=100,weight=100").execute(&a.db).await.unwrap();
+    wvp_storage::db::query("UPDATE media_nodes SET max_streams=1")
+        .execute(&a.db)
+        .await
+        .unwrap();
+    assert!(
+        a.media
+            .select_media(&a.db, &a.live, "lan", None, None)
+            .await
+            .is_none()
+    );
+    wvp_storage::db::query("UPDATE media_nodes SET max_streams=100,weight=100")
+        .execute(&a.db)
+        .await
+        .unwrap();
 
     // Seed an active live session bound to node-b, then shut down node-b -> probe must detect offline,
     // evict node-b sessions, and subsequent scheduling MUST fail over to node-a!
@@ -3526,10 +3763,9 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
     for _ in 0..2 {
         let p = call(&a, "media/nodes/probe", &admin, Some(json!({}))).await;
         assert_eq!(p.status(), 200);
-        let pj: Value = serde_json::from_slice(
-            &axum::body::to_bytes(p.into_body(), 4096).await.unwrap(),
-        )
-        .unwrap();
+        let pj: Value =
+            serde_json::from_slice(&axum::body::to_bytes(p.into_body(), 4096).await.unwrap())
+                .unwrap();
         assert_eq!(pj["online"], 1);
         assert_eq!(pj["degraded"], 1);
         assert_eq!(pj["offline"], 0);
@@ -3566,7 +3802,8 @@ async fn t10_multi_zlm_load_balance_failover_autoconfig_and_multinet_routing() {
 }
 
 #[tokio::test]
-async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekeeper_and_reconnect() {
+async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekeeper_and_reconnect()
+{
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}/t11.db?mode=rwc", dir.path().display());
     let a = init(&url).await.unwrap();
@@ -3628,17 +3865,14 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
 
     // Seed downstream device presence + outbox pump on sip_sock -> dev_sock.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<(std::net::SocketAddr, String)>(32);
-    a.presence
-        .write()
-        .await
-        .seed_udp_device_for_test(
-            dev_id,
-            dev_addr,
-            sip_addr,
-            "34020000002000000001",
-            "3402000000",
-            out_tx,
-        );
+    a.presence.write().await.seed_udp_device_for_test(
+        dev_id,
+        dev_addr,
+        sip_addr,
+        "34020000002000000001",
+        "3402000000",
+        out_tx,
+    );
     let sip_sock = std::sync::Arc::new(sip_sock);
     let sip_sock_tx = sip_sock.clone();
     let pump_tx = tokio::spawn(async move {
@@ -3666,7 +3900,9 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
                 text.lines()
                     .find_map(|l| {
                         let (k, v) = l.split_once(':')?;
-                        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                        k.trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| v.trim().to_owned())
                     })
                     .unwrap_or_default()
             };
@@ -3674,27 +3910,44 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
                 let _ = down_ptz_tx.send(text.clone()).await;
                 let ok = format!(
                     "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=cam1\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
-                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                    hdr("Via"),
+                    hdr("From"),
+                    hdr("To"),
+                    hdr("Call-ID"),
+                    hdr("CSeq")
                 );
                 let _ = dev_sock.send_to(ok.as_bytes(), from).await;
             } else if first.starts_with("INVITE ") {
                 let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Playback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 40100 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n";
                 let ok = format!(
                     "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=campb\r\nCall-ID: {}\r\nCSeq: {}\r\nContact: <sip:{dev_id}@{dev_addr}>\r\nContent-Type: APPLICATION/SDP\r\nContent-Length: {}\r\n\r\n{sdp}",
-                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq"), sdp.len()
+                    hdr("Via"),
+                    hdr("From"),
+                    hdr("To"),
+                    hdr("Call-ID"),
+                    hdr("CSeq"),
+                    sdp.len()
                 );
                 let _ = dev_sock.send_to(ok.as_bytes(), from).await;
             } else if first.starts_with("INFO ") {
                 let _ = down_info_tx.send(text.clone()).await;
                 let ok = format!(
                     "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
-                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                    hdr("Via"),
+                    hdr("From"),
+                    hdr("To"),
+                    hdr("Call-ID"),
+                    hdr("CSeq")
                 );
                 let _ = dev_sock.send_to(ok.as_bytes(), from).await;
             } else if first.starts_with("BYE ") {
                 let ok = format!(
                     "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
-                    hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                    hdr("Via"),
+                    hdr("From"),
+                    hdr("To"),
+                    hdr("Call-ID"),
+                    hdr("CSeq")
                 );
                 let _ = dev_sock.send_to(ok.as_bytes(), from).await;
             }
@@ -3746,7 +3999,8 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
         let (inbox_tx, inbox_rx) = tokio::sync::mpsc::channel::<(std::net::SocketAddr, String)>(32);
         let reg_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reg_count_srv = reg_count.clone();
-        let peer_holder = std::sync::Arc::new(tokio::sync::Mutex::new(None::<std::net::SocketAddr>));
+        let peer_holder =
+            std::sync::Arc::new(tokio::sync::Mutex::new(None::<std::net::SocketAddr>));
         let peer_srv = peer_holder.clone();
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 8192];
@@ -3758,7 +4012,9 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
                     text.lines()
                         .find_map(|l| {
                             let (k, v) = l.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                            k.trim()
+                                .eq_ignore_ascii_case(name)
+                                .then(|| v.trim().to_owned())
                         })
                         .unwrap_or_default()
                 };
@@ -3767,7 +4023,11 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
                     if auth.is_empty() {
                         let resp = format!(
                             "SIP/2.0 401 Unauthorized\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=p401\r\nCall-ID: {}\r\nCSeq: {}\r\nWWW-Authenticate: Digest realm=\"{realm}\", nonce=\"parentnonce123\", algorithm=MD5\r\nContent-Length: 0\r\n\r\n",
-                            hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                            hdr("Via"),
+                            hdr("From"),
+                            hdr("To"),
+                            hdr("Call-ID"),
+                            hdr("CSeq")
                         );
                         let _ = sock.send_to(resp.as_bytes(), from).await;
                     } else if let Ok(mut parsed) = digest_auth::AuthorizationHeader::parse(&auth) {
@@ -3781,7 +4041,11 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
                             reg_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let resp = format!(
                                 "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=p200\r\nCall-ID: {}\r\nCSeq: {}\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n",
-                                hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                                hdr("Via"),
+                                hdr("From"),
+                                hdr("To"),
+                                hdr("Call-ID"),
+                                hdr("CSeq")
                             );
                             let _ = sock.send_to(resp.as_bytes(), from).await;
                             let _ = inbox_tx.send((from, text)).await;
@@ -3790,7 +4054,11 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
                 } else if first.starts_with("MESSAGE ") || first.starts_with("NOTIFY ") {
                     let resp = format!(
                         "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=pmok\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
-                        hdr("Via"), hdr("From"), hdr("To"), hdr("Call-ID"), hdr("CSeq")
+                        hdr("Via"),
+                        hdr("From"),
+                        hdr("To"),
+                        hdr("Call-ID"),
+                        hdr("CSeq")
                     );
                     let _ = sock.send_to(resp.as_bytes(), from).await;
                     let _ = inbox_tx.send((from, text)).await;
@@ -3802,8 +4070,10 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
         (inbox_rx, reg_count, peer_holder, task)
     };
 
-    let (mut p1_rx, p1_regs, p1_peer, p1_task) = spawn_parent(p1_sock.clone(), "1100000000", "parent1-pass");
-    let (mut p2_rx, p2_regs, p2_peer, p2_task) = spawn_parent(p2_sock.clone(), "3100000000", "parent2-pass");
+    let (mut p1_rx, p1_regs, p1_peer, p1_task) =
+        spawn_parent(p1_sock.clone(), "1100000000", "parent1-pass");
+    let (mut p2_rx, p2_regs, p2_peer, p2_task) =
+        spawn_parent(p2_sock.clone(), "3100000000", "parent2-pass");
 
     // 4. Create BOTH parent platforms via REST API (Parent 2 uses Gatekeeper mode!).
     let r1 = call(
@@ -3863,8 +4133,14 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(p1_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1, "parent 1 must register");
-    assert!(p2_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1, "parent 2 must register");
+    assert!(
+        p1_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "parent 1 must register"
+    );
+    assert!(
+        p2_regs.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "parent 2 must register"
+    );
 
     // Verify Parent 2 REGISTER used gatekeeper_ip in Contact!
     let mut saw_gk_reg = false;
@@ -3873,7 +4149,10 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
             saw_gk_reg = true;
         }
     }
-    assert!(saw_gk_reg, "gatekeeper platform REGISTER must rewrite Contact/Via IP");
+    assert!(
+        saw_gk_reg,
+        "gatekeeper platform REGISTER must rewrite Contact/Via IP"
+    );
 
     // 5. Map the SAME internal channel ch-cas-1 to DIFFERENT 20-digit GB codes on Parent 1 vs Parent 2!
     let code_p1 = "11000000001320007701";
@@ -3932,7 +4211,8 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
     p1_sock.send_to(cat_req.as_bytes(), w1).await.unwrap();
     let mut got_cat = false;
     for _ in 0..8 {
-        if let Ok(Some((_, msg))) = tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
+        if let Ok(Some((_, msg))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
             && msg.contains("<CmdType>Catalog</CmdType>")
             && msg.contains(code_p1)
         {
@@ -3940,7 +4220,10 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
             break;
         }
     }
-    assert!(got_cat, "parent 1 must receive Catalog with its mapped_code");
+    assert!(
+        got_cat,
+        "parent 1 must receive Catalog with its mapped_code"
+    );
 
     // 7. BOTH Parent 1 and Parent 2 send Live INVITE using their own mapped_code -> BOTH reuse local_stream via startSendRtp!
     while zlm_rx.try_recv().is_ok() {}
@@ -3962,15 +4245,44 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
             "INVITE sip:{mapped_code}@{worker_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {from_addr};branch=z9hG4bK{call_id}\r\nFrom: <sip:{server_id}@{server_domain}>;tag=ft-{call_id}\r\nTo: <sip:{mapped_code}@{server_domain}>\r\nCall-ID: {call_id}\r\nCSeq: 1 INVITE\r\nContact: <sip:{server_id}@{from_addr}>\r\nContent-Type: APPLICATION/SDP\r\nContent-Length: {}\r\n\r\n{sdp}",
             sdp.len()
         );
-        async move { sock.send_to(pkt.as_bytes(), worker_addr).await.unwrap(); }
+        async move {
+            sock.send_to(pkt.as_bytes(), worker_addr).await.unwrap();
+        }
     };
 
-    send_invite(p1_sock.clone(), p1_addr, w1, "11000000002000000001", "1100000000", code_p1, "live-p1", "0100000001", 41000, "Play", "0 0").await;
-    send_invite(p2_sock.clone(), p2_addr, w2, "31000000002000000001", "3100000000", code_p2, "live-p2", "0200000002", 42000, "Play", "0 0").await;
+    send_invite(
+        p1_sock.clone(),
+        p1_addr,
+        w1,
+        "11000000002000000001",
+        "1100000000",
+        code_p1,
+        "live-p1",
+        "0100000001",
+        41000,
+        "Play",
+        "0 0",
+    )
+    .await;
+    send_invite(
+        p2_sock.clone(),
+        p2_addr,
+        w2,
+        "31000000002000000001",
+        "3100000000",
+        code_p2,
+        "live-p2",
+        "0200000002",
+        42000,
+        "Play",
+        "0 0",
+    )
+    .await;
 
     let mut p1_200 = String::new();
     for _ in 0..8 {
-        if let Ok(Some((_, m))) = tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
+        if let Ok(Some((_, m))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
             && m.starts_with("SIP/2.0 200")
         {
             p1_200 = m;
@@ -3981,7 +4293,8 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
 
     let mut p2_200 = String::new();
     for _ in 0..8 {
-        if let Ok(Some((_, m))) = tokio::time::timeout(std::time::Duration::from_secs(2), p2_rx.recv()).await
+        if let Ok(Some((_, m))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), p2_rx.recv()).await
             && m.starts_with("SIP/2.0 200")
         {
             p2_200 = m;
@@ -3994,15 +4307,24 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
     // Confirm ZLM startSendRtp was called twice on the EXACT SAME local_stream, and Parent 2 passed fixed src_port in [31000,31010]!
     let mut send_calls = Vec::new();
     for _ in 0..4 {
-        if let Ok(Some((m, body))) = tokio::time::timeout(std::time::Duration::from_millis(500), zlm_rx.recv()).await
+        if let Ok(Some((m, body))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), zlm_rx.recv()).await
             && m == "startSendRtp"
         {
             send_calls.push(body);
         }
     }
     assert_eq!(send_calls.len(), 2, "{send_calls:?}");
-    assert!(send_calls.iter().all(|b| b.contains(&format!("stream={local_stream}"))), "{send_calls:?}");
-    assert!(send_calls.iter().any(|b| b.contains("src_port=3100")), "gatekeeper must pass fixed src_port: {send_calls:?}");
+    assert!(
+        send_calls
+            .iter()
+            .all(|b| b.contains(&format!("stream={local_stream}"))),
+        "{send_calls:?}"
+    );
+    assert!(
+        send_calls.iter().any(|b| b.contains("src_port=3100")),
+        "gatekeeper must pass fixed src_port: {send_calls:?}"
+    );
 
     // Parent 1 sends BYE -> stops ONLY Parent 1's push, Parent 2 remains active & local source remains pinned!
     let bye1 = format!(
@@ -4015,13 +4337,30 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
         .unwrap();
     assert_eq!(m_stop, "stopSendRtp");
     assert!(b_stop.contains("ssrc=0100000001"), "{b_stop}");
-    assert!(a.live.is_pinned_for_test(ch_id, live::Profile::Main).await, "Parent 2 pin must keep local source alive!");
+    assert!(
+        a.live.is_pinned_for_test(ch_id, live::Profile::Main).await,
+        "Parent 2 pin must keep local source alive!"
+    );
 
     // 8. Parent 1 sends Playback INVITE + SIP INFO (MANSRTSP Scale: 2.0) -> forwarded to downstream camera!
-    send_invite(p1_sock.clone(), p1_addr, w1, "11000000002000000001", "1100000000", code_p1, "pb-p1", "1100000009", 43000, "Playback", "1766620800 1766624400").await;
+    send_invite(
+        p1_sock.clone(),
+        p1_addr,
+        w1,
+        "11000000002000000001",
+        "1100000000",
+        code_p1,
+        "pb-p1",
+        "1100000009",
+        43000,
+        "Playback",
+        "1766620800 1766624400",
+    )
+    .await;
     let mut pb_200 = false;
     for _ in 0..8 {
-        if let Ok(Some((_, m))) = tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
+        if let Ok(Some((_, m))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), p1_rx.recv()).await
             && m.starts_with("SIP/2.0 200")
             && m.contains("s=Playback")
         {
@@ -4041,7 +4380,10 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
         .await
         .unwrap()
         .unwrap();
-    assert!(down_info.contains("Scale: 2.0") && down_info.contains("Range: npt=60-"), "{down_info}");
+    assert!(
+        down_info.contains("Scale: 2.0") && down_info.contains("Range: npt=60-"),
+        "{down_info}"
+    );
 
     // 9. Parent 1 sends PTZ DeviceControl -> forwarded to downstream camera with local ch_code!
     let ptz_xml = format!(
@@ -4056,14 +4398,22 @@ async fn t11_dual_parent_cascade_register_catalog_live_playback_info_ptz_gatekee
         .await
         .unwrap()
         .unwrap();
-    assert!(down_ptz.contains("A50F0101200000D6") && down_ptz.contains(ch_code), "{down_ptz}");
+    assert!(
+        down_ptz.contains("A50F0101200000D6") && down_ptz.contains(ch_code),
+        "{down_ptz}"
+    );
 
     // 10. Reconnect recovery: trigger reconnect -> re-registers and stays online.
     let before_regs = p1_regs.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
-        call(&a, "cascade/platforms/plat-bj/reconnect", &admin, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &a,
+            "cascade/platforms/plat-bj/reconnect",
+            &admin,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         202
     );
     for _ in 0..30 {
@@ -4157,8 +4507,14 @@ async fn t12_prometheus_metrics_and_tracing_correlation_redaction() {
     assert!(body.contains("wvp_devices_online 1"), "{body}");
     assert!(body.contains("wvp_device_online_ratio 0.5"), "{body}");
     assert!(body.contains("wvp_sip_transactions_total 2"), "{body}");
-    assert!(body.contains("wvp_sip_transactions_success_total 1"), "{body}");
-    assert!(body.contains("wvp_sip_transaction_duration_ms_sum 60"), "{body}");
+    assert!(
+        body.contains("wvp_sip_transactions_success_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("wvp_sip_transaction_duration_ms_sum 60"),
+        "{body}"
+    );
     assert!(body.contains("wvp_rtp_ports_free 91"), "{body}");
     assert!(body.contains("wvp_live_sources_active 0"), "{body}");
     assert!(body.contains("wvp_live_viewers_active 0"), "{body}");
@@ -4272,7 +4628,10 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
                         // Fail first PUT to verify backoff retry!
                         return Code::SERVICE_UNAVAILABLE;
                     }
-                    st_put.lock().await.insert(format!("{bucket}/{key}"), body.to_vec());
+                    st_put
+                        .lock()
+                        .await
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
                     Code::OK
                 }
             },
@@ -4437,9 +4796,14 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
     // 3. First sync: 1st PUT fails with 503 (queued for retry), 2nd PUT succeeds!
     let sync1: Value = serde_json::from_slice(
         &axum::body::to_bytes(
-            call(&a, "cloud-records/s3/sync", &admin, Some(json!({"force": true})))
-                .await
-                .into_body(),
+            call(
+                &a,
+                "cloud-records/s3/sync",
+                &admin,
+                Some(json!({"force": true})),
+            )
+            .await
+            .into_body(),
             4096,
         )
         .await
@@ -4452,9 +4816,14 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
     // 4. Second forced sync: retries failed job -> uploads cleanly, deletes local file, AND remote cleanup deletes expired object!
     let sync2: Value = serde_json::from_slice(
         &axum::body::to_bytes(
-            call(&a, "cloud-records/s3/sync", &admin, Some(json!({"force": true})))
-                .await
-                .into_body(),
+            call(
+                &a,
+                "cloud-records/s3/sync",
+                &admin,
+                Some(json!({"force": true})),
+            )
+            .await
+            .into_body(),
             4096,
         )
         .await
@@ -4462,9 +4831,18 @@ async fn t14_s3_sigv4_upload_retry_proxy_range_and_remote_expiry_cleanup() {
     )
     .unwrap();
     assert_eq!(sync2["uploaded"], 1, "{sync2}");
-    assert!(sync2["remote_deleted"].as_u64().unwrap() >= 1 || !deleted_keys.lock().await.is_empty(), "{sync2}");
-    assert!(!fresh_path.exists(), "local file must be deleted when delete_local_after_upload=true");
-    assert!(!deleted_keys.lock().await.is_empty(), "expired S3 object must be deleted via SigV4 DELETE");
+    assert!(
+        sync2["remote_deleted"].as_u64().unwrap() >= 1 || !deleted_keys.lock().await.is_empty(),
+        "{sync2}"
+    );
+    assert!(
+        !fresh_path.exists(),
+        "local file must be deleted when delete_local_after_upload=true"
+    );
+    assert!(
+        !deleted_keys.lock().await.is_empty(),
+        "expired S3 object must be deleted via SigV4 DELETE"
+    );
 
     // 5. Proxy Range 206 playback of the remaining S3-archived fresh.mp4!
     let list: Value = serde_json::from_slice(
@@ -4535,23 +4913,29 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
     let (zlm_tx, mut zlm_rx) = tokio::sync::mpsc::channel::<String>(16);
     let mock_zlm = Router::new().route(
         "/index/api/{method}",
-        post(move |axum::extract::Path(method): axum::extract::Path<String>| {
-            let zlm_tx = zlm_tx.clone();
-            async move {
-                let _ = zlm_tx.send(method.clone()).await;
-                Json(match method.as_str() {
-                    "openRtpServer" => json!({"code":0,"port":35002}),
-                    "isMediaOnline" => json!({"code":0,"online":true}),
-                    _ => json!({"code":0}),
-                })
-            }
-        }),
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>| {
+                let zlm_tx = zlm_tx.clone();
+                async move {
+                    let _ = zlm_tx.send(method.clone()).await;
+                    Json(match method.as_str() {
+                        "openRtpServer" => json!({"code":0,"port":35002}),
+                        "isMediaOnline" => json!({"code":0,"online":true}),
+                        _ => json!({"code":0}),
+                    })
+                }
+            },
+        ),
     );
     let zlm_srv = tokio::spawn(async move { axum::serve(zlm_l, mock_zlm).await.unwrap() });
     a.jt808.configure_for_test(media).await;
 
     // Start embedded JT/T 808 TCP + 1078 media TCP gateway on ephemeral loopback ports.
-    let (jt808_addr, jt1078_addr) = a.jt808.start_listeners(&a, "127.0.0.1:0", "127.0.0.1:0").await.unwrap();
+    let (jt808_addr, jt1078_addr) = a
+        .jt808
+        .start_listeners(&a, "127.0.0.1:0", "127.0.0.1:0")
+        .await
+        .unwrap();
 
     // 1. Simulated JT/T 808-2019 vehicle terminal connects, registers (0x0100 -> 0x8100), authenticates (0x0102 -> 0x8001).
     let mut term = tokio::net::TcpStream::connect(jt808_addr).await.unwrap();
@@ -4600,7 +4984,9 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
     let n = term.read(&mut tmp).await.unwrap();
     rbuf.extend_from_slice(&tmp[..n]);
     assert_eq!(
-        jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap().msg_id,
+        jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap())
+            .unwrap()
+            .msg_id,
         jt::MSG_PLAT_GENERAL_ACK
     );
 
@@ -4627,15 +5013,20 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
     let n = term.read(&mut tmp).await.unwrap();
     rbuf.extend_from_slice(&tmp[..n]);
     assert_eq!(
-        jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap()).unwrap().msg_id,
+        jt::decode_packet(&jt::extract_frame(&mut rbuf).unwrap())
+            .unwrap()
+            .msg_id,
         jt::MSG_PLAT_GENERAL_ACK
     );
 
     // Verify terminal appears in /api/v1/jt808/terminals and unified channels in /api/v1/channels.
     let terms: Value = serde_json::from_slice(
-        &axum::body::to_bytes(call(&a, "jt808/terminals", &admin, None).await.into_body(), 8192)
-            .await
-            .unwrap(),
+        &axum::body::to_bytes(
+            call(&a, "jt808/terminals", &admin, None).await.into_body(),
+            8192,
+        )
+        .await
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(terms.as_array().unwrap().len(), 1);
@@ -4647,9 +5038,14 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
     // Verify GPS track persisted for map & alarm persisted for alarm center!
     let tracks: Value = serde_json::from_slice(
         &axum::body::to_bytes(
-            call(&a, &format!("map/tracks?device_id={gb_dev_id}"), &admin, None)
-                .await
-                .into_body(),
+            call(
+                &a,
+                &format!("map/tracks?device_id={gb_dev_id}"),
+                &admin,
+                None,
+            )
+            .await
+            .into_body(),
             4096,
         )
         .await
@@ -4671,7 +5067,12 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
             .unwrap(),
     )
     .unwrap();
-    let ch1 = chs.as_array().unwrap().iter().find(|c| c["source_type"] == "jt808").unwrap();
+    let ch1 = chs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["source_type"] == "jt808")
+        .unwrap();
     let ch_id = ch1["id"].as_str().unwrap().to_owned();
 
     // 3. Start unified live preview on the JT/T 808 channel -> terminal receives 0x9101 and streams 1078 RTP!
@@ -4705,7 +5106,8 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
     media_conn.write_all(&rtp_frame).await.unwrap();
     let mut saw_open = false;
     for _ in 0..4 {
-        if let Ok(Some(m)) = tokio::time::timeout(std::time::Duration::from_secs(1), zlm_rx.recv()).await
+        if let Ok(Some(m)) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), zlm_rx.recv()).await
             && m == "openRtpServer"
         {
             saw_open = true;
@@ -4756,10 +5158,9 @@ async fn t15_jt808_1078_register_location_alarm_live_playback_and_cascade_gb() {
     term.write_all(&resp_1205).await.unwrap();
     let q_res = q_task.await.unwrap();
     assert_eq!(q_res.status(), 200);
-    let q_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(q_res.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let q_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(q_res.into_body(), 4096).await.unwrap())
+            .unwrap();
     assert_eq!(q_json["items"].as_array().unwrap().len(), 1);
 
     // Historical playback instruction 0x9201.
@@ -4874,9 +5275,14 @@ async fn compat_wvp_end_to_end_rbac_and_leases() {
     let ch1_code = "34020000001320000101";
     let ch2_code = "34020000001320000102";
     assert_eq!(
-        call(&a, "devices", &admin_cookie, Some(json!({"id": dev1, "name": "NVR-A"})))
-            .await
-            .status(),
+        call(
+            &a,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id": dev1, "name": "NVR-A"}))
+        )
+        .await
+        .status(),
         201
     );
     let r1 = call(
@@ -5005,7 +5411,14 @@ async fn compat_wvp_end_to_end_rbac_and_leases() {
     );
 
     // Unauthenticated legacy request -> 401 WVP envelope
-    let (st, body) = call_compat(&app, "GET", "/api/device/query/devices?page=1&count=10", None, None).await;
+    let (st, body) = call_compat(
+        &app,
+        "GET",
+        "/api/device/query/devices?page=1&count=10",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, 401);
     assert_eq!(body["code"], 401);
 
@@ -5099,21 +5512,49 @@ async fn compat_wvp_end_to_end_rbac_and_leases() {
     assert_eq!(st, 200);
     let admin_tok = body["data"]["accessToken"].as_str().unwrap().to_owned();
 
-    let (st, proxies) = call_compat(&app, "GET", "/api/proxy/list?page=1&count=15", Some(&admin_tok), None).await;
+    let (st, proxies) = call_compat(
+        &app,
+        "GET",
+        "/api/proxy/list?page=1&count=15",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(proxies["data"]["total"], 1);
     assert!(!proxies.to_string().contains("supersecret"));
 
-    let (st, pushes) = call_compat(&app, "GET", "/api/push/list?page=1&count=15", Some(&admin_tok), None).await;
+    let (st, pushes) = call_compat(
+        &app,
+        "GET",
+        "/api/push/list?page=1&count=15",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(pushes["data"]["total"], 1);
 
-    let (st, plats) = call_compat(&app, "GET", "/api/platform/query/15/1", Some(&admin_tok), None).await;
+    let (st, plats) = call_compat(
+        &app,
+        "GET",
+        "/api/platform/query/15/1",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(plats["data"]["total"], 1);
     assert!(!plats.to_string().contains("cascade-secret-xyz"));
 
-    let (st, nodes) = call_compat(&app, "GET", "/api/server/media_server/list", Some(&admin_tok), None).await;
+    let (st, nodes) = call_compat(
+        &app,
+        "GET",
+        "/api/server/media_server/list",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(nodes["data"].as_array().unwrap().len(), 1);
     assert!(!nodes.to_string().contains("zlm-secret-xyz-999"));
@@ -5121,7 +5562,14 @@ async fn compat_wvp_end_to_end_rbac_and_leases() {
     // Logout revokes token immediately
     let (st, _) = call_compat(&app, "POST", "/api/user/logout", Some(&viewer_tok), None).await;
     assert_eq!(st, 200);
-    let (st, _) = call_compat(&app, "GET", "/api/device/query/devices?page=1&count=10", Some(&viewer_tok), None).await;
+    let (st, _) = call_compat(
+        &app,
+        "GET",
+        "/api/device/query/devices?page=1&count=10",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, 401);
 }
 
@@ -5222,7 +5670,14 @@ async fn t17_dual_instance_fencing_forwarding_and_multidialect_parity() {
                 .to_string(),
         ))
         .unwrap();
-    assert_eq!(router(node_b.clone()).oneshot(bad_req).await.unwrap().status(), 403);
+    assert_eq!(
+        router(node_b.clone())
+            .oneshot(bad_req)
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
 
     // Direct call to node-b with stale epoch (1) -> 409 Conflict
     let stale_req = Request::builder()
@@ -5235,7 +5690,14 @@ async fn t17_dual_instance_fencing_forwarding_and_multidialect_parity() {
                 .to_string(),
         ))
         .unwrap();
-    assert_eq!(router(node_b.clone()).oneshot(stale_req).await.unwrap().status(), 409);
+    assert_eq!(
+        router(node_b.clone())
+            .oneshot(stale_req)
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
 
     // Cross-instance dispatch from node-a forwards to node-b and updates fenced status
     let forwarded = cluster::dispatch_to_owner(
@@ -5250,12 +5712,13 @@ async fn t17_dual_instance_fencing_forwarding_and_multidialect_parity() {
     assert_eq!(forwarded["lease_epoch"], 2);
     assert_eq!(forwarded["updated"], true);
 
-    let saved: (String, String, i64) =
-        wvp_storage::db::query_as("SELECT device_status,device_reason,lease_epoch FROM devices WHERE id=?")
-            .bind(dev)
-            .fetch_one(&node_a.db)
-            .await
-            .unwrap();
+    let saved: (String, String, i64) = wvp_storage::db::query_as(
+        "SELECT device_status,device_reason,lease_epoch FROM devices WHERE id=?",
+    )
+    .bind(dev)
+    .fetch_one(&node_a.db)
+    .await
+    .unwrap();
     assert_eq!(saved, ("ON".into(), "node-b-ok".into(), 2));
 
     // /api/v1/cluster/leases lists active lease
@@ -5296,9 +5759,14 @@ async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
     let dev = "34020000001320002022";
     let code = "34020000001320002101";
     assert_eq!(
-        call(&a, "devices", &admin, Some(json!({"id": dev, "name": "2022IPC"})))
-            .await
-            .status(),
+        call(
+            &a,
+            "devices",
+            &admin,
+            Some(json!({"id": dev, "name": "2022IPC"}))
+        )
+        .await
+        .status(),
         201
     );
     let rc = call(
@@ -5372,7 +5840,9 @@ async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
             &a,
             &format!("channels/{ch_id}/gb2022/mask"),
             &admin,
-            Some(json!({"enabled": true, "areas": [{"x": 10, "y": 20, "width": 100, "height": 80}]})),
+            Some(
+                json!({"enabled": true, "areas": [{"x": 10, "y": 20, "width": 100, "height": 80}]})
+            ),
         )
         .await
         .status(),
@@ -5425,9 +5895,14 @@ async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
 
     // 2. Query read-back and verify stored config via GET /api/v1/channels/{id}/gb2022
     assert_eq!(
-        call(&a, &format!("channels/{ch_id}/gb2022/query"), &admin, Some(json!({"kind": "ptz_position"})))
-            .await
-            .status(),
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/query"),
+            &admin,
+            Some(json!({"kind": "ptz_position"}))
+        )
+        .await
+        .status(),
         202
     );
     let (_, pq) = rx.recv().await.unwrap();
@@ -5435,9 +5910,14 @@ async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
 
     // Invalid flip mode rejected with 400
     assert_eq!(
-        call(&a, &format!("channels/{ch_id}/gb2022/flip"), &admin, Some(json!({"mode": "skew"})))
-            .await
-            .status(),
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/flip"),
+            &admin,
+            Some(json!({"mode": "skew"}))
+        )
+        .await
+        .status(),
         400
     );
 
@@ -5487,11 +5967,21 @@ async fn t18_gb2022_negotiation_catalog_ext_manscdp_readback_and_rbac() {
         .next()
         .unwrap()
         .to_owned();
-    assert_eq!(call(&a, &format!("channels/{ch_id}/gb2022"), &ro_cookie, None).await.status(), 200);
     assert_eq!(
-        call(&a, &format!("channels/{ch_id}/gb2022/flip"), &ro_cookie, Some(json!({"mode": "none"})))
+        call(&a, &format!("channels/{ch_id}/gb2022"), &ro_cookie, None)
             .await
             .status(),
+        200
+    );
+    assert_eq!(
+        call(
+            &a,
+            &format!("channels/{ch_id}/gb2022/flip"),
+            &ro_cookie,
+            Some(json!({"mode": "none"}))
+        )
+        .await
+        .status(),
         403
     );
 }
@@ -5520,9 +6010,14 @@ async fn t19_gb2022_ops_upgrade_sd_config_and_reverse_keyframe_playback() {
         .to_owned();
     let dev = "34020000001320002029";
     assert_eq!(
-        call(&a, "devices", &admin, Some(json!({"id": dev, "name": "OpsIPC"})))
-            .await
-            .status(),
+        call(
+            &a,
+            "devices",
+            &admin,
+            Some(json!({"id": dev, "name": "OpsIPC"}))
+        )
+        .await
+        .status(),
         201
     );
 
@@ -5615,7 +6110,13 @@ async fn t19_gb2022_ops_upgrade_sd_config_and_reverse_keyframe_playback() {
         .status(),
         202
     );
-    assert!(rx.recv().await.unwrap().1.contains("<ConfigType>SDCardStatus</ConfigType>"));
+    assert!(
+        rx.recv()
+            .await
+            .unwrap()
+            .1
+            .contains("<ConfigType>SDCardStatus</ConfigType>")
+    );
 
     // 2. GET /gb2022-ops returns persisted configs & upgrade state
     let gr = call(&a, &format!("devices/{dev}/gb2022-ops"), &admin, None).await;
@@ -5802,12 +6303,23 @@ async fn t20_onvif_discover_enroll_live_ptz_imaging_time_and_cascade() {
     // List hides password
     let lr = call(&a, "onvif/devices", &admin, None).await;
     assert_eq!(lr.status(), 200);
-    let lb = String::from_utf8(axum::body::to_bytes(lr.into_body(), 16384).await.unwrap().to_vec())
-        .unwrap();
+    let lb = String::from_utf8(
+        axum::body::to_bytes(lr.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(!lb.contains("onvif-secret-pw"));
 
     // Start live preview via unified /api/v1/live-sessions -> triggers ZLM addStreamProxy
-    let sr = call(&a, "live-sessions", &admin, Some(json!({"channel_id": ch_id}))).await;
+    let sr = call(
+        &a,
+        "live-sessions",
+        &admin,
+        Some(json!({"channel_id": ch_id})),
+    )
+    .await;
     assert_eq!(sr.status(), 200);
     assert!(zlm_proxy_called.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -5835,14 +6347,25 @@ async fn t20_onvif_discover_enroll_live_ptz_imaging_time_and_cascade() {
         200
     );
     assert_eq!(
-        call(&a, &format!("onvif/devices/{onvif_id}/sync-time"), &admin, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &a,
+            &format!("onvif/devices/{onvif_id}/sync-time"),
+            &admin,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         200
     );
     let rep = call(&a, &format!("onvif/channels/{ch_id}/replay"), &admin, None).await;
     assert_eq!(rep.status(), 200);
-    let rep_str = String::from_utf8(axum::body::to_bytes(rep.into_body(), 8192).await.unwrap().to_vec()).unwrap();
+    let rep_str = String::from_utf8(
+        axum::body::to_bytes(rep.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(rep_str.contains("rec_ov1"));
     assert!(!rep_str.contains("admin:secret@"));
 
@@ -5929,12 +6452,18 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
         "wvp-vendor-worker"
     };
     let worker_bin = [
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug").join(bin_name),
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release").join(bin_name),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(bin_name),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/release")
+            .join(bin_name),
     ]
     .into_iter()
     .find(|p| p.is_file())
-    .expect("wvp-vendor-worker binary must exist; run `cargo test -p wvp-adapter-vendor-sdk` first");
+    .expect(
+        "wvp-vendor-worker binary must exist; run `cargo test -p wvp-adapter-vendor-sdk` first",
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}/vendor.db?mode=rwc", dir.path().display());
@@ -5975,10 +6504,8 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(cr.status(), 201);
-    let cv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(cr.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let cv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(cr.into_body(), 8192).await.unwrap()).unwrap();
     let dh_gw_id = cv["id"].as_str().unwrap().to_owned();
     let pid1 = cv["worker_health"]["pid"].as_u64().unwrap();
     assert_eq!(cv["has_ehome_key"], true);
@@ -5987,7 +6514,10 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     let gl = call(&a, "vendor/gateways", &admin, None).await;
     assert_eq!(gl.status(), 200);
     let gl_str = String::from_utf8(
-        axum::body::to_bytes(gl.into_body(), 16384).await.unwrap().to_vec(),
+        axum::body::to_bytes(gl.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
     assert!(!gl_str.contains("super-secret-ehome-key"));
@@ -6001,10 +6531,8 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(ct.status(), 200);
-    let ctv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ct.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let ctv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ct.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(ctv["isolated"], true);
     assert_eq!(ctv["recovered"], true);
     assert!(ctv["worker_health"]["restart_count"].as_u64().unwrap() >= 1);
@@ -6019,10 +6547,9 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(sy.status(), 200);
-    let syv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(sy.into_body(), 16384).await.unwrap(),
-    )
-    .unwrap();
+    let syv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(sy.into_body(), 16384).await.unwrap())
+            .unwrap();
     let gb_id = syv["devices"][0]["gb_device_id"].as_str().unwrap();
     assert!(gb_id.starts_with("8300000000"));
     let dh_ch_id = syv["devices"][0]["channels"][0]["channel_id"]
@@ -6077,10 +6604,8 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(ic.status(), 201);
-    let icv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ic.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let icv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ic.into_body(), 8192).await.unwrap()).unwrap();
     let isup_gw_id = icv["id"].as_str().unwrap().to_owned();
     let isup_addr = icv["isup_listen_addr"].as_str().unwrap().to_owned();
 
@@ -6170,12 +6695,17 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     });
 
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    let hl = call(&a, &format!("vendor/gateways/{isup_gw_id}/health"), &admin, None).await;
-    assert_eq!(hl.status(), 200);
-    let hlv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(hl.into_body(), 16384).await.unwrap(),
+    let hl = call(
+        &a,
+        &format!("vendor/gateways/{isup_gw_id}/health"),
+        &admin,
+        None,
     )
-    .unwrap();
+    .await;
+    assert_eq!(hl.status(), 200);
+    let hlv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(hl.into_body(), 16384).await.unwrap())
+            .unwrap();
     assert_eq!(hlv["isup_devices"].as_array().unwrap().len(), 1);
     assert_eq!(hlv["alarms"].as_array().unwrap().len(), 1);
 
@@ -6187,10 +6717,9 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(isy.status(), 200);
-    let isyv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(isy.into_body(), 16384).await.unwrap(),
-    )
-    .unwrap();
+    let isyv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(isy.into_body(), 16384).await.unwrap())
+            .unwrap();
     let hk_ch_id = isyv["devices"][0]["channels"][0]["channel_id"]
         .as_str()
         .unwrap()
@@ -6204,10 +6733,9 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(ptz_r.status(), 200);
-    let ptzv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ptz_r.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let ptzv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ptz_r.into_body(), 8192).await.unwrap())
+            .unwrap();
     assert_eq!(ptzv["via"], "isup_tcp");
 
     let pb_r = call(
@@ -6218,10 +6746,9 @@ async fn t21_vendor_sdk_isup_isolation_recovery_and_rbac() {
     )
     .await;
     assert_eq!(pb_r.status(), 200);
-    let pbv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(pb_r.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let pbv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(pb_r.into_body(), 8192).await.unwrap())
+            .unwrap();
     assert_eq!(pbv["via"], "isup_tcp");
     isup_dev.await.unwrap();
 
@@ -6380,7 +6907,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     let ca_res = call(&a, "security/ca/init", &admin, Some(json!({}))).await;
     assert_eq!(ca_res.status(), 201);
     let cav: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ca_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ca_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let srv_pub = cav["platform_cert"]["pub_hex"].as_str().unwrap().to_owned();
@@ -6395,7 +6924,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     .await;
     assert_eq!(ok_cert_r.status(), 201);
     let ok_v: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ok_cert_r.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ok_cert_r.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let ok_cert: GmCert = serde_json::from_value(ok_v["cert"].clone()).unwrap();
@@ -6414,7 +6945,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     .await;
     assert_eq!(exp_cert_r.status(), 201);
     let exp_v: Value = serde_json::from_slice(
-        &axum::body::to_bytes(exp_cert_r.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(exp_cert_r.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let exp_cert: GmCert = serde_json::from_value(exp_v["cert"].clone()).unwrap();
@@ -6424,7 +6957,10 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     let st_r = call(&a, "security/status", &admin, None).await;
     assert_eq!(st_r.status(), 200);
     let st_str = String::from_utf8(
-        axum::body::to_bytes(st_r.into_body(), 16384).await.unwrap().to_vec(),
+        axum::body::to_bytes(st_r.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
     assert!(!st_str.contains(&ok_priv));
@@ -6438,10 +6974,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     )
     .await;
     assert_eq!(ch_r.status(), 200);
-    let chv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ch_r.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let chv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ch_r.into_body(), 4096).await.unwrap())
+            .unwrap();
     let r1 = chv["random1"].as_str().unwrap();
     let srv_id = chv["server_id"].as_str().unwrap();
     let proof =
@@ -6463,10 +6998,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
         Some(json!({"device_id": "34020000001320000099"})),
     )
     .await;
-    let chv2: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ch_r2.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let chv2: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ch_r2.into_body(), 4096).await.unwrap())
+            .unwrap();
     let mut forged = build_device_auth_proof(
         "34020000001320000099",
         srv_id,
@@ -6496,10 +7030,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
         Some(json!({"device_id": "34020000001320000088"})),
     )
     .await;
-    let chv3: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ch_r3.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let chv3: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ch_r3.into_body(), 4096).await.unwrap())
+            .unwrap();
     let exp_proof = build_device_auth_proof(
         "34020000001320000088",
         srv_id,
@@ -6535,7 +7068,9 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     .await;
     assert_eq!(vkek_r.status(), 200);
     let vkv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(vkek_r.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(vkek_r.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let env: VkekEnvelope = serde_json::from_value(vkv["envelope"].clone()).unwrap();
@@ -6561,7 +7096,10 @@ async fn t22_gb35114_mutual_auth_rejects_expired_forged_vkek_and_sgcc_b() {
     let sres = call(&a, "security/sgcc-b/resources", &admin, None).await;
     assert_eq!(sres.status(), 200);
     let sbody = String::from_utf8(
-        axum::body::to_bytes(sres.into_body(), 8192).await.unwrap().to_vec(),
+        axum::body::to_bytes(sres.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
     assert!(sbody.contains("10010000001310000099"));
@@ -6618,9 +7156,24 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}/ai.db?mode=rwc", dir.path().display());
     let a = init(&url).await.unwrap();
-    let lr = call(&a, "login", "", Some(json!({"password":"Ai-Admin-12345","setup":true}))).await;
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Ai-Admin-12345","setup":true})),
+    )
+    .await;
     assert_eq!(lr.status(), 204);
-    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let admin = lr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
 
     // Seed two devices/channels & an active viewer on ch-ai-1
     wvp_storage::db::query("INSERT INTO devices(id,name) VALUES('34020000001320000001','AI-NVR')")
@@ -6664,9 +7217,24 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
         .status(),
         201
     );
-    let ol = call(&a, "login", "", Some(json!({"username":"op_ai","password":"OpAi-Password-1234"}))).await;
+    let ol = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"op_ai","password":"OpAi-Password-1234"})),
+    )
+    .await;
     assert_eq!(ol.status(), 204);
-    let op_cookie = ol.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let op_cookie = ol
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let op_tok = op_cookie.strip_prefix("wvp=").unwrap();
     let (_lease, _st) = a
         .live
@@ -6718,7 +7286,9 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
     .await;
     assert_eq!(prop_r.status(), 200);
     let pv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(prop_r.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(prop_r.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let prop_id = pv["proposals"][0]["id"].as_str().unwrap().to_owned();
@@ -6734,10 +7304,8 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
     )
     .await;
     assert_eq!(cf.status(), 200);
-    let cfv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(cf.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let cfv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(cf.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(cfv["status"], "executed");
     assert_eq!(a.live.count_viewers_by_owner(op_tok).await, 0);
 
@@ -6745,8 +7313,16 @@ async fn t23_ai_assistant_rbac_confirmation_and_audit() {
         .fetch_all(&a.db)
         .await
         .unwrap();
-    for expected in ["ai.tool.denied", "ai.proposal.created", "ai.proposal.confirm", "ai.tool.execute"] {
-        assert!(audit_rows.iter().any(|x| x == expected), "missing audit action {expected}");
+    for expected in [
+        "ai.tool.denied",
+        "ai.proposal.created",
+        "ai.proposal.confirm",
+        "ai.tool.execute",
+    ] {
+        assert!(
+            audit_rows.iter().any(|x| x == expected),
+            "missing audit action {expected}"
+        );
     }
 
     srv.abort();
@@ -6767,43 +7343,76 @@ async fn opt_legacy_password_upgrade_and_login_rate_limit() {
         .execute(&a.db)
         .await
         .unwrap();
-    wvp_storage::db::query("INSERT INTO user_roles(username,role) VALUES('legacy_u','legacy_role')")
-        .execute(&a.db)
-        .await
-        .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO user_roles(username,role) VALUES('legacy_u','legacy_role')",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
 
     // 1. First login verifies legacy MD5 & transparently upgrades DB hash to Argon2
     assert_eq!(
-        call(&a, "login", "", Some(json!({"username":"legacy_u","password":"wrong-password-1"})))
-            .await
-            .status(),
+        call(
+            &a,
+            "login",
+            "",
+            Some(json!({"username":"legacy_u","password":"wrong-password-1"}))
+        )
+        .await
+        .status(),
         401
     );
-    let ok1 = call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"}))).await;
+    let ok1 = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"legacy_u","password":"123456"})),
+    )
+    .await;
     assert_eq!(ok1.status(), 204);
-    let upgraded: String = wvp_storage::db::query_scalar("SELECT hash FROM users WHERE username='legacy_u'")
-        .fetch_one(&a.db)
-        .await
-        .unwrap();
-    assert!(upgraded.starts_with("$argon2"), "expected argon2 hash, got {upgraded}");
+    let upgraded: String =
+        wvp_storage::db::query_scalar("SELECT hash FROM users WHERE username='legacy_u'")
+            .fetch_one(&a.db)
+            .await
+            .unwrap();
+    assert!(
+        upgraded.starts_with("$argon2"),
+        "expected argon2 hash, got {upgraded}"
+    );
 
     // 2. Subsequent login succeeds using the upgraded Argon2 hash
-    let ok2 = call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"}))).await;
+    let ok2 = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"legacy_u","password":"123456"})),
+    )
+    .await;
     assert_eq!(ok2.status(), 204);
 
     // 3. Five consecutive failed logins trigger 429 rate limiting
     for _ in 0..5 {
         assert_eq!(
-            call(&a, "login", "", Some(json!({"username":"legacy_u","password":"bad-password-99"})))
-                .await
-                .status(),
+            call(
+                &a,
+                "login",
+                "",
+                Some(json!({"username":"legacy_u","password":"bad-password-99"}))
+            )
+            .await
+            .status(),
             401
         );
     }
     assert_eq!(
-        call(&a, "login", "", Some(json!({"username":"legacy_u","password":"123456"})))
-            .await
-            .status(),
+        call(
+            &a,
+            "login",
+            "",
+            Some(json!({"username":"legacy_u","password":"123456"}))
+        )
+        .await
+        .status(),
         429
     );
 }
@@ -6815,15 +7424,32 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
     let mut a = init(&url).await.unwrap();
     a.hook = Some(("h".repeat(32), "node-hevc".into()));
 
-    let lr = call(&a, "login", "", Some(json!({"password":"Hevc-Admin-12345","setup":true}))).await;
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Hevc-Admin-12345","setup":true})),
+    )
+    .await;
     assert_eq!(lr.status(), 204);
-    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let admin = lr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let admin_tok = admin.strip_prefix("wvp=").unwrap();
 
-    wvp_storage::db::query("INSERT INTO devices(id,name) VALUES('34020000001320000055','H265球机')")
-        .execute(&a.db)
-        .await
-        .unwrap();
+    wvp_storage::db::query(
+        "INSERT INTO devices(id,name) VALUES('34020000001320000055','H265球机')",
+    )
+    .execute(&a.db)
+    .await
+    .unwrap();
     wvp_storage::db::query("INSERT INTO channels(channel_id,device_id,code,name,parent,status,revision) VALUES('ch-hevc','34020000001320000055','34020000001320000055','4K主通道','34020000001320000055','ON',1)")
         .execute(&a.db)
         .await
@@ -6857,22 +7483,34 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
             .to_string(),
         ))
         .unwrap();
-    assert_eq!(router(a.clone()).oneshot(hook_req).await.unwrap().status(), 200);
+    assert_eq!(
+        router(a.clone()).oneshot(hook_req).await.unwrap().status(),
+        200
+    );
 
     // 2. Renew returns H265 metadata, WS-FLV, WS-TS, HLS, and fMP4 HLS URLs
-    let rn = call(&a, "live-sessions/ch-hevc/renew", &admin, Some(json!({"lease": lease}))).await;
-    assert_eq!(rn.status(), 200);
-    let rnv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(rn.into_body(), 8192).await.unwrap(),
+    let rn = call(
+        &a,
+        "live-sessions/ch-hevc/renew",
+        &admin,
+        Some(json!({"lease": lease})),
     )
-    .unwrap();
+    .await;
+    assert_eq!(rn.status(), 200);
+    let rnv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(rn.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(rnv["video_codec"], "H265");
     assert_eq!(rnv["audio_codec"], "PCMA");
     assert_eq!(rnv["width"], 2560);
     assert_eq!(rnv["height"], 1440);
     assert!(rnv["url"].as_str().unwrap().contains(".live.flv?token="));
     assert!(rnv["ts_url"].as_str().unwrap().contains(".live.ts?token="));
-    assert!(rnv["fmp4_hls_url"].as_str().unwrap().contains("/hls.fmp4.m3u8?token="));
+    assert!(
+        rnv["fmp4_hls_url"]
+            .as_str()
+            .unwrap()
+            .contains("/hls.fmp4.m3u8?token=")
+    );
 
     // WS-FLV and WS-TS carry distinct single-use tokens so FLV->TS H.265 fallback never hits 401
     let flv_tok = rnv["url"]
@@ -6922,7 +7560,9 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
         .unwrap();
     let pub_res = router(a.clone()).oneshot(pub_req).await.unwrap();
     let pub_v: Value = serde_json::from_slice(
-        &axum::body::to_bytes(pub_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(pub_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(pub_v["code"], 0);
@@ -6936,12 +7576,7 @@ async fn opt_h264_h265_track_metadata_transcode_alias_and_sse_events() {
     assert_eq!(call(&a, "events", "", None).await.status(), 401);
     let sse = call(&a, "events", &admin, None).await;
     assert_eq!(sse.status(), 200);
-    let ct = sse
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let ct = sse.headers().get("content-type").unwrap().to_str().unwrap();
     assert!(ct.starts_with("text/event-stream"), "{ct}");
 }
 
@@ -6951,9 +7586,24 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
     let url = format!("sqlite://{}/w2.db?mode=rwc", dir.path().display());
     let a = init(&url).await.unwrap();
 
-    let lr = call(&a, "login", "", Some(json!({"password":"Wave2-Admin-12345","setup":true}))).await;
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Wave2-Admin-12345","setup":true})),
+    )
+    .await;
     assert_eq!(lr.status(), 204);
-    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let admin = lr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
 
     for (id, name) in [
         ("34020000001320000101", "东门球机"),
@@ -6971,10 +7621,8 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
     // 1. Server-side pagination returns { items, total, page, page_size }
     let pg = call(&a, "devices?page=1&page_size=2", &admin, None).await;
     assert_eq!(pg.status(), 200);
-    let pgv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(pg.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let pgv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(pg.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(pgv["total"], 3);
     assert_eq!(pgv["items"].as_array().unwrap().len(), 2);
 
@@ -6991,14 +7639,14 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
     )
     .await;
     assert_eq!(bc.status(), 200);
-    let bcv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(bc.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let bcv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(bc.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(bcv["updated"], 2);
     let wan_pg = call(&a, "devices?page=1&page_size=10&zone=wan", &admin, None).await;
     let wan_v: Value = serde_json::from_slice(
-        &axum::body::to_bytes(wan_pg.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(wan_pg.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(wan_v["total"], 2);
@@ -7031,8 +7679,23 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
         .status(),
         201
     );
-    let ol = call(&a, "login", "", Some(json!({"username":"op_w2","password":"OpW2-Password-123"}))).await;
-    let op = ol.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let ol = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"op_w2","password":"OpW2-Password-123"})),
+    )
+    .await;
+    let op = ol
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         call(
             &a,
@@ -7052,7 +7715,10 @@ async fn wave2_pagination_batch_config_rbac_and_csv_export() {
     let csv_r = call(&a, "devices/export", &op, None).await;
     assert_eq!(csv_r.status(), 200);
     let csv = String::from_utf8(
-        axum::body::to_bytes(csv_r.into_body(), 8192).await.unwrap().to_vec(),
+        axum::body::to_bytes(csv_r.into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
     assert!(csv.starts_with('\u{FEFF}'));
@@ -7074,15 +7740,28 @@ async fn wave3_ai_multi_turn_device_diagnosis_rbac_and_healthz() {
         .unwrap();
     let hz = router(a.clone()).oneshot(hz_req).await.unwrap();
     assert_eq!(hz.status(), 200);
-    let hzv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(hz.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let hzv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(hz.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(hzv["status"], "ok");
 
-    let lr = call(&a, "login", "", Some(json!({"password":"Wave3-Admin-12345","setup":true}))).await;
+    let lr = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"password":"Wave3-Admin-12345","setup":true})),
+    )
+    .await;
     assert_eq!(lr.status(), 204);
-    let admin = lr.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let admin = lr
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
 
     for (id, name) in [
         ("34020000001320000201", "一号主变"),
@@ -7109,13 +7788,20 @@ async fn wave3_ai_multi_turn_device_diagnosis_rbac_and_healthz() {
     )
     .await;
     assert_eq!(diag.status(), 200);
-    let dv: Value = serde_json::from_slice(
-        &axum::body::to_bytes(diag.into_body(), 16384).await.unwrap(),
-    )
-    .unwrap();
+    let dv: Value =
+        serde_json::from_slice(&axum::body::to_bytes(diag.into_body(), 16384).await.unwrap())
+            .unwrap();
     assert_eq!(dv["tool_results"][0]["tool"], "diagnose_device");
-    assert_eq!(dv["tool_results"][0]["items"][0]["device_id"], "34020000001320000201");
-    assert!(!dv["tool_results"][0]["findings"].as_array().unwrap().is_empty());
+    assert_eq!(
+        dv["tool_results"][0]["items"][0]["device_id"],
+        "34020000001320000201"
+    );
+    assert!(
+        !dv["tool_results"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // 3. Restricted user cannot diagnose out-of-scope device (403 + ai.tool.denied audit)
     assert_eq!(
@@ -7145,8 +7831,23 @@ async fn wave3_ai_multi_turn_device_diagnosis_rbac_and_healthz() {
         .status(),
         201
     );
-    let ol = call(&a, "login", "", Some(json!({"username":"op_w3","password":"OpW3-Password-123"}))).await;
-    let op = ol.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+    let ol = call(
+        &a,
+        "login",
+        "",
+        Some(json!({"username":"op_w3","password":"OpW3-Password-123"})),
+    )
+    .await;
+    let op = ol
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         call(
             &a,
@@ -7209,7 +7910,9 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
             &app,
             "me/password",
             &cookie,
-            Some(json!({"current_password":"AdminPassword1234","new_password":"AdminPassword1234"})),
+            Some(
+                json!({"current_password":"AdminPassword1234","new_password":"AdminPassword1234"})
+            ),
         )
         .await
         .status(),
@@ -7269,7 +7972,9 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
             &app,
             "channels",
             &cookie,
-            Some(json!({"device_id": dev_id, "code": "34020000001310000099", "name": "东门主通道"})),
+            Some(
+                json!({"device_id": dev_id, "code": "34020000001310000099", "name": "东门主通道"})
+            ),
         )
         .await
         .status(),
@@ -7316,9 +8021,14 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
         200
     );
     assert_eq!(
-        call(&app, &format!("devices/{dev_id}/delete"), &cookie, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &app,
+            &format!("devices/{dev_id}/delete"),
+            &cookie,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         204
     );
     let left_devs: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM devices WHERE id=?")
@@ -7326,11 +8036,12 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
         .fetch_one(&app.db)
         .await
         .unwrap();
-    let left_chs: i64 = wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
-        .bind(dev_id)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+    let left_chs: i64 =
+        wvp_storage::db::query_scalar("SELECT COUNT(*) FROM channels WHERE device_id=?")
+            .bind(dev_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
     assert_eq!(left_devs, 0);
     assert_eq!(left_chs, 0);
     let sip_disk = std::fs::read_to_string(&sip_path).unwrap();
@@ -7385,7 +8096,10 @@ async fn batch1_batch2_hardening_delete_device_self_password_and_record_mapping(
     for _ in 0..60 {
         assert!(limiter.check("203.0.113.10").await.is_ok());
     }
-    assert_eq!(limiter.check("203.0.113.10").await, Err(Code::TOO_MANY_REQUESTS));
+    assert_eq!(
+        limiter.check("203.0.113.10").await,
+        Err(Code::TOO_MANY_REQUESTS)
+    );
 }
 
 #[tokio::test]
@@ -7421,7 +8135,9 @@ async fn p0_3_paginated_devices_channels_delta_sse_and_reconnect_checksum() {
     let s0_res = call(&app, "sync/state", &cookie, None).await;
     assert_eq!(s0_res.status(), 200);
     let s0: Value = serde_json::from_slice(
-        &axum::body::to_bytes(s0_res.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(s0_res.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(s0["devices_total"], 0);
@@ -7474,7 +8190,9 @@ async fn p0_3_paginated_devices_channels_delta_sse_and_reconnect_checksum() {
     let dp_res = call(&app, "devices?page=1&page_size=2&status=all", &cookie, None).await;
     assert_eq!(dp_res.status(), 200);
     let dp: Value = serde_json::from_slice(
-        &axum::body::to_bytes(dp_res.into_body(), 16 * 1024).await.unwrap(),
+        &axum::body::to_bytes(dp_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(dp["total"], 3);
@@ -7492,7 +8210,9 @@ async fn p0_3_paginated_devices_channels_delta_sse_and_reconnect_checksum() {
     .await;
     assert_eq!(cp_res.status(), 200);
     let cp: Value = serde_json::from_slice(
-        &axum::body::to_bytes(cp_res.into_body(), 16 * 1024).await.unwrap(),
+        &axum::body::to_bytes(cp_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(cp["total"], 2);
@@ -7503,7 +8223,9 @@ async fn p0_3_paginated_devices_channels_delta_sse_and_reconnect_checksum() {
     let s1_res = call(&app, "sync/state", &cookie, None).await;
     assert_eq!(s1_res.status(), 200);
     let s1: Value = serde_json::from_slice(
-        &axum::body::to_bytes(s1_res.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(s1_res.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(s1["devices_total"], 3);
@@ -7541,9 +8263,14 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
 
     let dev = "34020000001320000044";
     assert_eq!(
-        call(&app, "devices", &admin_cookie, Some(json!({"id": dev, "name": "四分屏测试机"})))
-            .await
-            .status(),
+        call(
+            &app,
+            "devices",
+            &admin_cookie,
+            Some(json!({"id": dev, "name": "四分屏测试机"}))
+        )
+        .await
+        .status(),
         201
     );
     let c1_res = call(
@@ -7555,7 +8282,9 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
     .await;
     assert_eq!(c1_res.status(), 201);
     let c1: Value = serde_json::from_slice(
-        &axum::body::to_bytes(c1_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(c1_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let ch1 = c1["id"].as_str().unwrap().to_owned();
@@ -7569,7 +8298,9 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
     .await;
     assert_eq!(c2_res.status(), 201);
     let c2: Value = serde_json::from_slice(
-        &axum::body::to_bytes(c2_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(c2_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let ch2 = c2["id"].as_str().unwrap().to_owned();
@@ -7657,7 +8388,9 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
     .await;
     assert_eq!(save_res.status(), 201);
     let saved: Value = serde_json::from_slice(
-        &axum::body::to_bytes(save_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(save_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let preset_id = saved["id"].as_str().unwrap().to_owned();
@@ -7665,20 +8398,32 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
     // 4. Bob MUST NOT see, restore, or delete Alice's preset (per-account isolation)
     let bob_list_res = call(&app, "wall-presets", &bob_cookie, None).await;
     let bob_list: Value = serde_json::from_slice(
-        &axum::body::to_bytes(bob_list_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(bob_list_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(bob_list.as_array().unwrap().len(), 0);
     assert_eq!(
-        call(&app, &format!("wall-presets/{preset_id}/restore"), &bob_cookie, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &app,
+            &format!("wall-presets/{preset_id}/restore"),
+            &bob_cookie,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         404
     );
     assert_eq!(
-        call(&app, &format!("wall-presets/{preset_id}/delete"), &bob_cookie, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &app,
+            &format!("wall-presets/{preset_id}/delete"),
+            &bob_cookie,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         404
     );
 
@@ -7710,7 +8455,9 @@ async fn p0_4_wall_presets_per_account_isolation_and_restore_permission_recheck(
     .await;
     assert_eq!(rest_res.status(), 200);
     let rest: Value = serde_json::from_slice(
-        &axum::body::to_bytes(rest_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(rest_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(rest["restored"]["0"], ch1);
@@ -7752,9 +8499,14 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     let d2 = "34020000001320000102";
     for (id, name) in [(d1, "一区摄像机"), (d2, "二区摄像机")] {
         assert_eq!(
-            call(&app, "devices", &admin_cookie, Some(json!({"id": id, "name": name})))
-                .await
-                .status(),
+            call(
+                &app,
+                "devices",
+                &admin_cookie,
+                Some(json!({"id": id, "name": name}))
+            )
+            .await
+            .status(),
             201
         );
     }
@@ -7766,7 +8518,9 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     )
     .await;
     let ch1 = serde_json::from_slice::<Value>(
-        &axum::body::to_bytes(c1_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(c1_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap()["id"]
         .as_str()
@@ -7780,7 +8534,9 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     )
     .await;
     let ch2 = serde_json::from_slice::<Value>(
-        &axum::body::to_bytes(c2_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(c2_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap()["id"]
         .as_str()
@@ -7857,7 +8613,9 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     .await;
     assert_eq!(bo_res.status(), 200);
     let bo: Value = serde_json::from_slice(
-        &axum::body::to_bytes(bo_res.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(bo_res.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(bo["total"], 2);
@@ -7868,7 +8626,9 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     let tc_res = call(&app, "tasks", &op_cookie, None).await;
     assert_eq!(tc_res.status(), 200);
     let tc: Value = serde_json::from_slice(
-        &axum::body::to_bytes(tc_res.into_body(), 16 * 1024).await.unwrap(),
+        &axum::body::to_bytes(tc_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(tc["ops_tasks"].as_array().unwrap().len(), 1);
@@ -7883,13 +8643,18 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     )
     .await;
     assert_eq!(tl_op.status(), 200);
-    let tl_op_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(tl_op.into_body(), 8192).await.unwrap(),
-    )
-    .unwrap();
+    let tl_op_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(tl_op.into_body(), 8192).await.unwrap())
+            .unwrap();
     assert_eq!(tl_op_json["tracks"].as_array().unwrap().len(), 1);
     assert_eq!(tl_op_json["tracks"][0]["channel_id"], ch1);
-    assert_eq!(tl_op_json["tracks"][0]["segments"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tl_op_json["tracks"][0]["segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let tl_adm = call(
         &app,
@@ -7899,7 +8664,9 @@ async fn p1_6_batch_ops_task_center_and_multi_channel_timeline_rbac() {
     )
     .await;
     let tl_adm_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(tl_adm.into_body(), 8192).await.unwrap(),
+        &axum::body::to_bytes(tl_adm.into_body(), 8192)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(tl_adm_json["tracks"].as_array().unwrap().len(), 2);
@@ -7937,7 +8704,10 @@ async fn redis_startup_requires_pong_after_auth_and_select() {
             for (cmd, reply) in [
                 ("*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n", "+OK\r\n"),
                 ("*2\r\n$6\r\nSELECT\r\n$1\r\n2\r\n", "+OK\r\n"),
-                ("*1\r\n$4\r\nPING\r\n", if ok { "+PONG\r\n" } else { "-ERR denied\r\n" }),
+                (
+                    "*1\r\n$4\r\nPING\r\n",
+                    if ok { "+PONG\r\n" } else { "-ERR denied\r\n" },
+                ),
             ] {
                 let mut buf = vec![0; cmd.len()];
                 socket.read_exact(&mut buf).await.unwrap();
@@ -8030,7 +8800,9 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
                 &app,
                 "users",
                 &admin_cookie,
-                Some(json!({"username": u, "password": "OperatorPassword123", "roles": ["watcher"]})),
+                Some(
+                    json!({"username": u, "password": "OperatorPassword123", "roles": ["watcher"]})
+                ),
             )
             .await
             .status(),
@@ -8084,15 +8856,31 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
         .live
         .seed_ready_for_test("ch-rev-1", &op_tok, "op_rev", media.clone())
         .await;
-    let tok_l1 = app.live.issue_token("ch-rev-1", &lease_l1, &op_tok).await.unwrap();
-    assert!(app.live.authorize_play(&stream_l1, &tok_l1, "zlm-live-1").await);
+    let tok_l1 = app
+        .live
+        .issue_token("ch-rev-1", &lease_l1, &op_tok)
+        .await
+        .unwrap();
+    assert!(
+        app.live
+            .authorize_play(&stream_l1, &tok_l1, "zlm-live-1")
+            .await
+    );
 
     let (lease_l2, stream_l2) = app
         .live
         .seed_ready_for_test("ch-rev-2", &op_tok, "op_rev", media.clone())
         .await;
-    let tok_l2 = app.live.issue_token("ch-rev-2", &lease_l2, &op_tok).await.unwrap();
-    assert!(app.live.authorize_play(&stream_l2, &tok_l2, "zlm-live-2").await);
+    let tok_l2 = app
+        .live
+        .issue_token("ch-rev-2", &lease_l2, &op_tok)
+        .await
+        .unwrap();
+    assert!(
+        app.live
+            .authorize_play(&stream_l2, &tok_l2, "zlm-live-2")
+            .await
+    );
     app.record
         .insert_ready_playback_for_test(
             "lease-p1",
@@ -8128,7 +8916,9 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
         tokio::time::timeout(
             std::time::Duration::from_millis(ms),
             std::future::poll_fn(|cx| match Pin::new(&mut *stream).poll_next(cx) {
-                Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(String::from_utf8_lossy(&b).into_owned())),
+                Poll::Ready(Some(Ok(b))) => {
+                    Poll::Ready(Some(String::from_utf8_lossy(&b).into_owned()))
+                }
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Ready(Some(Err(_))) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
@@ -8139,8 +8929,13 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
         .flatten()
     }
 
-    let connected = read_sse_chunk(&mut sse_body, 1500).await.unwrap_or_default();
-    assert!(connected.contains("connected"), "expected connected frame: {connected}");
+    let connected = read_sse_chunk(&mut sse_body, 1500)
+        .await
+        .unwrap_or_default();
+    assert!(
+        connected.contains("connected"),
+        "expected connected frame: {connected}"
+    );
 
     // 5. Role scope narrowing: remove ch-rev-2 from watcher.
     assert_eq!(
@@ -8169,9 +8964,18 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
             .unwrap();
         kicked_bodies.push(body);
     }
-    assert!(kicked_bodies.iter().any(|b| b.contains("id=zlm-live-2")), "{kicked_bodies:?}");
-    assert!(kicked_bodies.iter().any(|b| b.contains("id=zlm-pb-2")), "{kicked_bodies:?}");
-    assert!(kick_rx.try_recv().is_err(), "ch-rev-1 must not be kicked yet");
+    assert!(
+        kicked_bodies.iter().any(|b| b.contains("id=zlm-live-2")),
+        "{kicked_bodies:?}"
+    );
+    assert!(
+        kicked_bodies.iter().any(|b| b.contains("id=zlm-pb-2")),
+        "{kicked_bodies:?}"
+    );
+    assert!(
+        kick_rx.try_recv().is_err(),
+        "ch-rev-1 must not be kicked yet"
+    );
     assert!(app.record.has_playback_for_test("lease-p1").await);
     assert!(!app.record.has_playback_for_test("lease-p2").await);
 
@@ -8188,11 +8992,21 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
 
     // Publish event for revoked ch-rev-2 then allowed ch-rev-1: SSE MUST drop ch-rev-2 and deliver ch-rev-1!
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-    app.events.publish_channels_changed("", Some("ch-rev-2"), "updated");
-    app.events.publish_channels_changed("", Some("ch-rev-1"), "updated");
-    let sse_ev = read_sse_chunk(&mut sse_body, 1500).await.unwrap_or_default();
-    assert!(sse_ev.contains("ch-rev-1"), "expected ch-rev-1 frame: {sse_ev}");
-    assert!(!sse_ev.contains("ch-rev-2"), "revoked ch-rev-2 must be filtered: {sse_ev}");
+    app.events
+        .publish_channels_changed("", Some("ch-rev-2"), "updated");
+    app.events
+        .publish_channels_changed("", Some("ch-rev-1"), "updated");
+    let sse_ev = read_sse_chunk(&mut sse_body, 1500)
+        .await
+        .unwrap_or_default();
+    assert!(
+        sse_ev.contains("ch-rev-1"),
+        "expected ch-rev-1 frame: {sse_ev}"
+    );
+    assert!(
+        !sse_ev.contains("ch-rev-2"),
+        "revoked ch-rev-2 must be filtered: {sse_ev}"
+    );
 
     // 6. Action revocation: remove ptz:control -> Sa-Token permissions update immediately!
     assert_eq!(
@@ -8220,7 +9034,9 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
     let kick_res = call(&app, "users/op_rev/kick", &admin_cookie, Some(json!({}))).await;
     assert_eq!(kick_res.status(), Code::OK);
     let kick_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(kick_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(kick_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(kick_json["revoked_leases"], 1);
@@ -8234,8 +9050,14 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
             .unwrap();
         kicked_final.push(body);
     }
-    assert!(kicked_final.iter().any(|b| b.contains("id=zlm-live-1")), "{kicked_final:?}");
-    assert!(kicked_final.iter().any(|b| b.contains("id=zlm-pb-1")), "{kicked_final:?}");
+    assert!(
+        kicked_final.iter().any(|b| b.contains("id=zlm-live-1")),
+        "{kicked_final:?}"
+    );
+    assert!(
+        kicked_final.iter().any(|b| b.contains("id=zlm-pb-1")),
+        "{kicked_final:?}"
+    );
     assert_eq!(
         auth::account_with_token(&app, &TokenValue::new(&op_tok)).await,
         Err(Code::UNAUTHORIZED)
@@ -8244,7 +9066,9 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
         auth::account_with_token(&app, &compat_tv).await,
         Err(Code::UNAUTHORIZED)
     );
-    let revoked_frame = read_sse_chunk(&mut sse_body, 1500).await.unwrap_or_default();
+    let revoked_frame = read_sse_chunk(&mut sse_body, 1500)
+        .await
+        .unwrap_or_default();
     assert!(
         revoked_frame.contains("auth_revoked"),
         "expected SSE auth_revoked frame on kick, got: {revoked_frame}"
@@ -8299,20 +9123,27 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
         auth::account_with_token(&app, &TokenValue::new(&dis_tok)).await,
         Err(Code::UNAUTHORIZED)
     );
-    let dis_revoked = read_sse_chunk(&mut dis_stream, 1500).await.unwrap_or_default();
+    let dis_revoked = read_sse_chunk(&mut dis_stream, 1500)
+        .await
+        .unwrap_or_default();
     assert!(dis_revoked.contains("auth_revoked"), "{dis_revoked}");
 
     zlm_srv.abort();
 
     // 9. Verify Sa-Token dynamic permission update + kick_out over non-SQLite RedisStore (in-memory RESP2 mock).
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let kv = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<String, String>::new()));
+    let kv = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        String,
+    >::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let redis_url = format!("redis://{}/0", listener.local_addr().unwrap());
     let kv_srv = kv.clone();
     let redis_task = tokio::spawn(async move {
         loop {
-            let Ok((sock, _)) = listener.accept().await else { break };
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
             let kv = kv_srv.clone();
             tokio::spawn(async move {
                 let (rh, mut wh) = sock.into_split();
@@ -8322,21 +9153,32 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
                     if r.read_line(&mut line).await.unwrap_or(0) == 0 {
                         break;
                     }
-                    let count: usize = line.trim().strip_prefix('*').and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let count: usize = line
+                        .trim()
+                        .strip_prefix('*')
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
                     let mut args = Vec::with_capacity(count);
                     for _ in 0..count {
                         let mut len_line = String::new();
                         if r.read_line(&mut len_line).await.unwrap_or(0) == 0 {
                             return;
                         }
-                        let len: usize = len_line.trim().strip_prefix('$').and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let len: usize = len_line
+                            .trim()
+                            .strip_prefix('$')
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
                         let mut buf = vec![0u8; len + 2];
                         if r.read_exact(&mut buf).await.is_err() {
                             return;
                         }
                         args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
                     }
-                    let cmd = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+                    let cmd = args
+                        .first()
+                        .map(|s| s.to_ascii_uppercase())
+                        .unwrap_or_default();
                     let resp = match cmd.as_str() {
                         "PING" => "+PONG\r\n".to_owned(),
                         "SELECT" => "+OK\r\n".to_owned(),
@@ -8368,7 +9210,10 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
                         "RPUSH" => {
                             let mut map = kv.lock().await;
                             let k = args[1].clone();
-                            let mut list: Vec<String> = map.get(&k).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                            let mut list: Vec<String> = map
+                                .get(&k)
+                                .and_then(|s| serde_json::from_str(s).ok())
+                                .unwrap_or_default();
                             for item in args.iter().skip(2) {
                                 list.push(item.clone());
                             }
@@ -8378,7 +9223,11 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
                         }
                         "LRANGE" => {
                             let map = kv.lock().await;
-                            let list: Vec<String> = args.get(1).and_then(|k| map.get(k)).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                            let list: Vec<String> = args
+                                .get(1)
+                                .and_then(|k| map.get(k))
+                                .and_then(|s| serde_json::from_str(s).ok())
+                                .unwrap_or_default();
                             let mut out = format!("*{}\r\n", list.len());
                             for item in list {
                                 out.push_str(&format!("${}\r\n{}\r\n", item.len(), item));
@@ -8388,7 +9237,10 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
                         "LREM" => {
                             let mut map = kv.lock().await;
                             if let (Some(k), Some(val)) = (args.get(1), args.get(3)) {
-                                let mut list: Vec<String> = map.get(k).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                                let mut list: Vec<String> = map
+                                    .get(k)
+                                    .and_then(|s| serde_json::from_str(s).ok())
+                                    .unwrap_or_default();
                                 let before = list.len();
                                 list.retain(|x| x != val);
                                 let removed = before - list.len();
@@ -8400,7 +9252,12 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
                         }
                         "LLEN" => {
                             let map = kv.lock().await;
-                            let len = args.get(1).and_then(|k| map.get(k)).and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()).map(|v| v.len()).unwrap_or(0);
+                            let len = args
+                                .get(1)
+                                .and_then(|k| map.get(k))
+                                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                                .map(|v| v.len())
+                                .unwrap_or(0);
                             format!(":{len}\r\n")
                         }
                         _ => "+OK\r\n".to_owned(),
@@ -8416,7 +9273,10 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
     let redis_cfg = store::redis::RedisConfig::parse_url(&redis_url).unwrap();
     let redis_store = store::redis::RedisStore::new(redis_cfg);
     let redis_app = init_with_storage(
-        &format!("sqlite://{}?mode=rwc", dir.path().join("p17_redis.db").display()),
+        &format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("p17_redis.db").display()
+        ),
         Some(redis_store),
     )
     .await
@@ -8436,7 +9296,9 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
             &redis_app,
             "roles",
             &r_admin,
-            Some(json!({"name": "r_op", "actions": ["device:list", "ptz:control"], "scopes": ["*"]})),
+            Some(
+                json!({"name": "r_op", "actions": ["device:list", "ptz:control"], "scopes": ["*"]})
+            ),
         )
         .await
         .status(),
@@ -8484,9 +9346,14 @@ async fn p1_7_sa_token_dynamic_revocation_across_live_playback_talk_sse_and_redi
     );
     // Kick user on Redis-backed Sa-Token -> immediately unauthorized!
     assert_eq!(
-        call(&redis_app, "users/redis_user/kick", &r_admin, Some(json!({})))
-            .await
-            .status(),
+        call(
+            &redis_app,
+            "users/redis_user/kick",
+            &r_admin,
+            Some(json!({}))
+        )
+        .await
+        .status(),
         Code::OK
     );
     assert_eq!(
@@ -8531,7 +9398,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
             &app,
             "users",
             &admin_cookie,
-            Some(json!({"username": "viewer1", "password": "ViewerPassword123", "roles": ["viewer"]})),
+            Some(
+                json!({"username": "viewer1", "password": "ViewerPassword123", "roles": ["viewer"]})
+            ),
         )
         .await
         .status(),
@@ -8580,7 +9449,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
 
     // 2. RBAC check: non-admin cannot inspect storage or trigger backups.
     assert_eq!(
-        call(&app, "system/storage", &viewer_cookie, None).await.status(),
+        call(&app, "system/storage", &viewer_cookie, None)
+            .await
+            .status(),
         Code::FORBIDDEN
     );
     assert_eq!(
@@ -8594,7 +9465,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
     let st_res = call(&app, "system/storage", &admin_cookie, None).await;
     assert_eq!(st_res.status(), Code::OK);
     let st_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(st_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(st_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(st_json["database"], "sqlite");
@@ -8605,7 +9478,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
     let bak_res = call(&app, "system/backup", &admin_cookie, Some(json!({}))).await;
     assert_eq!(bak_res.status(), Code::OK);
     let bak_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(bak_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(bak_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(bak_json["integrity_ok"], true);
@@ -8635,7 +9510,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
     .await;
     assert_eq!(ver_res.status(), Code::OK);
     let ver_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ver_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ver_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ver_json["ok"], true);
@@ -8689,7 +9566,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
     let restored_cookie = cookie(&restored_login);
     let devs_res = call(&restored_app, "devices", &restored_cookie, None).await;
     let devs_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(devs_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(devs_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert!(
@@ -8701,7 +9580,9 @@ async fn p1_7_online_backup_integrity_tamper_detection_and_restore_drill() {
     );
     let presets_res = call(&restored_app, "wall-presets", &restored_cookie, None).await;
     let presets_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(presets_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(presets_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert!(
@@ -8731,7 +9612,9 @@ async fn p1_7_postgres_main_service_runtime_smoke() {
     let hz_res = router(sq_app).oneshot(hz_req).await.unwrap();
     assert_eq!(hz_res.status(), Code::OK);
     let hz_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(hz_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(hz_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(hz_json["status"], "ok");
@@ -8746,7 +9629,9 @@ async fn p1_7_postgres_main_service_runtime_smoke() {
         return;
     }
     let cfg = store::parse_storage_config(None, Some(&pg_url), Some("postgres")).unwrap();
-    let rs = runtime_storage(&cfg).await.expect("PostgreSQL runtime_storage failed");
+    let rs = runtime_storage(&cfg)
+        .await
+        .expect("PostgreSQL runtime_storage failed");
     assert!(rs.is_postgres());
     let mut pg_app = init_with_db(rs.pg_pool.unwrap(), rs.redis)
         .await
@@ -8766,10 +9651,9 @@ async fn p1_7_postgres_main_service_runtime_smoke() {
         .unwrap();
     let pg_hz = router(pg_app.clone()).oneshot(pg_hz_req).await.unwrap();
     assert_eq!(pg_hz.status(), Code::OK);
-    let pg_hz_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(pg_hz.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let pg_hz_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(pg_hz.into_body(), 4096).await.unwrap())
+            .unwrap();
     assert_eq!(pg_hz_json["database"], "postgres");
     assert_eq!(pg_hz_json["session_backend"], "postgres");
 }
@@ -9008,7 +9892,9 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
     .await;
     assert_eq!(plat_res.status(), Code::CREATED);
     let plat_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(plat_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(plat_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     let plat_id = plat_json["id"].as_str().unwrap().to_owned();
@@ -9051,10 +9937,9 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
     )
     .await;
     assert_eq!(upd.status(), Code::OK);
-    let upd_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(upd.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let upd_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(upd.into_body(), 4096).await.unwrap())
+            .unwrap();
     assert_eq!(upd_json["code"], custom_gb_code);
     assert_eq!(upd_json["name"], "大堂ONVIF转国标");
     assert_eq!(upd_json["cascade_bound_count"], 1);
@@ -9069,7 +9954,9 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
     .await;
     assert_eq!(bind_res.status(), Code::OK);
     let bind_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(bind_res.into_body(), 4096).await.unwrap(),
+        &axum::body::to_bytes(bind_res.into_body(), 4096)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(bind_json["bindings"][0]["mapped_code"], custom_gb_code);
@@ -9081,7 +9968,10 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
         .unwrap();
     assert!(cat_xml.contains(custom_gb_code), "{cat_xml}");
     assert!(cat_xml.contains("大堂ONVIF转国标"), "{cat_xml}");
-    assert!(cat_xml.contains("<CivilCode>34020200</CivilCode>"), "{cat_xml}");
+    assert!(
+        cat_xml.contains("<CivilCode>34020200</CivilCode>"),
+        "{cat_xml}"
+    );
 
     // 7. Parent sends COLD-START live INVITE (zero local viewers!) for the ONVIF channel's custom GB code!
     let sdp = "v=0\r\no=34020000002000000999 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 39000 RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny=0200008888\r\n";
@@ -9091,7 +9981,10 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
         parent_addr.port(),
         sdp.len()
     );
-    parent_sock.send_to(invite.as_bytes(), child_peer).await.unwrap();
+    parent_sock
+        .send_to(invite.as_bytes(), child_peer)
+        .await
+        .unwrap();
 
     let inv_resp = tokio::time::timeout(std::time::Duration::from_secs(3), inv_rx.recv())
         .await
@@ -9116,9 +10009,9 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
         "{zlm_calls:?}"
     );
     assert!(
-        zlm_calls
-            .iter()
-            .any(|(m, b)| m == "startSendRtp" && b.contains(onvif_stream) && b.contains("ssrc=0200008888")),
+        zlm_calls.iter().any(|(m, b)| m == "startSendRtp"
+            && b.contains(onvif_stream)
+            && b.contains("ssrc=0200008888")),
         "{zlm_calls:?}"
     );
 
@@ -9128,7 +10021,10 @@ async fn channel_gb_edit_upstream_binding_and_cascade_cold_start_onvif() {
         child_peer.port(),
         parent_addr.port(),
     );
-    parent_sock.send_to(bye.as_bytes(), child_peer).await.unwrap();
+    parent_sock
+        .send_to(bye.as_bytes(), child_peer)
+        .await
+        .unwrap();
     let mut teardown_calls = Vec::new();
     for _ in 0..2 {
         if let Ok(Some(item)) =
@@ -9187,14 +10083,12 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     for i in 1..=3 {
         let st = if i <= 2 { "online" } else { "offline" };
         let gbid = format!("8200000000132000000{i}");
-        wvp_storage::db::query(
-            "INSERT INTO devices(id,name,source_type) VALUES(?,?,'onvif')",
-        )
-        .bind(&gbid)
-        .bind(format!("ONVIF-{i}"))
-        .execute(&app.db)
-        .await
-        .unwrap();
+        wvp_storage::db::query("INSERT INTO devices(id,name,source_type) VALUES(?,?,'onvif')")
+            .bind(&gbid)
+            .bind(format!("ONVIF-{i}"))
+            .execute(&app.db)
+            .await
+            .unwrap();
         wvp_storage::db::query(
             "INSERT INTO onvif_devices(id,name,xaddr,manufacturer,model,gb_device_id,status) VALUES(?,?,?,'HIKVISION','DS-2CD',?,?)",
         )
@@ -9249,7 +10143,9 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     let dev_res = call(&app, "devices?page=1&page_size=25", &admin_cookie, None).await;
     assert_eq!(dev_res.status(), Code::OK);
     let dev_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(dev_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(dev_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(dev_json["counts"]["total"], 1);
@@ -9267,7 +10163,9 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     let ov_res = call(&app, "overview", &admin_cookie, None).await;
     assert_eq!(ov_res.status(), Code::OK);
     let ov_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ov_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ov_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ov_json["devices"]["all_total"], 8);
@@ -9283,7 +10181,9 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     .await;
     assert_eq!(onvif_p1.status(), Code::OK);
     let onvif_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(onvif_p1.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(onvif_p1.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(onvif_json["total"], 2);
@@ -9297,10 +10197,9 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     )
     .await;
     assert_eq!(jt_p.status(), Code::OK);
-    let jt_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(jt_p.into_body(), 16384).await.unwrap(),
-    )
-    .unwrap();
+    let jt_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(jt_p.into_body(), 16384).await.unwrap())
+            .unwrap();
     assert_eq!(jt_json["total"], 1);
     assert_eq!(jt_json["items"][0]["phone"], "13800138001");
 
@@ -9312,10 +10211,9 @@ async fn multi_protocol_counts_and_onvif_jt808_vendor_pagination() {
     )
     .await;
     assert_eq!(vd_p.status(), Code::OK);
-    let vd_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(vd_p.into_body(), 16384).await.unwrap(),
-    )
-    .unwrap();
+    let vd_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(vd_p.into_body(), 16384).await.unwrap())
+            .unwrap();
     assert_eq!(vd_json["total"], 1);
     assert_eq!(vd_json["items"][0]["device_code"], "HK-DEV-2");
 }
@@ -9382,7 +10280,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     let ov_res = call(&app, "overview", &admin_cookie, None).await;
     assert_eq!(ov_res.status(), Code::OK);
     let ov: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ov_res.into_body(), 32768).await.unwrap(),
+        &axum::body::to_bytes(ov_res.into_body(), 32768)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ov["channels"]["total"], 2);
@@ -9393,7 +10293,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     assert_eq!(ov["devices"]["all_offline"], 1);
     let issues = ov["devices"]["issues"].as_array().unwrap();
     assert!(
-        issues.iter().any(|it| it["protocol"] == "onvif" && it["name"] == "离线ONVIF枪机"),
+        issues
+            .iter()
+            .any(|it| it["protocol"] == "onvif" && it["name"] == "离线ONVIF枪机"),
         "expected offline ONVIF device in overview issues: {issues:?}"
     );
 
@@ -9407,7 +10309,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(ch_unassigned.status(), Code::OK);
     let ch_u: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ch_unassigned.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ch_unassigned.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ch_u["total"], 1);
@@ -9423,7 +10327,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(ch_by_devname.status(), Code::OK);
     let ch_d: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ch_by_devname.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ch_by_devname.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ch_d["total"], 1);
@@ -9449,7 +10355,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(au_res.status(), Code::OK);
     let au: Value = serde_json::from_slice(
-        &axum::body::to_bytes(au_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(au_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(au["total"], 5);
@@ -9457,7 +10365,12 @@ async fn production_audit_pagination_search_and_exact_counts() {
     assert_eq!(au["items"].as_array().unwrap().len(), 2);
 
     // 4. Alarms: server-side pagination + q + per-status counts
-    for (idx, st) in [(1, "pending"), (2, "pending"), (3, "confirmed"), (4, "resolved")] {
+    for (idx, st) in [
+        (1, "pending"),
+        (2, "pending"),
+        (3, "confirmed"),
+        (4, "resolved"),
+    ] {
         wvp_storage::db::query(
             "INSERT INTO alarms(id,device_id,channel_id,channel_code,alarm_time,alarm_epoch,alarm_priority,alarm_method,alarm_type,description,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         )
@@ -9485,7 +10398,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(al_res.status(), Code::OK);
     let al: Value = serde_json::from_slice(
-        &axum::body::to_bytes(al_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(al_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(al["total"], 2);
@@ -9540,7 +10455,9 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(cr_res.status(), Code::OK);
     let cr: Value = serde_json::from_slice(
-        &axum::body::to_bytes(cr_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(cr_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(cr["total"], 3);
@@ -9555,26 +10472,44 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(dl_res.status(), Code::OK);
     let dl: Value = serde_json::from_slice(
-        &axum::body::to_bytes(dl_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(dl_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(dl["total"], 2);
     assert_eq!(dl["items"].as_array().unwrap().len(), 1);
 
     // 6. Streams, Cascade platforms, and Users pagination + counts
-    let pr_res = call(&app, "streams/proxies?page=1&page_size=10", &admin_cookie, None).await;
+    let pr_res = call(
+        &app,
+        "streams/proxies?page=1&page_size=10",
+        &admin_cookie,
+        None,
+    )
+    .await;
     assert_eq!(pr_res.status(), Code::OK);
     let pr: Value = serde_json::from_slice(
-        &axum::body::to_bytes(pr_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(pr_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(pr["total"], 0);
     assert_eq!(pr["counts"]["total"], 0);
 
-    let ps_res = call(&app, "streams/push?page=1&page_size=10", &admin_cookie, None).await;
+    let ps_res = call(
+        &app,
+        "streams/push?page=1&page_size=10",
+        &admin_cookie,
+        None,
+    )
+    .await;
     assert_eq!(ps_res.status(), Code::OK);
     let ps: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ps_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ps_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ps["total"], 0);
@@ -9589,16 +10524,26 @@ async fn production_audit_pagination_search_and_exact_counts() {
     .await;
     assert_eq!(ca_res.status(), Code::OK);
     let ca: Value = serde_json::from_slice(
-        &axum::body::to_bytes(ca_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(ca_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(ca["total"], 0);
     assert_eq!(ca["counts"]["total"], 0);
 
-    let us_res = call(&app, "users?page=1&page_size=10&q=admin", &admin_cookie, None).await;
+    let us_res = call(
+        &app,
+        "users?page=1&page_size=10&q=admin",
+        &admin_cookie,
+        None,
+    )
+    .await;
     assert_eq!(us_res.status(), Code::OK);
     let us: Value = serde_json::from_slice(
-        &axum::body::to_bytes(us_res.into_body(), 16384).await.unwrap(),
+        &axum::body::to_bytes(us_res.into_body(), 16384)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(us["total"], 1);
@@ -9778,9 +10723,9 @@ async fn postgres_directory_pages_and_scopes() {
     .await;
 }
 
-mod recording;
 mod media_scheduling;
 mod onvif_zones;
-mod real_sip_stress;
-mod protocol_pagination;
 mod ops_doctor;
+mod protocol_pagination;
+mod real_sip_stress;
+mod recording;

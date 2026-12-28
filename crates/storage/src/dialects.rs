@@ -42,9 +42,8 @@ fn convert_pg_column_line(line: &str, dialect: SqlDialect) -> String {
     let col = parts.next().unwrap_or("");
     let mut rest = parts.next().unwrap_or("").trim().to_owned();
 
-    let is_key_col = rest.contains("PRIMARY KEY")
-        || rest.contains("UNIQUE")
-        || rest.contains("REFERENCES");
+    let is_key_col =
+        rest.contains("PRIMARY KEY") || rest.contains("UNIQUE") || rest.contains("REFERENCES");
 
     match dialect {
         SqlDialect::MySql => {
@@ -55,11 +54,7 @@ fn convert_pg_column_line(line: &str, dialect: SqlDialect) -> String {
                     1,
                 );
             } else if rest.starts_with("TEXT") {
-                let replacement = if is_key_col {
-                    "VARCHAR(191)"
-                } else {
-                    "TEXT"
-                };
+                let replacement = if is_key_col { "VARCHAR(191)" } else { "TEXT" };
                 rest = rest.replacen("TEXT", replacement, 1);
             } else if rest.starts_with("JSONB") {
                 rest = rest.replacen("JSONB", "JSON", 1);
@@ -82,11 +77,7 @@ fn convert_pg_column_line(line: &str, dialect: SqlDialect) -> String {
                     1,
                 );
             } else if rest.starts_with("TEXT") {
-                let replacement = if is_key_col {
-                    "VARCHAR(255)"
-                } else {
-                    "CLOB"
-                };
+                let replacement = if is_key_col { "VARCHAR(255)" } else { "CLOB" };
                 rest = rest.replacen("TEXT", replacement, 1);
             } else if rest.starts_with("JSONB") {
                 rest = rest.replacen("JSONB", "CLOB", 1);
@@ -124,15 +115,26 @@ fn translate_pg_schema(pg_sql: &str, dialect: SqlDialect) -> String {
         if trimmed.to_ascii_uppercase().starts_with("CREATE INDEX ") {
             if dialect == SqlDialect::MySql {
                 // Skip partial PostgreSQL WHERE predicates and strip DESC if needed for compatibility.
-                let base = trimmed.split(" WHERE ").next().unwrap_or(trimmed).trim_end_matches(';');
+                let base = trimmed
+                    .split(" WHERE ")
+                    .next()
+                    .unwrap_or(trimmed)
+                    .trim_end_matches(';');
                 out.push(format!("{};", base.replace("IF NOT EXISTS ", "")));
             } else {
-                let base = trimmed.split(" WHERE ").next().unwrap_or(trimmed).trim_end_matches(';');
+                let base = trimmed
+                    .split(" WHERE ")
+                    .next()
+                    .unwrap_or(trimmed)
+                    .trim_end_matches(';');
                 out.push(format!("{base};"));
             }
             continue;
         }
-        if trimmed.to_ascii_uppercase().starts_with("CREATE TABLE IF NOT EXISTS ") {
+        if trimmed
+            .to_ascii_uppercase()
+            .starts_with("CREATE TABLE IF NOT EXISTS ")
+        {
             in_table = true;
             out.push(trimmed.to_owned());
             continue;
@@ -141,7 +143,10 @@ fn translate_pg_schema(pg_sql: &str, dialect: SqlDialect) -> String {
             in_table = false;
             match dialect {
                 SqlDialect::MySql => {
-                    out.push(") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;".to_owned());
+                    out.push(
+                        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
+                            .to_owned(),
+                    );
                 }
                 SqlDialect::Dm8 => {
                     out.push(");".to_owned());

@@ -77,33 +77,57 @@ impl Metrics {
         };
 
         let mut out = String::with_capacity(1536);
-        let _ = writeln!(out, "# HELP wvp_devices_total Total registered GB28181 devices");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_devices_total Total registered GB28181 devices"
+        );
         let _ = writeln!(out, "# TYPE wvp_devices_total gauge");
         let _ = writeln!(out, "wvp_devices_total {}", snap.devices_total);
         let _ = writeln!(out, "# HELP wvp_devices_online Online GB28181 devices");
         let _ = writeln!(out, "# TYPE wvp_devices_online gauge");
         let _ = writeln!(out, "wvp_devices_online {}", snap.devices_online);
-        let _ = writeln!(out, "# HELP wvp_device_online_ratio Device online ratio (0-1)");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_device_online_ratio Device online ratio (0-1)"
+        );
         let _ = writeln!(out, "# TYPE wvp_device_online_ratio gauge");
         let _ = writeln!(out, "wvp_device_online_ratio {online_ratio}");
 
-        let _ = writeln!(out, "# HELP wvp_sip_transactions_total Total SIP transactions processed");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_sip_transactions_total Total SIP transactions processed"
+        );
         let _ = writeln!(out, "# TYPE wvp_sip_transactions_total counter");
         let _ = writeln!(out, "wvp_sip_transactions_total {sip_total}");
-        let _ = writeln!(out, "# HELP wvp_sip_transactions_success_total Successful SIP transactions");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_sip_transactions_success_total Successful SIP transactions"
+        );
         let _ = writeln!(out, "# TYPE wvp_sip_transactions_success_total counter");
         let _ = writeln!(out, "wvp_sip_transactions_success_total {sip_ok}");
-        let _ = writeln!(out, "# HELP wvp_sip_transaction_success_ratio SIP transaction success ratio");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_sip_transaction_success_ratio SIP transaction success ratio"
+        );
         let _ = writeln!(out, "# TYPE wvp_sip_transaction_success_ratio gauge");
         let _ = writeln!(out, "wvp_sip_transaction_success_ratio {sip_ratio}");
-        let _ = writeln!(out, "# HELP wvp_sip_transaction_duration_ms_sum Sum of SIP transaction durations in ms");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_sip_transaction_duration_ms_sum Sum of SIP transaction durations in ms"
+        );
         let _ = writeln!(out, "# TYPE wvp_sip_transaction_duration_ms_sum counter");
         let _ = writeln!(out, "wvp_sip_transaction_duration_ms_sum {sip_dur_sum}");
-        let _ = writeln!(out, "# HELP wvp_sip_transaction_duration_ms_count Count of SIP transaction durations");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_sip_transaction_duration_ms_count Count of SIP transaction durations"
+        );
         let _ = writeln!(out, "# TYPE wvp_sip_transaction_duration_ms_count counter");
         let _ = writeln!(out, "wvp_sip_transaction_duration_ms_count {sip_total}");
 
-        let _ = writeln!(out, "# HELP wvp_rtp_ports_free Free RTP ports across healthy media nodes");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_rtp_ports_free Free RTP ports across healthy media nodes"
+        );
         let _ = writeln!(out, "# TYPE wvp_rtp_ports_free gauge");
         let _ = writeln!(out, "wvp_rtp_ports_free {}", snap.rtp_ports_free);
         let _ = writeln!(out, "# HELP wvp_media_nodes_online Online media nodes");
@@ -113,20 +137,32 @@ impl Metrics {
         let _ = writeln!(out, "# TYPE wvp_media_nodes_offline gauge");
         let _ = writeln!(out, "wvp_media_nodes_offline {}", snap.media_nodes_offline);
 
-        let _ = writeln!(out, "# HELP wvp_live_sources_active Active live source streams");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_live_sources_active Active live source streams"
+        );
         let _ = writeln!(out, "# TYPE wvp_live_sources_active gauge");
         let _ = writeln!(out, "wvp_live_sources_active {}", snap.live_sources_active);
         let _ = writeln!(out, "# HELP wvp_live_viewers_active Active live viewers");
         let _ = writeln!(out, "# TYPE wvp_live_viewers_active gauge");
         let _ = writeln!(out, "wvp_live_viewers_active {}", snap.live_viewers_active);
 
-        let _ = writeln!(out, "# HELP wvp_record_write_errors_total Cloud recording index or write errors");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_record_write_errors_total Cloud recording index or write errors"
+        );
         let _ = writeln!(out, "# TYPE wvp_record_write_errors_total counter");
         let _ = writeln!(out, "wvp_record_write_errors_total {rec_errs}");
-        let _ = writeln!(out, "# HELP wvp_cloud_records_bytes Total local cloud recording bytes");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_cloud_records_bytes Total local cloud recording bytes"
+        );
         let _ = writeln!(out, "# TYPE wvp_cloud_records_bytes gauge");
         let _ = writeln!(out, "wvp_cloud_records_bytes {}", snap.cloud_records_bytes);
-        let _ = writeln!(out, "# HELP wvp_cloud_storage_alert High watermark storage alert (0 or 1)");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_cloud_storage_alert High watermark storage alert (0 or 1)"
+        );
         let _ = writeln!(out, "# TYPE wvp_cloud_storage_alert gauge");
         let _ = writeln!(
             out,
@@ -134,7 +170,10 @@ impl Metrics {
             u8::from(snap.cloud_storage_alert)
         );
 
-        let _ = writeln!(out, "# HELP wvp_cascade_sessions_active Active parent cascade push sessions");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_cascade_sessions_active Active parent cascade push sessions"
+        );
         let _ = writeln!(out, "# TYPE wvp_cascade_sessions_active gauge");
         let _ = writeln!(
             out,
@@ -144,7 +183,10 @@ impl Metrics {
         let _ = writeln!(out, "# HELP wvp_alarms_pending Unconfirmed pending alarms");
         let _ = writeln!(out, "# TYPE wvp_alarms_pending gauge");
         let _ = writeln!(out, "wvp_alarms_pending {}", snap.alarms_pending);
-        let _ = writeln!(out, "# HELP wvp_http_requests_total Total API HTTP requests handled");
+        let _ = writeln!(
+            out,
+            "# HELP wvp_http_requests_total Total API HTTP requests handled"
+        );
         let _ = writeln!(out, "# TYPE wvp_http_requests_total counter");
         let _ = writeln!(out, "wvp_http_requests_total {http_reqs}");
         out
@@ -315,7 +357,10 @@ mod tests {
             alarms_pending: 1,
         });
         assert!(text.contains("wvp_device_online_ratio 0.75"), "{text}");
-        assert!(text.contains("wvp_sip_transaction_duration_ms_sum 40"), "{text}");
+        assert!(
+            text.contains("wvp_sip_transaction_duration_ms_sum 40"),
+            "{text}"
+        );
         assert!(text.contains("wvp_rtp_ports_free 450"), "{text}");
         assert!(text.contains("wvp_live_sources_active 5"), "{text}");
         assert!(text.contains("wvp_live_viewers_active 12"), "{text}");

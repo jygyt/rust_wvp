@@ -12,7 +12,6 @@ pub use dialog::{Dialog, Snapshot as DialogSnapshot};
 mod transport;
 use digest_auth::{AuthContext, AuthorizationHeader, HttpMethod};
 use serde::Deserialize;
-use wvp_storage::DbPool;
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddrV4,
@@ -21,6 +20,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{net::UdpSocket, sync::RwLock, time::Instant};
+use wvp_storage::DbPool;
 
 const TRACE_LIMIT: usize = 64;
 
@@ -259,11 +259,7 @@ impl Presence {
     pub fn is_subscribed(&self, id: &str) -> bool {
         self.status(id) == "online" && self.subscribed.get(id).copied().unwrap_or(false)
     }
-    pub fn attach_alarm_ctx(
-        &mut self,
-        alarms: crate::alarm::AlarmPool,
-        live: crate::live::Pool,
-    ) {
+    pub fn attach_alarm_ctx(&mut self, alarms: crate::alarm::AlarmPool, live: crate::live::Pool) {
         self.alarm_ctx = Some((alarms, live));
     }
     pub fn attach_metrics(&mut self, metrics: wvp_core::obs::Metrics) {
@@ -493,7 +489,8 @@ impl Registrar {
         };
         let rest_no_params = rest.split(';').next().unwrap_or(rest);
         if let Some((user, _host)) = rest_no_params.split_once('@') {
-            return user == self.cfg.platform_id || (method == "REGISTER" && user == self.cfg.realm);
+            return user == self.cfg.platform_id
+                || (method == "REGISTER" && user == self.cfg.realm);
         }
         // Hikvision / Dahua cameras frequently send `REGISTER sip:<realm>` or `REGISTER sip:<ip>:5060` without `@`.
         let host_only = rest_no_params.split(':').next().unwrap_or(rest_no_params);
@@ -523,7 +520,10 @@ impl Registrar {
             return None;
         };
         let via_prefix = format!("sip/2.0/{} ", peer.protocol().to_ascii_lowercase());
-        if !req.headers["via"].to_ascii_lowercase().starts_with(&via_prefix) {
+        if !req.headers["via"]
+            .to_ascii_lowercase()
+            .starts_with(&via_prefix)
+        {
             tracing::warn!(peer = %peer.addr, proto = peer.protocol(), "sip_via_protocol_mismatch");
             return None;
         }
@@ -672,9 +672,10 @@ impl Registrar {
         }
         let mut gb35114_reply_headers = String::new();
         let valid = if gb35114_enabled != 0 {
-            if let (Some(auth_raw), Some(c)) =
-                (req.headers.get("authorization").copied(), self.challenges.get(id))
-                && c.until > now
+            if let (Some(auth_raw), Some(c)) = (
+                req.headers.get("authorization").copied(),
+                self.challenges.get(id),
+            ) && c.until > now
                 && c.peer.addr.ip() == peer.addr.ip()
             {
                 match verify_gb35114_register_auth(
@@ -791,10 +792,8 @@ impl Registrar {
                 .get("x-gb-ver")
                 .or_else(|| req.headers.get("user-agent"))
                 .copied();
-            let neg_ver = wvp_sip::gb2022::negotiate_gb_version(
-                wvp_sip::gb2022::GbVersion::V2022,
-                peer_ver,
-            );
+            let neg_ver =
+                wvp_sip::gb2022::negotiate_gb_version(wvp_sip::gb2022::GbVersion::V2022, peer_ver);
             let _ = wvp_storage::db::query("UPDATE devices SET gb_version=? WHERE id=?")
                 .bind(neg_ver.as_str())
                 .bind(id)
@@ -817,9 +816,7 @@ impl Registrar {
         } else {
             let nonce = format!("{:032x}", rand::random::<u128>());
             let fields = if gb35114_enabled != 0 {
-                format!(
-                    "WWW-Authenticate: Capability algorithm=\"SM2\", random1=\"{nonce}\"\r\n"
-                )
+                format!("WWW-Authenticate: Capability algorithm=\"SM2\", random1=\"{nonce}\"\r\n")
             } else {
                 format!(
                     "WWW-Authenticate: Digest realm=\"{}\", nonce=\"{nonce}\", algorithm=MD5\r\n",

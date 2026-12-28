@@ -205,7 +205,10 @@ async fn run_doctor_with_pool(cfg: DoctorConfig, existing_db: Option<&DbPool>) -
         || cfg.env_mode.eq_ignore_ascii_case("prod");
 
     // 1. Environment & secret hygiene check.
-    let hook_configured = cfg.hook_key.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let hook_configured = cfg
+        .hook_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let hook_strong = cfg
         .hook_key
         .as_deref()
@@ -443,10 +446,12 @@ async fn run_doctor_with_pool(cfg: DoctorConfig, existing_db: Option<&DbPool>) -
             let strict = r.get::<i64, _>("strict_ssrc") != 0;
             let zone: String = r.get("network_zone");
             let maint = r.get::<i64, _>("maintenance") != 0;
-            let reachable = match zlm::Media::from_config(&url, &secret, allow_plain, rtp_ip, rtp_mode, strict) {
-                Some(m) => m.get_server_config().await.is_some(),
-                None => false,
-            };
+            let reachable =
+                match zlm::Media::from_config(&url, &secret, allow_plain, rtp_ip, rtp_mode, strict)
+                {
+                    Some(m) => m.get_server_config().await.is_some(),
+                    None => false,
+                };
             let status = if maint {
                 media_nodes.maintenance += 1;
                 "maintenance"
@@ -546,10 +551,7 @@ pub async fn run_doctor(cfg: DoctorConfig) -> DoctorReport {
     run_doctor_with_pool(cfg, None).await
 }
 
-pub async fn doctor_route(
-    State(a): State<App>,
-    h: HeaderMap,
-) -> Result<Json<DoctorReport>, Code> {
+pub async fn doctor_route(State(a): State<App>, h: HeaderMap) -> Result<Json<DoctorReport>, Code> {
     auth::authorize(&a, &h, "user:manage", "*").await?;
     let mut cfg = DoctorConfig::from_env();
     cfg.record_root = a.cloud_record.record_root().await;

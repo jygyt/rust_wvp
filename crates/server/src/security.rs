@@ -241,8 +241,8 @@ pub async fn issue_cert(
     let now = now_epoch();
     let nb = now + p.not_before_offset.unwrap_or(-60);
     let ttl = p.ttl_secs.unwrap_or(86400 * 365).clamp(60, 86400 * 3650);
-    let (cert, dev_kp) = issue_device_cert(&ca, &ca_priv, dev_id, &subject, false, nb, ttl)
-        .map_err(internal)?;
+    let (cert, dev_kp) =
+        issue_device_cert(&ca, &ca_priv, dev_id, &subject, false, nb, ttl).map_err(internal)?;
     let cert_json = serde_json::to_string(&cert).map_err(internal)?;
     let id = rand_id("dcert");
     wvp_storage::db::query(

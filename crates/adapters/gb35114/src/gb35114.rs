@@ -217,7 +217,12 @@ pub fn verify_and_countersign(
         "{}|{}|{}|{}",
         proof.random1, proof.random2, proof.server_id, proof.device_id
     );
-    if !sm2_verify(&proof.cert.pub_hex, &proof.device_id, tbs1.as_bytes(), &proof.sign1) {
+    if !sm2_verify(
+        &proof.cert.pub_hex,
+        &proof.device_id,
+        tbs1.as_bytes(),
+        &proof.sign1,
+    ) {
         return Err("device SM2 signature verification failed".into());
     }
     let tbs2 = format!(
@@ -263,7 +268,12 @@ pub fn unwrap_vkek(
     kek_16: &[u8; 16],
     server_pub_hex: &str,
 ) -> Result<[u8; 16], String> {
-    if !sm2_verify(server_pub_hex, "VKEK-SERVER", &env.canonical_tbs(), &env.sig_hex) {
+    if !sm2_verify(
+        server_pub_hex,
+        "VKEK-SERVER",
+        &env.canonical_tbs(),
+        &env.sig_hex,
+    ) {
         return Err("VKEK signature verification failed".into());
     }
     let iv: [u8; 16] = hex_decode(&env.iv_hex)?

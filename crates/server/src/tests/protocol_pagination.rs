@@ -165,7 +165,8 @@ async fn multi_protocol_sql_pagination_filters_escaping_and_rbac_scopes() {
     }
 
     // 1. ONVIF SQL pagination + literal LIKE escaping (`_100%`) + zone/status filter + counts.
-    let onv_p1 = read_json(call(&app, "onvif/devices?page=1&page_size=2", &admin, None).await).await;
+    let onv_p1 =
+        read_json(call(&app, "onvif/devices?page=1&page_size=2", &admin, None).await).await;
     assert_eq!(onv_p1["total"], 5);
     assert_eq!(onv_p1["items"].as_array().unwrap().len(), 2);
     assert_eq!(onv_p1["counts"]["total"], 5);
@@ -174,28 +175,47 @@ async fn multi_protocol_sql_pagination_filters_escaping_and_rbac_scopes() {
     assert_eq!(onv_p1["items"][0]["profiles"].as_array().unwrap().len(), 2);
 
     let onv_esc = read_json(
-        call(&app, "onvif/devices?page=1&page_size=10&q=_100%25", &admin, None).await,
+        call(
+            &app,
+            "onvif/devices?page=1&page_size=10&q=_100%25",
+            &admin,
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(onv_esc["total"], 1);
     assert_eq!(onv_esc["items"][0]["id"], "onv-2");
 
     let onv_zone = read_json(
-        call(&app, "onvif/devices?page=1&page_size=10&network_zone=zone-b&status=offline", &admin, None).await,
+        call(
+            &app,
+            "onvif/devices?page=1&page_size=10&network_zone=zone-b&status=offline",
+            &admin,
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(onv_zone["total"], 1);
     assert_eq!(onv_zone["items"][0]["id"], "onv-4");
 
     // 2. JT808 SQL pagination + literal escaping + status filter.
-    let jt_p2 = read_json(call(&app, "jt808/terminals?page=2&page_size=2", &admin, None).await).await;
+    let jt_p2 =
+        read_json(call(&app, "jt808/terminals?page=2&page_size=2", &admin, None).await).await;
     assert_eq!(jt_p2["total"], 5);
     assert_eq!(jt_p2["items"].as_array().unwrap().len(), 2);
     assert_eq!(jt_p2["counts"]["online"], 2);
     assert_eq!(jt_p2["counts"]["offline"], 3);
 
     let jt_esc = read_json(
-        call(&app, "jt808/terminals?page=1&page_size=10&q=_100%25", &admin, None).await,
+        call(
+            &app,
+            "jt808/terminals?page=1&page_size=10&q=_100%25",
+            &admin,
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(jt_esc["total"], 1);
@@ -210,7 +230,13 @@ async fn multi_protocol_sql_pagination_filters_escaping_and_rbac_scopes() {
     assert_eq!(v_p1["items"][0]["channels"].as_array().unwrap().len(), 2);
 
     let v_esc = read_json(
-        call(&app, "vendor/devices?page=1&page_size=10&q=_50%25", &admin, None).await,
+        call(
+            &app,
+            "vendor/devices?page=1&page_size=10&q=_50%25",
+            &admin,
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(v_esc["total"], 1);
@@ -261,12 +287,14 @@ async fn multi_protocol_sql_pagination_filters_escaping_and_rbac_scopes() {
     assert_eq!(lo["items"][0]["profiles"].as_array().unwrap().len(), 1);
     assert_eq!(lo["items"][0]["profiles"][0]["channel_id"], "ch-onv-1-2");
 
-    let lj = read_json(call(&app, "jt808/terminals?page=1&page_size=10", &limited, None).await).await;
+    let lj =
+        read_json(call(&app, "jt808/terminals?page=1&page_size=10", &limited, None).await).await;
     assert_eq!(lj["total"], 1);
     assert_eq!(lj["counts"]["total"], 1);
     assert_eq!(lj["items"][0]["id"], "jt-2");
 
-    let lv = read_json(call(&app, "vendor/devices?page=1&page_size=10", &limited, None).await).await;
+    let lv =
+        read_json(call(&app, "vendor/devices?page=1&page_size=10", &limited, None).await).await;
     assert_eq!(lv["total"], 1);
     assert_eq!(lv["counts"]["total"], 1);
     assert_eq!(lv["items"][0]["id"], "vdev-3");

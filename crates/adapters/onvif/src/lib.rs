@@ -117,9 +117,8 @@ impl UtcDateTime {
         }
         let era = y.div_euclid(400);
         let yoe = (y - era * 400) as u64;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5
-            + u64::from(self.day)
-            - 1;
+        let doy =
+            (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + u64::from(self.day) - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146_097 + doe as i64 - 719_468;
         days * 86_400
@@ -253,9 +252,9 @@ fn xml_escape(raw: &str) -> String {
 /// Pure-Rust RFC 1321 MD5 (used strictly for ONVIF HTTP Digest authentication on 401 challenges).
 pub fn md5_hex(data: &[u8]) -> String {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
-        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -656,13 +655,9 @@ impl OnvifClient {
                 uri_path.push('?');
                 uri_path.push_str(q);
             }
-            if let Some(auth_header) = build_http_digest_auth(
-                challenge,
-                "POST",
-                &uri_path,
-                &self.username,
-                &self.password,
-            ) {
+            if let Some(auth_header) =
+                build_http_digest_auth(challenge, "POST", &uri_path, &self.username, &self.password)
+            {
                 let retry_env = self.build_envelope(body_xml);
                 let retry = self
                     .http
@@ -1043,9 +1038,7 @@ impl OnvifClient {
     }
 
     pub async fn get_recordings(&self, rec_xaddr: &str) -> Result<Vec<RecordingSummary>, String> {
-        let xml = self
-            .soap_post(rec_xaddr, "<trc:GetRecordings/>")
-            .await?;
+        let xml = self.soap_post(rec_xaddr, "<trc:GetRecordings/>").await?;
         let doc = Document::parse(&xml).map_err(|e| format!("Invalid XML: {e}"))?;
         let mut out = Vec::new();
         for node in doc
@@ -1056,9 +1049,7 @@ impl OnvifClient {
             if let Some(tok) = find_descendant_text(node, "RecordingToken") {
                 out.push(RecordingSummary {
                     token: tok.to_owned(),
-                    source_name: find_descendant_text(node, "Name")
-                        .unwrap_or(tok)
-                        .to_owned(),
+                    source_name: find_descendant_text(node, "Name").unwrap_or(tok).to_owned(),
                 });
             }
         }
@@ -1125,7 +1116,9 @@ mod tests {
                 }
             }
         });
-        let found = discover(resp_addr, Duration::from_millis(400)).await.unwrap();
+        let found = discover(resp_addr, Duration::from_millis(400))
+            .await
+            .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "LabCam");
         srv_udp.abort();
@@ -1196,7 +1189,10 @@ mod tests {
             .ptz_relative_move(&caps.ptz_xaddr, &profiles[0].token, 0.1, -0.1, 0.0)
             .await
             .unwrap();
-        client.ptz_stop(&caps.ptz_xaddr, &profiles[0].token).await.unwrap();
+        client
+            .ptz_stop(&caps.ptz_xaddr, &profiles[0].token)
+            .await
+            .unwrap();
         assert_eq!(
             client
                 .ptz_get_presets(&caps.ptz_xaddr, &profiles[0].token)

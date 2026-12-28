@@ -296,14 +296,13 @@ pub async fn fenced_cleanup_dialog(
     epoch: i64,
     stream_gen: i64,
 ) -> Result<bool, sqlx::Error> {
-    let res = db::query(
-        "DELETE FROM active_dialogs WHERE call_id=? AND lease_epoch=? AND stream_gen=?",
-    )
-    .bind(call_id)
-    .bind(epoch)
-    .bind(stream_gen)
-    .execute(db)
-    .await?;
+    let res =
+        db::query("DELETE FROM active_dialogs WHERE call_id=? AND lease_epoch=? AND stream_gen=?")
+            .bind(call_id)
+            .bind(epoch)
+            .bind(stream_gen)
+            .execute(db)
+            .await?;
     Ok(res.rows_affected() == 1)
 }
 

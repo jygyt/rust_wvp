@@ -66,8 +66,9 @@ async fn dispatch(
             "pid": std::process::id(),
             "vendor": vendor,
         })),
-        "plugin_probe" => serde_json::to_value(probe_native_library(vendor, lib_path))
-            .map_err(|e| e.to_string()),
+        "plugin_probe" => {
+            serde_json::to_value(probe_native_library(vendor, lib_path)).map_err(|e| e.to_string())
+        }
         "login" => driver
             .login(device_code, params["secret"].as_str().unwrap_or(""))
             .await
@@ -92,7 +93,11 @@ async fn dispatch(
             .await
             .map(|rtsp_url| json!({"rtsp_url": rtsp_url})),
         "ptz" => driver
-            .ptz_control(device_code, channel_no, params["cmd"].as_str().unwrap_or(""))
+            .ptz_control(
+                device_code,
+                channel_no,
+                params["cmd"].as_str().unwrap_or(""),
+            )
             .await
             .map(|()| json!({"ok": true})),
         "crash_test" => std::process::exit(42),

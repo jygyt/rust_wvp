@@ -59,7 +59,11 @@ pub fn sm4_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u
     sm4::cbc_encrypt(key, iv, plaintext)
 }
 
-pub fn sm4_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+pub fn sm4_cbc_decrypt(
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
     sm4::cbc_decrypt(key, iv, ciphertext)
 }
 
@@ -94,8 +98,8 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
     for i in (0..clean.len()).step_by(2) {
-        let b = u8::from_str_radix(&clean[i..i + 2], 16)
-            .map_err(|e| format!("invalid hex: {e}"))?;
+        let b =
+            u8::from_str_radix(&clean[i..i + 2], 16).map_err(|e| format!("invalid hex: {e}"))?;
         out.push(b);
     }
     Ok(out)
@@ -165,9 +169,24 @@ mod tests {
         assert_eq!(kp.priv_hex.len(), 64);
         assert!(kp.pub_hex.starts_with("04") && kp.pub_hex.len() == 130);
         let sig = sm2_sign(&kp.priv_hex, "34020000002000000001", b"nonce-123456").unwrap();
-        assert!(sm2_verify(&kp.pub_hex, "34020000002000000001", b"nonce-123456", &sig));
-        assert!(!sm2_verify(&kp.pub_hex, "34020000002000000001", b"nonce-tampered", &sig));
+        assert!(sm2_verify(
+            &kp.pub_hex,
+            "34020000002000000001",
+            b"nonce-123456",
+            &sig
+        ));
+        assert!(!sm2_verify(
+            &kp.pub_hex,
+            "34020000002000000001",
+            b"nonce-tampered",
+            &sig
+        ));
         let other = sm2_generate_keypair();
-        assert!(!sm2_verify(&other.pub_hex, "34020000002000000001", b"nonce-123456", &sig));
+        assert!(!sm2_verify(
+            &other.pub_hex,
+            "34020000002000000001",
+            b"nonce-123456",
+            &sig
+        ));
     }
 }

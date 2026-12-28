@@ -69,7 +69,10 @@ impl CompatBackend for AppCompat {
         .await
         .map_err(|_| CompatError::from_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR))?;
 
-        let q = filter.query.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let q = filter
+            .query
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
         let state = self.0.presence.read().await;
         let mut out = Vec::new();
         for r in rows {
@@ -130,7 +133,10 @@ impl CompatBackend for AppCompat {
         .await
         .map_err(|_| CompatError::from_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR))?;
 
-        let q = filter.query.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let q = filter
+            .query
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
         let mut out = Vec::new();
         for r in rows {
             let code: String = r.get("code");
@@ -280,14 +286,16 @@ impl CompatBackend for AppCompat {
         auth::authorize_with_token(&self.0, &t, "live:play", channel_id)
             .await
             .map_err(CompatError::from_status)?;
-        let command =
-            wvp_sip::ptz::encode(direction, speed).ok_or_else(|| CompatError::from_status(axum::http::StatusCode::BAD_REQUEST))?;
+        let command = wvp_sip::ptz::encode(direction, speed)
+            .ok_or_else(|| CompatError::from_status(axum::http::StatusCode::BAD_REQUEST))?;
         let (device, channel): (String, String) =
             wvp_storage::db::query_as("SELECT device_id,code FROM channels WHERE channel_id=?")
                 .bind(channel_id)
                 .fetch_optional(&self.0.db)
                 .await
-                .map_err(|_| CompatError::from_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR))?
+                .map_err(|_| {
+                    CompatError::from_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                })?
                 .ok_or_else(|| CompatError::from_status(axum::http::StatusCode::NOT_FOUND))?;
         if !self.0.live.owns(channel_id, lease_id, token).await {
             return Err(CompatError::from_status(axum::http::StatusCode::FORBIDDEN));
@@ -317,9 +325,10 @@ impl CompatBackend for AppCompat {
         auth::authorize_with_token(&self.0, &t, "live:play", channel_id)
             .await
             .map_err(CompatError::from_status)?;
-        let raw = record::query_records_internal(&self.0, channel_id, start_time, end_time, Some(5_000))
-            .await
-            .map_err(CompatError::from_status)?;
+        let raw =
+            record::query_records_internal(&self.0, channel_id, start_time, end_time, Some(5_000))
+                .await
+                .map_err(CompatError::from_status)?;
         let (code, name): (String, String) =
             wvp_storage::db::query_as("SELECT code,name FROM channels WHERE channel_id=?")
                 .bind(channel_id)
@@ -366,9 +375,11 @@ impl CompatBackend for AppCompat {
         let actor = auth::authorize_with_token(&self.0, &t, "live:play", channel_id)
             .await
             .map_err(CompatError::from_status)?;
-        let res = record::playback_start_internal(&self.0, &actor, token, channel_id, start_time, end_time)
-            .await
-            .map_err(CompatError::from_status)?;
+        let res = record::playback_start_internal(
+            &self.0, &actor, token, channel_id, start_time, end_time,
+        )
+        .await
+        .map_err(CompatError::from_status)?;
         Ok(StreamInfo {
             channel_id: channel_id.to_owned(),
             lease_id: res["lease"].as_str().unwrap_or_default().to_owned(),
@@ -463,11 +474,7 @@ impl CompatBackend for AppCompat {
         Ok(out)
     }
 
-    async fn list_push(
-        &self,
-        token: &str,
-        query: Option<&str>,
-    ) -> Result<Vec<Value>, CompatError> {
+    async fn list_push(&self, token: &str, query: Option<&str>) -> Result<Vec<Value>, CompatError> {
         let t = tok(token);
         let user = auth::has_any_role_with_action_with_token(&self.0, &t, "device:list")
             .await
@@ -528,12 +535,13 @@ impl CompatBackend for AppCompat {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let id: String = r.get("id");
-            let ch_count: i64 =
-                wvp_storage::db::query_scalar("SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?")
-                    .bind(&id)
-                    .fetch_one(&self.0.db)
-                    .await
-                    .unwrap_or(0);
+            let ch_count: i64 = wvp_storage::db::query_scalar(
+                "SELECT COUNT(*) FROM cascade_channels WHERE platform_id=?",
+            )
+            .bind(&id)
+            .fetch_one(&self.0.db)
+            .await
+            .unwrap_or(0);
             let status_str: String = r.get("status");
             out.push(json!({
                 "id": id,
