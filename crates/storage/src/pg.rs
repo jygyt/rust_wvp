@@ -39,6 +39,7 @@ pub async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS fail_threshold INTEGER NOT NULL DEFAULT 3",
         "ALTER TABLE stream_proxies ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
+        "ALTER TABLE stream_proxies ADD COLUMN IF NOT EXISTS retry_at BIGINT NOT NULL DEFAULT 0",
         "ALTER TABLE stream_proxies ADD COLUMN IF NOT EXISTS zlm_node TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE push_streams ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
         "ALTER TABLE push_streams ADD COLUMN IF NOT EXISTS zlm_node TEXT NOT NULL DEFAULT ''",

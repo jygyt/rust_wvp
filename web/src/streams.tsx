@@ -85,6 +85,8 @@ const proxyStatusMeta: Record<string, { label: string; cls: string }> = {
   online: { label: "在线", cls: "online" },
   pulling: { label: "拉流中", cls: "pending" },
   reconnecting: { label: "重连中", cls: "pending" },
+  paused: { label: "已手动停止", cls: "unconfigured" },
+  stop_pending: { label: "等待停流", cls: "pending" },
   idle: { label: "空闲", cls: "unconfigured" },
   error: { label: "异常", cls: "offline" },
   disabled: { label: "已禁用", cls: "offline" },
@@ -156,6 +158,7 @@ export function Streams({
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const [error, setError] = useState("");
+  const [creationError, setCreationError] = useState("");
   const [notice, setNotice] = useState("");
   const [updated, setUpdated] = useState("");
   const [busy, setBusy] = useState(false);
@@ -326,12 +329,18 @@ export function Streams({
         enable_mp4: pMp4,
         gb_code: pGb.trim(),
       };
+      setCreationError("");
       if (editingProxy) {
         await streamApi(`streams/proxies/${editingProxy.id}/update`, payload);
         setNotice("拉流代理已更新");
       } else {
-        await streamApi("streams/proxies", payload);
-        setNotice("拉流代理已创建");
+        const created = await streamApi<Pick<ProxyRow, "status" | "last_error">>("streams/proxies", payload);
+        if (created.status === "error") {
+          setNotice("");
+          setCreationError(`代理已保存，启动失败。${created.last_error || "请检查媒体节点和拉流地址"}，修复后点击「拉流」。`);
+        } else {
+          setNotice("拉流代理已创建");
+        }
       }
       proxyDialog.current?.close();
       await load();
@@ -344,6 +353,7 @@ export function Streams({
   }
 
   async function toggleProxy(row: ProxyRow) {
+    setCreationError("");
     setNotice("");
     setError("");
     try {
@@ -582,7 +592,7 @@ export function Streams({
                 ["all", "全部", proxyCounts?.total],
                 ["online", "在线", proxyCounts?.online],
                 ["pulling", "拉流/重连", proxyCounts?.pulling],
-                ["idle", "空闲", proxyCounts?.idle],
+                ["idle", "空闲/停止", proxyCounts?.idle],
                 ["error", "异常/禁用", proxyCounts?.error],
               ] as const)
             : ([
@@ -622,6 +632,13 @@ export function Streams({
         </div>
       </div>
 
+      {creationError && (
+        <div className="px-4 pt-3">
+          <Banner variant="error" onDismiss={() => setCreationError("")} className="mb-0">
+            {creationError}
+          </Banner>
+        </div>
+      )}
       {notice && (
         <div className="px-4 pt-3">
           <Banner variant="success" onDismiss={() => setNotice("")} className="mb-0">
@@ -715,7 +732,7 @@ export function Streams({
                               <Button
                                 size="sm"
                                 variant="outline"
-                                disabled={!row.enabled}
+                                disabled={!row.enabled || row.status === "paused" || row.status === "stop_pending"}
                                 onClick={() =>
                                   previewChannel(
                                     row.channel_id,
@@ -733,7 +750,7 @@ export function Streams({
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  disabled={!row.enabled}
+                                  disabled={!row.enabled || row.status === "stop_pending"}
                                   onClick={() => void toggleProxy(row)}
                                 >
                                   {active ? (

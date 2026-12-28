@@ -40,7 +40,9 @@ impl Node {
                                     json!({"code":0,"result":true})
                                 }
                             }
-                            "addStreamProxy" if n.refuse.load(Ordering::SeqCst) => json!({"code":-1}),
+                            "addStreamProxy" if n.refuse.load(Ordering::SeqCst) => {
+                                json!({"code":-1})
+                            }
                             "delStreamProxy" => {
                                 json!({"code":0,"data":{"flag":!n.refuse.load(Ordering::SeqCst)}})
                             }
@@ -378,4 +380,74 @@ async fn proxy_pending_stop_retries_on_original_node() {
             .await
             .unwrap();
     assert_eq!(status, "idle");
+}
+
+#[tokio::test]
+async fn manual_pause_survives_reconciliation_and_late_hook() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    query("UPDATE stream_proxies SET on_demand=0")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    let res = call(&f.app, "streams/proxies/p/stop", &f.admin, Some(json!({}))).await;
+    assert_eq!(res.status(), Code::OK);
+    f.app
+        .streams
+        .on_stream_changed(&f.app.db, "wvp_proxy_test", true, "node-b")
+        .await;
+    assert_eq!(f.app.streams.reconcile(&f.app).await["checked"], 0);
+    assert!(
+        f.app
+            .streams
+            .ensure_proxy_for_live(&f.app, "ch")
+            .await
+            .is_err()
+    );
+    assert_eq!(f.b.count("addStreamProxy") + f.a.count("addStreamProxy"), 0);
+    f.app.streams.start_proxy_by_id(&f.app, "p").await.unwrap();
+    assert_eq!(f.b.count("addStreamProxy") + f.a.count("addStreamProxy"), 1);
+}
+
+#[tokio::test]
+async fn rejected_proxy_create_reports_error_and_retries_back_off() {
+    let f = Fixture::new().await;
+    f.a.refuse.store(true, Ordering::SeqCst);
+    f.b.refuse.store(true, Ordering::SeqCst);
+    let res = call(
+        &f.app,
+        "streams/proxies",
+        &f.admin,
+        Some(json!({"name":"test","url":"rtsp://127.0.0.1/test","enabled":true,"on_demand":false})),
+    )
+    .await;
+    assert_eq!(res.status(), Code::CREATED);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+            .unwrap();
+    assert_eq!(body["status"], "error");
+    assert!(!body["last_error"].as_str().unwrap().is_empty());
+    assert_eq!(f.app.streams.reconcile(&f.app).await["failed"], 1);
+    assert_eq!(f.app.streams.reconcile(&f.app).await["checked"], 0);
+    query("UPDATE stream_proxies SET retry_at=0")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    f.b.refuse.store(false, Ordering::SeqCst);
+    assert_eq!(f.app.streams.reconcile(&f.app).await["reconnected"], 1);
+}
+
+#[tokio::test]
+async fn failed_binding_write_compensates_reconnect() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    query("UPDATE stream_proxies SET on_demand=0,zlm_node='',proxy_key=''")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    query("CREATE TRIGGER reject_binding BEFORE UPDATE OF proxy_key ON stream_proxies BEGIN SELECT RAISE(ABORT,'test'); END").execute(&f.app.db).await.unwrap();
+    let result = f.app.streams.reconcile(&f.app).await;
+    assert_eq!(result["failed"], 1);
+    assert_eq!(result["reconnected"], 0);
+    assert_eq!(f.b.count("delStreamProxy") + f.a.count("delStreamProxy"), 1);
 }

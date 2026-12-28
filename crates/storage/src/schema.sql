@@ -228,6 +228,7 @@ CREATE TABLE IF NOT EXISTS stream_proxies(
   zlm_node TEXT NOT NULL DEFAULT '',
   proxy_key TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'idle',
+  retry_at INTEGER NOT NULL DEFAULT 0,
   retries INTEGER NOT NULL DEFAULT 0,
   last_error TEXT NOT NULL DEFAULT '',
   last_online INTEGER,

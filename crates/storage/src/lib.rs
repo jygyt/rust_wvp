@@ -98,6 +98,7 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("media_nodes", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
         ("media_nodes", "fail_threshold", "INTEGER NOT NULL DEFAULT 3"),
         ("stream_proxies", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+        ("stream_proxies", "retry_at", "INTEGER NOT NULL DEFAULT 0"),
         ("stream_proxies", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
         ("push_streams", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
         ("push_streams", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
