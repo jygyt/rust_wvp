@@ -7,6 +7,7 @@ mod cascade;
 mod cloud_record;
 mod cluster;
 mod compat;
+mod doctor;
 mod events;
 mod gb2022;
 mod hook;
@@ -1901,6 +1902,7 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
         )
         .route("/api/v1/tasks", get(ops_tasks::list_tasks))
         .route("/api/v1/tasks/batch-ops", post(ops_tasks::run_batch_ops))
+        .route("/api/v1/ops/doctor", get(doctor::doctor_route))
         .route("/api/v1/system/storage", get(backup::storage_status))
         .route("/api/v1/system/backup", post(backup::trigger_backup))
         .route(
@@ -2293,6 +2295,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli_args: Vec<String> = std::env::args().collect();
     if let Some(cmd) = cli_args.get(1).map(String::as_str) {
         match cmd {
+            "--doctor" => {
+                let report = doctor::run_doctor(doctor::DoctorConfig::from_env()).await;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !report.ok {
+                    return Err(std::io::Error::other(format!(
+                        "doctor check failed with {} error(s)",
+                        report.errors.len()
+                    ))
+                    .into());
+                }
+                return Ok(());
+            }
             "--check-zlm" => {
                 let health = zlm::check().await;
                 println!("{}", serde_json::to_string(&health)?);

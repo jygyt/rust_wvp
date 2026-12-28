@@ -27,12 +27,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
       --bin wvp-server \
       --bin wvp-vendor-worker \
+      --bin wvp-onvif-relay \
       --bin wvp-stress \
       --bin wvp-migrate \
       --bin wvp-parity \
     && mkdir -p /out \
     && cp /app/target/release/wvp-server \
           /app/target/release/wvp-vendor-worker \
+          /app/target/release/wvp-onvif-relay \
           /app/target/release/wvp-stress \
           /app/target/release/wvp-migrate \
           /app/target/release/wvp-parity /out/
@@ -48,6 +50,7 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 WORKDIR /app
 COPY --from=rust-builder /out/wvp-server /usr/local/bin/wvp-server
 COPY --from=rust-builder /out/wvp-vendor-worker /usr/local/bin/wvp-vendor-worker
+COPY --from=rust-builder /out/wvp-onvif-relay /usr/local/bin/wvp-onvif-relay
 COPY --from=rust-builder /out/wvp-stress /usr/local/bin/wvp-stress
 COPY --from=rust-builder /out/wvp-migrate /usr/local/bin/wvp-migrate
 COPY --from=rust-builder /out/wvp-parity /usr/local/bin/wvp-parity

@@ -5,6 +5,14 @@
 > [!CAUTION]
 > 生产环境执行任何升级或数据库变更前，**必须先完成在线备份并通过隔离恢复校验（`--verify-backup`）**，并严禁覆盖 `/home/rust_wvp/data/` 与 `/home/rust_wvp/deploy/.env`。
 
+> [!TIP]
+> 仓库 `deploy/scripts/` 已内置与本文档 SOP 对齐的一键运维脚本（均已锁定 LF 换行，兼容默认 Docker 与 `/home/wvp-docker`）：
+> - `deploy/scripts/env-init.sh`：生成带高熵随机密钥的 `.env`（权限 `600`）
+> - `deploy/scripts/upgrade.sh [tarball]`：自动执行磁盘检查 → 在线备份与校验 → 回滚打标 → BuildKit 镜像回退构建 → 零中断滚动替换 `wvp-server` → 巡检验收
+> - `deploy/scripts/healthcheck.sh`：一键检查容器状态、`/healthz`、`wvp-server --doctor`、回环 Hook 与公网 403 隔离
+> - `deploy/scripts/rollback.sh <TS> [--with-db <backup.db>]`：3 分钟镜像回滚与可选 SQLite 安全恢复
+> - `deploy/scripts/backup-cron.sh`：每日定时在线备份、隔离演练与过期清理（默认保留 14 天）
+
 ---
 
 ## 1. 升级前检查清单
