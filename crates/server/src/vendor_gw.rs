@@ -870,109 +870,59 @@ pub async fn list_devices(
     axum::extract::Query(pq): axum::extract::Query<VendorListQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT d.id,d.gateway_id,g.name AS gateway_name,g.vendor,d.device_code,d.name,d.model,d.gb_device_id,d.status,d.last_seen FROM vendor_devices d JOIN vendor_gateways g ON g.id=d.gateway_id ORDER BY d.id DESC",
+    let (rows, total, counts, mut channels_by_dev) = crate::listing::vendor_devices(
+        &a.db,
+        &user,
+        &pq.q,
+        &pq.status,
+        pq.page,
+        pq.page_size,
     )
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
-    let kw = pq.q.trim().to_ascii_lowercase();
-    let st_f = pq.status.trim().to_ascii_lowercase();
-    let mut cnt_total = 0usize;
-    let mut cnt_online = 0usize;
-    let mut cnt_offline = 0usize;
-    let mut out = Vec::new();
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let vid: String = r.get("id");
-        let ch_rows = wvp_storage::db::query(
-            "SELECT id,channel_id,channel_no,name,stream_id,online FROM vendor_channels WHERE vendor_device_id=? ORDER BY channel_no ASC",
-        )
-        .bind(&vid)
-        .fetch_all(&a.db)
-        .await
-        .map_err(internal)?;
-        let mut channels = Vec::new();
-        for cr in ch_rows {
-            let ch_id: String = cr.get("channel_id");
-            if !(all_ch || allowed.contains(&ch_id)) {
-                continue;
-            }
-            channels.push(json!({
-                "id": cr.get::<String, _>("id"),
-                "channel_id": ch_id,
-                "channel_no": cr.get::<i64, _>("channel_no"),
-                "name": cr.get::<String, _>("name"),
-                "stream_id": cr.get::<String, _>("stream_id"),
-                "online": cr.get::<i64, _>("online") != 0,
-            }));
-        }
-        if !all_ch && channels.is_empty() {
-            continue;
-        }
-        let gateway_name: String = r.get("gateway_name");
-        let vendor: String = r.get("vendor");
-        let device_code: String = r.get("device_code");
-        let name: String = r.get("name");
-        let model: String = r.get("model");
-        let gb_device_id: String = r.get("gb_device_id");
-        let status: String = r.get("status");
-        cnt_total += 1;
-        if status == "online" {
-            cnt_online += 1;
-        } else {
-            cnt_offline += 1;
-        }
-        if !kw.is_empty()
-            && !name.to_ascii_lowercase().contains(&kw)
-            && !device_code.to_ascii_lowercase().contains(&kw)
-            && !gateway_name.to_ascii_lowercase().contains(&kw)
-            && !vendor.to_ascii_lowercase().contains(&kw)
-            && !model.to_ascii_lowercase().contains(&kw)
-            && !gb_device_id.to_ascii_lowercase().contains(&kw)
-        {
-            continue;
-        }
-        if !st_f.is_empty() && st_f != "all" {
-            let ok = if st_f == "online" {
-                status == "online"
-            } else {
-                status != "online"
-            };
-            if !ok {
-                continue;
-            }
-        }
+        let channels: Vec<Value> = channels_by_dev
+            .remove(&vid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|cr| {
+                json!({
+                    "id": cr.get::<String, _>("id"),
+                    "channel_id": cr.get::<String, _>("channel_id"),
+                    "channel_no": cr.get::<i64, _>("channel_no"),
+                    "name": cr.get::<String, _>("name"),
+                    "stream_id": cr.get::<String, _>("stream_id"),
+                    "online": cr.get::<i64, _>("online") != 0,
+                })
+            })
+            .collect();
         out.push(json!({
             "id": vid,
             "gateway_id": r.get::<String, _>("gateway_id"),
-            "gateway_name": gateway_name,
-            "vendor": vendor,
-            "device_code": device_code,
-            "name": name,
-            "model": model,
-            "gb_device_id": gb_device_id,
-            "status": status,
+            "gateway_name": r.get::<String, _>("gateway_name"),
+            "vendor": r.get::<String, _>("vendor"),
+            "device_code": r.get::<String, _>("device_code"),
+            "name": r.get::<String, _>("name"),
+            "model": r.get::<String, _>("model"),
+            "gb_device_id": r.get::<String, _>("gb_device_id"),
+            "status": r.get::<String, _>("status"),
             "last_seen": r.get::<Option<i64>, _>("last_seen"),
             "channels": channels,
         }));
     }
     if pq.page.is_some() || pq.page_size.is_some() {
-        let total = out.len();
         let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
-        let start = (page - 1).saturating_mul(page_size).min(total);
-        let end = (start + page_size).min(total);
-        let slice = out.drain(start..end).collect::<Vec<_>>();
         return Ok(Json(json!({
-            "items": slice,
+            "items": out,
             "total": total,
             "page": page,
             "page_size": page_size,
             "counts": {
-                "total": cnt_total,
-                "online": cnt_online,
-                "offline": cnt_offline,
+                "total": counts.total,
+                "online": counts.online,
+                "offline": counts.offline,
             }
         })));
     }

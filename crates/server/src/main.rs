@@ -1514,6 +1514,57 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     let storage = a.cloud_record.storage_summary(&a.db).await;
     let alarms_pending = alarm::count_pending(&a.db, vis_all, &vis_ch).await;
     let media_nodes = a.media.summary(&a.db).await;
+    let media_node_issues: Vec<Value> = wvp_storage::db::query(
+        "SELECT id,name,status,maintenance,consecutive_failures,fail_threshold,last_error,network_zone \
+         FROM media_nodes WHERE enabled=1 AND (status IN ('offline','degraded') OR maintenance=1) \
+         ORDER BY CASE status WHEN 'offline' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END, id ASC LIMIT 8",
+    )
+    .fetch_all(&a.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| {
+        json!({
+            "id": r.get::<String, _>("id"),
+            "name": r.get::<String, _>("name"),
+            "status": r.get::<String, _>("status"),
+            "maintenance": r.get::<i64, _>("maintenance") != 0,
+            "consecutive_failures": r.get::<i64, _>("consecutive_failures"),
+            "fail_threshold": r.get::<i64, _>("fail_threshold"),
+            "last_error": r.get::<String, _>("last_error"),
+            "network_zone": r.get::<String, _>("network_zone"),
+        })
+    })
+    .collect();
+    let rec_rows = wvp_storage::db::query(
+        "SELECT rp.channel_id,rp.recording,COALESCE(c.name, rp.channel_id) AS ch_name \
+         FROM record_plans rp LEFT JOIN channels c ON c.channel_id=rp.channel_id WHERE rp.enabled=1",
+    )
+    .fetch_all(&a.db)
+    .await
+    .unwrap_or_default();
+    let mut rec_enabled = 0usize;
+    let mut rec_active = 0usize;
+    let mut rec_missing = 0usize;
+    let mut rec_missing_channels = Vec::new();
+    for r in rec_rows {
+        let cid: String = r.get("channel_id");
+        if !(vis_all || vis_ch.contains(&cid)) {
+            continue;
+        }
+        rec_enabled += 1;
+        if r.get::<i64, _>("recording") != 0 {
+            rec_active += 1;
+        } else {
+            rec_missing += 1;
+            if rec_missing_channels.len() < 8 {
+                rec_missing_channels.push(json!({
+                    "channel_id": cid,
+                    "name": r.get::<String, _>("ch_name"),
+                }));
+            }
+        }
+    }
     let ext = count_external_protocols(&a.db, &user, true).await?;
     let all_total = devices.len() + ext.onvif_total + ext.jt808_total + ext.vendor_total;
     let all_online = dev_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
@@ -1557,7 +1608,14 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         "alarms": {
             "pending": alarms_pending,
         },
+        "recording": {
+            "enabled_plans": rec_enabled,
+            "active": rec_active,
+            "missing": rec_missing,
+            "missing_channels": rec_missing_channels,
+        },
         "media_nodes": media_nodes,
+        "media_node_issues": media_node_issues,
         "storage": storage,
         "sip": {
             "running": sip_info.is_some(),

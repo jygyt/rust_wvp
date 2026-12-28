@@ -650,83 +650,47 @@ pub async fn list_terminals(
     axum::extract::Query(pq): axum::extract::Query<Jt808ListQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = wvp_storage::db::query("SELECT * FROM jt808_terminals ORDER BY created DESC, id DESC")
-        .fetch_all(&a.db)
-        .await
-        .map_err(internal)?;
-    let kw = pq.q.trim().to_ascii_lowercase();
-    let st_f = pq.status.trim().to_ascii_lowercase();
-    let mut cnt_total = 0usize;
-    let mut cnt_online = 0usize;
-    let mut cnt_offline = 0usize;
-    let mut out = Vec::new();
-    for r in rows {
-        let gb_device_id: String = r.get("gb_device_id");
-        if !all_ch {
-            let chs: Vec<String> =
-                wvp_storage::db::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
-                    .bind(&gb_device_id)
-                    .fetch_all(&a.db)
-                    .await
-                    .map_err(internal)?;
-            if !chs.iter().any(|c| allowed.contains(c)) {
-                continue;
-            }
-        }
-        let name: String = r.get("name");
-        let phone: String = r.get("phone");
-        let plate_no: String = r.get("plate_no");
-        let status: String = r.get("status");
-        cnt_total += 1;
-        if status == "online" {
-            cnt_online += 1;
-        } else {
-            cnt_offline += 1;
-        }
-        if !kw.is_empty()
-            && !name.to_ascii_lowercase().contains(&kw)
-            && !phone.to_ascii_lowercase().contains(&kw)
-            && !plate_no.to_ascii_lowercase().contains(&kw)
-            && !gb_device_id.to_ascii_lowercase().contains(&kw)
-        {
-            continue;
-        }
-        if !st_f.is_empty() && st_f != "all" && status.to_ascii_lowercase() != st_f {
-            continue;
-        }
-        out.push(json!({
-            "id": r.get::<String, _>("id"),
-            "phone": phone,
-            "name": name,
-            "plate_no": plate_no,
-            "plate_color": r.get::<i64, _>("plate_color"),
-            "protocol_version": r.get::<String, _>("protocol_version"),
-            "channel_count": r.get::<i64, _>("channel_count"),
-            "gb_device_id": gb_device_id,
-            "status": status,
-            "last_seen": r.get::<Option<i64>, _>("last_seen"),
-            "last_lng": r.get::<Option<f64>, _>("last_lng"),
-            "last_lat": r.get::<Option<f64>, _>("last_lat"),
-            "created": r.get::<String, _>("created"),
-        }));
-    }
+    let (rows, total, counts) = crate::listing::jt808_terminals(
+        &a.db,
+        &user,
+        &pq.q,
+        &pq.status,
+        pq.page,
+        pq.page_size,
+    )
+    .await?;
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "phone": r.get::<String, _>("phone"),
+                "name": r.get::<String, _>("name"),
+                "plate_no": r.get::<String, _>("plate_no"),
+                "plate_color": r.get::<i64, _>("plate_color"),
+                "protocol_version": r.get::<String, _>("protocol_version"),
+                "channel_count": r.get::<i64, _>("channel_count"),
+                "gb_device_id": r.get::<String, _>("gb_device_id"),
+                "status": r.get::<String, _>("status"),
+                "last_seen": r.get::<Option<i64>, _>("last_seen"),
+                "last_lng": r.get::<Option<f64>, _>("last_lng"),
+                "last_lat": r.get::<Option<f64>, _>("last_lat"),
+                "created": r.get::<String, _>("created"),
+            })
+        })
+        .collect();
     if pq.page.is_some() || pq.page_size.is_some() {
-        let total = out.len();
         let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
-        let start = (page - 1).saturating_mul(page_size).min(total);
-        let end = (start + page_size).min(total);
-        let slice = out.drain(start..end).collect::<Vec<_>>();
         return Ok(Json(json!({
-            "items": slice,
+            "items": out,
             "total": total,
             "page": page,
             "page_size": page_size,
             "counts": {
-                "total": cnt_total,
-                "online": cnt_online,
-                "offline": cnt_offline,
+                "total": counts.total,
+                "online": counts.online,
+                "offline": counts.offline,
             }
         })));
     }

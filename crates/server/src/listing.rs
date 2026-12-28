@@ -326,3 +326,234 @@ pub(super) async fn count_external_protocols(
     }
     Ok(out)
 }
+
+#[derive(Default)]
+pub(crate) struct ScopedCounts {
+    pub total: usize,
+    pub online: usize,
+    pub offline: usize,
+}
+
+const ONVIF_DEVICES: &str = "FROM onvif_devices d WHERE EXISTS (
+    SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list'
+    JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND
+    (rs.scope='*' OR EXISTS (
+        SELECT 1 FROM onvif_profiles p JOIN channels c ON c.channel_id=p.channel_id
+        WHERE p.onvif_device_id=d.id AND rs.scope IN (c.channel_id, c.device_id, 'device:' || c.device_id))))";
+
+const JT808_TERMINALS: &str = "FROM jt808_terminals d WHERE EXISTS (
+    SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list'
+    JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND
+    (rs.scope IN ('*', d.gb_device_id, 'device:' || d.gb_device_id) OR EXISTS (
+        SELECT 1 FROM channels c WHERE c.device_id=d.gb_device_id AND c.channel_id=rs.scope)))";
+
+const VENDOR_DEVICES: &str = "FROM vendor_devices d JOIN vendor_gateways g ON g.id=d.gateway_id WHERE EXISTS (
+    SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list'
+    JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND
+    (rs.scope='*' OR EXISTS (
+        SELECT 1 FROM vendor_channels p JOIN channels c ON c.channel_id=p.channel_id
+        WHERE p.vendor_device_id=d.id AND rs.scope IN (c.channel_id, c.device_id, 'device:' || c.device_id))))";
+
+async fn count_by_status(db: &DbPool, scope: &str, user: &str) -> Result<ScopedCounts, Code> {
+    let sql = format!("SELECT d.status, COUNT(*) AS n {scope} GROUP BY d.status");
+    let rows = query(&sql)
+        .bind(user)
+        .fetch_all(db)
+        .await
+        .map_err(internal)?;
+    let mut c = ScopedCounts::default();
+    for r in rows {
+        let n = r.get::<i64, _>("n") as usize;
+        c.total += n;
+        if r.get::<String, _>("status") == "online" {
+            c.online += n;
+        } else {
+            c.offline += n;
+        }
+    }
+    Ok(c)
+}
+
+fn page_query(page: Option<usize>, page_size: Option<usize>) -> ListPageQuery {
+    ListPageQuery {
+        page,
+        page_size,
+        ..Default::default()
+    }
+}
+
+pub(crate) async fn onvif_devices(
+    db: &DbPool,
+    user: &str,
+    q: &str,
+    status: &str,
+    zone: &str,
+    page: Option<usize>,
+    page_size: Option<usize>,
+) -> Result<(Vec<DbRow>, usize, ScopedCounts, HashMap<String, Vec<DbRow>>), Code> {
+    let counts = count_by_status(db, ONVIF_DEVICES, user).await?;
+    let mut filter = Filter::new(ONVIF_DEVICES, user);
+    let st = status.trim().to_ascii_lowercase();
+    if !st.is_empty() && st != "all" {
+        if st == "online" {
+            filter.sql.push_str(" AND d.status='online'");
+        } else {
+            filter.sql.push_str(" AND d.status<>'online'");
+        }
+    }
+    let zn = zone.trim().to_ascii_lowercase();
+    if !zn.is_empty() && zn != "all" {
+        filter.and("LOWER(d.network_zone)=?", zn);
+    }
+    filter.search(
+        &[
+            "d.name",
+            "d.xaddr",
+            "d.manufacturer",
+            "d.model",
+            "d.gb_device_id",
+            "d.network_zone",
+        ],
+        q,
+    );
+    let (rows, total) = filter
+        .fetch(
+            db,
+            "d.id,d.name,d.xaddr,d.username,d.manufacturer,d.model,d.firmware,d.serial_number,d.gb_device_id,d.network_zone,d.status,d.last_seen,d.created",
+            "d.created DESC, d.id DESC",
+            &page_query(page, page_size),
+            25,
+        )
+        .await?;
+    let mut profiles_by_dev: HashMap<String, Vec<DbRow>> = HashMap::new();
+    if !rows.is_empty() {
+        let dev_ids: Vec<String> = rows.iter().map(|r| r.get::<String, _>("id")).collect();
+        let ids_json = serde_json::to_string(&dev_ids).map_err(internal)?;
+        let in_clause = if db.is_postgres() {
+            "p.onvif_device_id IN (SELECT json_array_elements_text(CAST(? AS json)))"
+        } else {
+            "p.onvif_device_id IN (SELECT value FROM json_each(?))"
+        };
+        let prof_sql = format!(
+            "SELECT p.id,p.onvif_device_id,p.channel_id,p.profile_token,p.video_source_token,p.name,p.rtsp_uri,p.stream_id,p.width,p.height,p.encoding \
+             FROM onvif_profiles p JOIN channels c ON c.channel_id=p.channel_id \
+             WHERE {in_clause} AND EXISTS ( \
+               SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' \
+               JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? \
+               AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id) \
+             ) ORDER BY p.id ASC"
+        );
+        let prof_rows = query(&prof_sql)
+            .bind(&ids_json)
+            .bind(user)
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+        for pr in prof_rows {
+            let did: String = pr.get("onvif_device_id");
+            profiles_by_dev.entry(did).or_default().push(pr);
+        }
+    }
+    Ok((rows, total, counts, profiles_by_dev))
+}
+
+pub(crate) async fn jt808_terminals(
+    db: &DbPool,
+    user: &str,
+    q: &str,
+    status: &str,
+    page: Option<usize>,
+    page_size: Option<usize>,
+) -> Result<(Vec<DbRow>, usize, ScopedCounts), Code> {
+    let counts = count_by_status(db, JT808_TERMINALS, user).await?;
+    let mut filter = Filter::new(JT808_TERMINALS, user);
+    let st = status.trim().to_ascii_lowercase();
+    if !st.is_empty() && st != "all" {
+        if st == "online" {
+            filter.sql.push_str(" AND d.status='online'");
+        } else {
+            filter.sql.push_str(" AND d.status<>'online'");
+        }
+    }
+    filter.search(&["d.name", "d.phone", "d.plate_no", "d.gb_device_id"], q);
+    let (rows, total) = filter
+        .fetch(
+            db,
+            "d.id,d.phone,d.name,d.plate_no,d.plate_color,d.protocol_version,d.channel_count,d.gb_device_id,d.status,d.last_seen,d.last_lng,d.last_lat,d.created",
+            "d.created DESC, d.id DESC",
+            &page_query(page, page_size),
+            25,
+        )
+        .await?;
+    Ok((rows, total, counts))
+}
+
+pub(crate) async fn vendor_devices(
+    db: &DbPool,
+    user: &str,
+    q: &str,
+    status: &str,
+    page: Option<usize>,
+    page_size: Option<usize>,
+) -> Result<(Vec<DbRow>, usize, ScopedCounts, HashMap<String, Vec<DbRow>>), Code> {
+    let counts = count_by_status(db, VENDOR_DEVICES, user).await?;
+    let mut filter = Filter::new(VENDOR_DEVICES, user);
+    let st = status.trim().to_ascii_lowercase();
+    if !st.is_empty() && st != "all" {
+        if st == "online" {
+            filter.sql.push_str(" AND d.status='online'");
+        } else {
+            filter.sql.push_str(" AND d.status<>'online'");
+        }
+    }
+    filter.search(
+        &[
+            "d.name",
+            "d.device_code",
+            "g.name",
+            "g.vendor",
+            "d.model",
+            "d.gb_device_id",
+        ],
+        q,
+    );
+    let (rows, total) = filter
+        .fetch(
+            db,
+            "d.id,d.gateway_id,g.name AS gateway_name,g.vendor,d.device_code,d.name,d.model,d.gb_device_id,d.status,d.last_seen",
+            "d.id DESC",
+            &page_query(page, page_size),
+            25,
+        )
+        .await?;
+    let mut channels_by_dev: HashMap<String, Vec<DbRow>> = HashMap::new();
+    if !rows.is_empty() {
+        let dev_ids: Vec<String> = rows.iter().map(|r| r.get::<String, _>("id")).collect();
+        let ids_json = serde_json::to_string(&dev_ids).map_err(internal)?;
+        let in_clause = if db.is_postgres() {
+            "p.vendor_device_id IN (SELECT json_array_elements_text(CAST(? AS json)))"
+        } else {
+            "p.vendor_device_id IN (SELECT value FROM json_each(?))"
+        };
+        let ch_sql = format!(
+            "SELECT p.id,p.vendor_device_id,p.channel_id,p.channel_no,p.name,p.stream_id,p.online \
+             FROM vendor_channels p JOIN channels c ON c.channel_id=p.channel_id \
+             WHERE {in_clause} AND EXISTS ( \
+               SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' \
+               JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? \
+               AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id) \
+             ) ORDER BY p.channel_no ASC"
+        );
+        let ch_rows = query(&ch_sql)
+            .bind(&ids_json)
+            .bind(user)
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+        for cr in ch_rows {
+            let vid: String = cr.get("vendor_device_id");
+            channels_by_dev.entry(vid).or_default().push(cr);
+        }
+    }
+    Ok((rows, total, counts, channels_by_dev))
+}

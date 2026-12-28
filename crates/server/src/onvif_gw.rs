@@ -368,124 +368,68 @@ pub async fn list_devices(
     axum::extract::Query(pq): axum::extract::Query<OnvifListQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT id,name,xaddr,username,manufacturer,model,firmware,serial_number,gb_device_id,network_zone,status,last_seen,created FROM onvif_devices ORDER BY created DESC, id DESC",
+    let (rows, total, counts, mut profiles_by_dev) = crate::listing::onvif_devices(
+        &a.db,
+        &user,
+        &pq.q,
+        &pq.status,
+        &pq.network_zone,
+        pq.page,
+        pq.page_size,
     )
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
-    // Batch-load all profiles in a single query to avoid N+1 per-device round-trips.
-    let all_prof_rows = wvp_storage::db::query(
-        "SELECT id,onvif_device_id,channel_id,profile_token,video_source_token,name,rtsp_uri,stream_id,width,height,encoding FROM onvif_profiles ORDER BY id ASC",
-    )
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
-    let mut profiles_by_dev: std::collections::HashMap<String, Vec<Value>> =
-        std::collections::HashMap::new();
-    for pr in all_prof_rows {
-        let ch_id: String = pr.get("channel_id");
-        if !(all_ch || allowed.contains(&ch_id)) {
-            continue;
-        }
-        let dev_id: String = pr.get("onvif_device_id");
-        let rtsp_raw: String = pr.get("rtsp_uri");
-        profiles_by_dev.entry(dev_id).or_default().push(json!({
-            "id": pr.get::<String, _>("id"),
-            "channel_id": ch_id,
-            "profile_token": pr.get::<String, _>("profile_token"),
-            "video_source_token": pr.get::<String, _>("video_source_token"),
-            "name": pr.get::<String, _>("name"),
-            "rtsp_uri": stream::redact_url(&rtsp_raw),
-            "stream_id": pr.get::<String, _>("stream_id"),
-            "width": pr.get::<i64, _>("width"),
-            "height": pr.get::<i64, _>("height"),
-            "encoding": pr.get::<String, _>("encoding"),
-        }));
-    }
-    let kw = pq.q.trim().to_ascii_lowercase();
-    let st_f = pq.status.trim().to_ascii_lowercase();
-    let zone_f = pq.network_zone.trim().to_ascii_lowercase();
-    let mut cnt_total = 0usize;
-    let mut cnt_online = 0usize;
-    let mut cnt_offline = 0usize;
-    let mut out = Vec::new();
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let id: String = r.get("id");
-        let profiles = profiles_by_dev.remove(&id).unwrap_or_default();
-        if !all_ch && profiles.is_empty() {
-            continue;
-        }
-        let name: String = r.get("name");
-        let xaddr: String = r.get("xaddr");
-        let manufacturer: String = r.get("manufacturer");
-        let model: String = r.get("model");
-        let gb_device_id: String = r.get("gb_device_id");
-        let network_zone: String = r.get("network_zone");
-        let status: String = r.get("status");
-        cnt_total += 1;
-        if status == "online" {
-            cnt_online += 1;
-        } else {
-            cnt_offline += 1;
-        }
-        if !kw.is_empty()
-            && !name.to_ascii_lowercase().contains(&kw)
-            && !xaddr.to_ascii_lowercase().contains(&kw)
-            && !manufacturer.to_ascii_lowercase().contains(&kw)
-            && !model.to_ascii_lowercase().contains(&kw)
-            && !gb_device_id.to_ascii_lowercase().contains(&kw)
-            && !network_zone.to_ascii_lowercase().contains(&kw)
-        {
-            continue;
-        }
-        if !st_f.is_empty() && st_f != "all" {
-            let ok = if st_f == "online" {
-                status == "online"
-            } else {
-                status != "online"
-            };
-            if !ok {
-                continue;
-            }
-        }
-        if !zone_f.is_empty() && zone_f != "all" && network_zone.to_ascii_lowercase() != zone_f {
-            continue;
-        }
+        let profiles: Vec<Value> = profiles_by_dev
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pr| {
+                let rtsp_raw: String = pr.get("rtsp_uri");
+                json!({
+                    "id": pr.get::<String, _>("id"),
+                    "channel_id": pr.get::<String, _>("channel_id"),
+                    "profile_token": pr.get::<String, _>("profile_token"),
+                    "video_source_token": pr.get::<String, _>("video_source_token"),
+                    "name": pr.get::<String, _>("name"),
+                    "rtsp_uri": stream::redact_url(&rtsp_raw),
+                    "stream_id": pr.get::<String, _>("stream_id"),
+                    "width": pr.get::<i64, _>("width"),
+                    "height": pr.get::<i64, _>("height"),
+                    "encoding": pr.get::<String, _>("encoding"),
+                })
+            })
+            .collect();
         out.push(json!({
             "id": id,
-            "name": name,
-            "xaddr": xaddr,
+            "name": r.get::<String, _>("name"),
+            "xaddr": r.get::<String, _>("xaddr"),
             "username": r.get::<String, _>("username"),
-            "manufacturer": manufacturer,
-            "model": model,
+            "manufacturer": r.get::<String, _>("manufacturer"),
+            "model": r.get::<String, _>("model"),
             "firmware": r.get::<String, _>("firmware"),
             "serial_number": r.get::<String, _>("serial_number"),
-            "gb_device_id": gb_device_id,
-            "network_zone": network_zone,
-            "status": status,
+            "gb_device_id": r.get::<String, _>("gb_device_id"),
+            "network_zone": r.get::<String, _>("network_zone"),
+            "status": r.get::<String, _>("status"),
             "last_seen": r.get::<Option<i64>, _>("last_seen"),
             "created": r.get::<String, _>("created"),
             "profiles": profiles,
         }));
     }
     if pq.page.is_some() || pq.page_size.is_some() {
-        let total = out.len();
         let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
-        let start = (page - 1).saturating_mul(page_size).min(total);
-        let end = (start + page_size).min(total);
-        let slice = out.drain(start..end).collect::<Vec<_>>();
         return Ok(Json(json!({
-            "items": slice,
+            "items": out,
             "total": total,
             "page": page,
             "page_size": page_size,
             "counts": {
-                "total": cnt_total,
-                "online": cnt_online,
-                "offline": cnt_offline,
+                "total": counts.total,
+                "online": counts.online,
+                "offline": counts.offline,
             }
         })));
     }

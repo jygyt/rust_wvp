@@ -119,6 +119,7 @@ export function Player({
   const [protocol, label] = useState("");
   const [codec, setCodec] = useState<VideoCodec>("");
   const [resLabel, setResLabel] = useState("");
+  const [bitrateLabel, setBitrateLabel] = useState("");
   const [canTranscode, setCanTranscode] = useState(false);
   const [hlsFallbackNotice, setHlsFallbackNotice] = useState(false);
   const [hevcFallbackNotice, setHevcFallbackNotice] = useState(false);
@@ -140,7 +141,10 @@ export function Player({
       lease = "",
       timer = 0,
       firstFrame = 0,
-      reconnectTimer = 0;
+      reconnectTimer = 0,
+      statsTimer = 0;
+    let lastRtcBytes = 0;
+    let lastRtcTs = 0;
     let hlsAttached = false;
     let stage = "request";
     let frame: number | undefined;
@@ -155,6 +159,7 @@ export function Player({
     setHevcFallbackNotice(false);
     setCodec("");
     setResLabel("");
+    setBitrateLabel("");
     setCanTranscode(false);
 
     function closeRtc() {
@@ -189,6 +194,7 @@ export function Player({
       window.clearTimeout(timer);
       window.clearTimeout(firstFrame);
       window.clearTimeout(reconnectTimer);
+      window.clearInterval(statsTimer);
       report("");
       release();
       closeRtc();
@@ -243,6 +249,39 @@ export function Player({
         window.clearTimeout(firstFrame);
         report(lease);
         set("");
+        if (peer && !statsTimer) {
+          statsTimer = window.setInterval(async () => {
+            if (!active || !peer) return;
+            try {
+              const rep = await peer.getStats();
+              rep.forEach((s) => {
+                if (
+                  s.type === "inbound-rtp" &&
+                  (s as { kind?: string }).kind === "video"
+                ) {
+                  const bytes = (s as { bytesReceived?: number }).bytesReceived ?? 0;
+                  const ts = s.timestamp || performance.now();
+                  if (lastRtcTs > 0 && ts > lastRtcTs && bytes >= lastRtcBytes) {
+                    const kbps = Math.round(
+                      ((bytes - lastRtcBytes) * 8) / (ts - lastRtcTs),
+                    );
+                    if (kbps > 0) {
+                      setBitrateLabel(
+                        kbps >= 1000
+                          ? `${(kbps / 1000).toFixed(1)} Mbps`
+                          : `${kbps} kbps`,
+                      );
+                    }
+                  }
+                  lastRtcBytes = bytes;
+                  lastRtcTs = ts;
+                }
+              });
+            } catch {
+              // ignore stats errors on teardown
+            }
+          }, 2000);
+        }
       }
     };
     const mediaError = () => {
@@ -306,6 +345,16 @@ export function Player({
           if (info?.width && info?.height) {
             setResLabel(`${info.width}×${info.height}`);
           }
+        },
+      );
+      player.on(
+        mpeg.Events.STATISTICS_INFO,
+        (info: { speed?: number }) => {
+          if (!active || typeof info?.speed !== "number" || info.speed <= 0) return;
+          const kbps = Math.round(info.speed * 8);
+          setBitrateLabel(
+            kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps} kbps`,
+          );
         },
       );
       player.on(mpeg.Events.ERROR, () => {
@@ -495,6 +544,7 @@ export function Player({
     protocol,
     codec === "H265" ? "H.265" : codec === "H264" ? "H.264" : "",
     resLabel,
+    bitrateLabel,
     profile === "sub" ? "子流" : "主流",
   ].filter(Boolean);
 
@@ -577,6 +627,24 @@ export function Live({
   const serial = useRef(0);
   const patrolOffset = useRef(0);
   const wallRef = useRef<HTMLDivElement>(null);
+  const dragFromRef = useRef<number | null>(null);
+  const [dragOverTile, setDragOverTile] = useState<number | null>(null);
+
+  function swapTiles(from: number, to: number) {
+    if (from === to || from < 0 || to < 0 || from >= size || to >= size) return;
+    update((old) => {
+      const next = { ...old };
+      const a = old[from];
+      const b = old[to];
+      if (a) next[to] = a;
+      else delete next[to];
+      if (b) next[from] = b;
+      else delete next[from];
+      return next;
+    });
+    setSoundTile((cur) => (cur === from ? to : cur === to ? from : cur));
+    select(to);
+  }
   const zoomedFromRef = useRef<{
     size: number;
     views: Record<number, View>;
@@ -1092,6 +1160,38 @@ export function Live({
                 tabIndex={0}
                 aria-label={"画面 " + (i + 1)}
                 data-active={focus === i}
+                draggable={size > 1 && Boolean(v)}
+                style={
+                  dragOverTile === i
+                    ? { outline: "2px dashed var(--primary)", outlineOffset: -2 }
+                    : undefined
+                }
+                onDragStart={(e) => {
+                  if (size <= 1 || !v) return;
+                  dragFromRef.current = i;
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", String(i));
+                }}
+                onDragOver={(e) => {
+                  if (dragFromRef.current === null || dragFromRef.current === i) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragOverTile !== i) setDragOverTile(i);
+                }}
+                onDragLeave={() => {
+                  if (dragOverTile === i) setDragOverTile(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const from = dragFromRef.current;
+                  dragFromRef.current = null;
+                  setDragOverTile(null);
+                  if (from !== null) swapTiles(from, i);
+                }}
+                onDragEnd={() => {
+                  dragFromRef.current = null;
+                  setDragOverTile(null);
+                }}
                 onClick={() => select(i)}
                 onDoubleClick={() => toggleTileZoom(i)}
                 onKeyDown={(e) => {

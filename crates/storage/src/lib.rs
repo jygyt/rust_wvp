@@ -105,6 +105,19 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
     ] {
         ensure_column(db, table, col, def).await?;
     }
+    for idx in [
+        "CREATE INDEX IF NOT EXISTS idx_onvif_devices_status_zone ON onvif_devices(status, network_zone, created DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_onvif_profiles_device ON onvif_profiles(onvif_device_id)",
+        "CREATE INDEX IF NOT EXISTS idx_jt808_terminals_status ON jt808_terminals(status, created DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_vendor_devices_status ON vendor_devices(status, gateway_id)",
+        "CREATE INDEX IF NOT EXISTS idx_vendor_channels_device ON vendor_channels(vendor_device_id)",
+        "CREATE INDEX IF NOT EXISTS idx_stream_proxies_node_zone ON stream_proxies(zlm_node, network_zone, status)",
+        "CREATE INDEX IF NOT EXISTS idx_push_streams_node_zone ON push_streams(zlm_node, network_zone, online)",
+        "CREATE INDEX IF NOT EXISTS idx_media_nodes_status_zone ON media_nodes(enabled, maintenance, status, network_zone)",
+        "CREATE INDEX IF NOT EXISTS idx_record_plans_enabled_rec ON record_plans(enabled, recording)",
+    ] {
+        sqlx::query(idx).execute(db).await?;
+    }
     Ok(())
 }
 

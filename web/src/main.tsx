@@ -1642,7 +1642,10 @@ function Devices({
                   const target =
                     rows?.find((d) => d.status === "online") ?? rows?.[0];
                   if (target) setTestId(target.id);
-                  else view("devices");
+                  else if (channels.length > 0) {
+                    choose(channels[0]);
+                    view("live");
+                  } else view("devices");
                 }}
                 onOpenAudit={() => view("audit")}
                 onOpenLive={() => {
@@ -1652,6 +1655,8 @@ function Devices({
                 onAddDevice={openAddDevice}
                 onOpenSip={() => setSipSignal((n) => n + 1)}
                 onOpenMedia={() => view("media")}
+                onOpenAlarms={() => view("alarms")}
+                onOpenRecords={() => view("records")}
               />
             ) : tab === "audit" && canUsers ? (
               <AuditLogs />
@@ -1914,28 +1919,60 @@ function Devices({
                       </Button>
                     </div>
 
-                    {canAdd && selectedIds.size > 0 && (
+                    {canAdd && selectedIds.size > 0 && (() => {
+                      const visibleIds = new Set((results ?? []).map((d) => d.id));
+                      let visibleCount = 0;
+                      for (const id of selectedIds) {
+                        if (visibleIds.has(id)) visibleCount++;
+                      }
+                      const hiddenCount = selectedIds.size - visibleCount;
+                      return (
                       <div className="batch-bar">
                         <strong className="font-medium text-foreground">
                           已选 {selectedIds.size} 台设备
                         </strong>
-                        <Select
-                          className="policy text-xs"
-                          aria-label="批量目标网域"
-                          value={batchZone}
-                          onChange={(e) => setBatchZone(e.target.value)}
-                        >
+                        {hiddenCount > 0 && (
+                          <span className="text-xs text-[var(--warning)]">
+                            含当前页/筛选外 {hiddenCount} 台（批量操作将覆盖全部 {selectedIds.size} 台）
+                          </span>
+                        )}
+                        {hiddenCount > 0 && visibleCount > 0 && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              setSelectedIds(
+                                new Set(
+                                  Array.from(selectedIds).filter((id) =>
+                                    visibleIds.has(id),
+                                  ),
+                                ),
+                              )
+                            }
+                          >
+                            仅保留本页 ({visibleCount})
+                          </Button>
+                        )}
+                        <datalist id="wvp-batch-zones">
                           <option value="lan">内网 (lan)</option>
                           <option value="wan">公网 (wan)</option>
                           <option value="vpn">专网 (vpn)</option>
                           <option value="gatekeeper">网闸 (gatekeeper)</option>
-                        </Select>
+                        </datalist>
+                        <Input
+                          list="wvp-batch-zones"
+                          className="mono w-32 h-8 text-xs"
+                          aria-label="批量目标网域"
+                          value={batchZone}
+                          placeholder="lan / zone-a"
+                          onChange={(e) => setBatchZone(e.target.value)}
+                        />
                         <Button
                           size="sm"
                           variant="outline"
                           disabled={batchBusy}
                           onClick={() =>
-                            void runBatchConfig({ network_zone: batchZone })
+                            void runBatchConfig({ network_zone: batchZone.trim().toLowerCase() })
                           }
                         >
                           应用网域
@@ -2021,10 +2058,11 @@ function Devices({
                           variant="ghost"
                           onClick={() => setSelectedIds(new Set())}
                         >
-                          取消选择
+                          清空全部选择
                         </Button>
                       </div>
-                    )}
+                      );
+                    })()}
 
                     {error && (
                       <div className="px-4 pt-3">
@@ -2060,13 +2098,16 @@ function Devices({
                                       )
                                     }
                                     onChange={(e) => {
-                                      if (e.target.checked && results) {
-                                        setSelectedIds(
-                                          new Set(results.map((d) => d.id)),
-                                        );
-                                      } else {
-                                        setSelectedIds(new Set());
-                                      }
+                                      if (!results) return;
+                                      setSelectedIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (e.target.checked) {
+                                          for (const d of results) next.add(d.id);
+                                        } else {
+                                          for (const d of results) next.delete(d.id);
+                                        }
+                                        return next;
+                                      });
                                     }}
                                   />
                                 </th>

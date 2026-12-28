@@ -76,7 +76,27 @@ type OverviewData = {
     total: number;
     online: number;
     degraded: number;
+    maintenance?: number;
     offline: number;
+  };
+  media_node_issues?: Array<{
+    id: string;
+    name: string;
+    status: string;
+    maintenance: boolean;
+    consecutive_failures: number;
+    fail_threshold: number;
+    last_error: string;
+    network_zone: string;
+  }>;
+  alarms?: {
+    pending: number;
+  };
+  recording?: {
+    enabled_plans: number;
+    active: number;
+    missing: number;
+    missing_channels: Array<{ channel_id: string; name: string }>;
   };
   sip: {
     running: boolean;
@@ -112,6 +132,8 @@ export function Overview({
   onAddDevice,
   onOpenSip,
   onOpenMedia,
+  onOpenAlarms,
+  onOpenRecords,
 }: {
   canUsers: boolean;
   canPlay: boolean;
@@ -129,6 +151,8 @@ export function Overview({
   onAddDevice: () => void;
   onOpenSip: () => void;
   onOpenMedia: () => void;
+  onOpenAlarms?: () => void;
+  onOpenRecords?: () => void;
 }) {
   const [data, setData] = useState<OverviewData>();
   const [error, setError] = useState("");
@@ -199,13 +223,59 @@ export function Overview({
         </Banner>
       )}
 
+      {(data?.recording?.missing ?? 0) > 0 && (
+        <Banner variant="warning" className="mb-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              计划录像缺口告警：{data?.recording?.missing} 路已启用录像计划当前未在录制（
+              {(data?.recording?.missing_channels ?? [])
+                .slice(0, 3)
+                .map((c) => c.name)
+                .join("、")}
+              {(data?.recording?.missing ?? 0) > 3 ? " 等" : ""}）。
+            </span>
+            {onOpenRecords && (
+              <Button size="sm" variant="outline" onClick={onOpenRecords}>
+                查看录像计划
+              </Button>
+            )}
+          </div>
+        </Banner>
+      )}
+
+      {(data?.media_node_issues?.length ?? 0) > 0 && (
+        <Banner variant="error" className="mb-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              媒体节点状态异常（{data?.media_node_issues?.length} 台）：
+              {data?.media_node_issues
+                ?.slice(0, 3)
+                .map(
+                  (n) =>
+                    `${n.name}（${n.maintenance ? "维护中" : n.status === "offline" ? "离线" : "降级"}）`,
+                )
+                .join("、")}
+            </span>
+            <Button size="sm" variant="outline" onClick={onOpenMedia}>
+              查看媒体节点
+            </Button>
+          </div>
+        </Banner>
+      )}
+
       {(() => {
         if (!data) return null;
         const allDevTotal = dev ? (dev.all_total ?? dev.total) : 0;
         const allDevOnline = dev ? (dev.all_online ?? dev.online) : 0;
+        const gbTotal = dev?.total ?? 0;
+        const nonGbTotal =
+          (dev?.by_protocol?.onvif ?? 0) +
+          (dev?.by_protocol?.jt808 ?? 0) +
+          (dev?.by_protocol?.vendor ?? 0);
+        const pureExternal = gbTotal === 0 && nonGbTotal > 0;
         const step1 = (data.media_nodes?.online ?? 0) > 0;
         const step2 = allDevTotal > 0;
-        const step3 = data.sip.running;
+        const step3 = data.sip.running || pureExternal;
         const step4 = allDevOnline > 0 && (ch?.total ?? 0) > 0;
         const step5 = firstFrameConfirmed;
         const doneCount = [step1, step2, step3, step4, step5].filter(Boolean).length;
@@ -215,7 +285,9 @@ export function Overview({
             <div className="ov-head">
               <div>
                 <h2>快速接入引导（5 步闭环跟踪至首帧出图）</h2>
-                <small>依次完成媒体节点、设备接入、SIP 监听、目录同步与首帧视频诊断</small>
+                <small>
+                  依次完成媒体节点、设备接入、{pureExternal ? "接入协议就绪" : "SIP 监听"}、通道同步与首帧视频验收
+                </small>
               </div>
               <span className="mono text-xs text-muted-foreground">
                 已完成 {doneCount} / 5
@@ -245,10 +317,14 @@ export function Overview({
                 },
                 {
                   done: step3,
-                  title: "3. 配置 SIP 监听与接入密码",
-                  desc: step3
+                  title: pureExternal
+                    ? "3. 协议接入服务就绪（纯 ONVIF / 非国标免 SIP）"
+                    : "3. 配置 SIP 监听与接入密码",
+                  desc: data.sip.running
                     ? `SIP 正在监听 ${data.sip.listen ?? "5060"}`
-                    : "在 SIP 设置中填写监听地址和全局默认/单设备密码",
+                    : pureExternal
+                      ? "当前为 ONVIF / 非国标接入部署，无需启用国标 SIP 监听（后续接入国标时可随时开启）"
+                      : "国标接入需在 SIP 设置中填写监听地址和密码；纯 ONVIF 接入可跳过此步直接发现摄像机",
                   actionLabel: "打开 SIP 设置",
                   onAction: onOpenSip,
                   showAction: canSip,
@@ -553,6 +629,61 @@ export function Overview({
             </strong>
             <span className="ov-sub">
               含免登录有效分享 {data?.shares.active ?? "—"} 条
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="ov-metric"
+            onClick={onOpenMedia}
+          >
+            <span className="ov-label">媒体节点</span>
+            <strong className="num">
+              {data?.media_nodes
+                ? `${data.media_nodes.online} / ${data.media_nodes.total}`
+                : "—"}
+              <small>台</small>
+            </strong>
+            <span className="ov-sub">
+              降级 {data?.media_nodes?.degraded ?? 0} · 维护{" "}
+              {data?.media_nodes?.maintenance ?? 0} · 离线{" "}
+              {data?.media_nodes?.offline ?? 0}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="ov-metric"
+            disabled={!onOpenRecords}
+            onClick={() => onOpenRecords?.()}
+          >
+            <span className="ov-label">计划录像</span>
+            <strong className="num">
+              {data?.recording
+                ? `${data.recording.active} / ${data.recording.enabled_plans}`
+                : "—"}
+              <small>路</small>
+            </strong>
+            <span className="ov-sub">
+              {data?.recording?.missing
+                ? `缺口 ${data.recording.missing} 路未录制`
+                : "计划录制正常"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="ov-metric"
+            disabled={!onOpenAlarms}
+            onClick={() => onOpenAlarms?.()}
+          >
+            <span className="ov-label">待处理告警</span>
+            <strong className="num">
+              {data?.alarms ? data.alarms.pending : "—"}
+              <small>条</small>
+            </strong>
+            <span className="ov-sub">
+              {data?.alarms?.pending ? "点击进入告警中心处置" : "当前无未处置告警"}
             </span>
           </button>
 
