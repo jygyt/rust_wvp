@@ -150,6 +150,13 @@ sequenceDiagram
 - **大列表、全站统一分页与增量对账**：设备（GB/T 28181 / ONVIF / JT/T 808 / 厂商 SDK）、通道目录、推拉流、国标级联、告警中心、审计日志、云端录像、下载任务、用户账户等全站数据接口统一采用向后兼容的服务端分页（传 `page`/`page_size` 时返回 `{ items, total, page, page_size, counts? }`），前端复用统一 `<PaginationBar>` 组件、固定右侧操作列、无依赖虚拟滚动窗口（`useVirtualSlice`）与 `/api/v1/events` 单调序号 `seq` SSE 增量更新；SSE 断线重连后自动调用 `GET /api/v1/sync/state` 比对摘要并按需全量校准；运行概览、侧栏与监控/回放通道栏严格统一四协议设备在线计数与父设备联动通道在线口径。
 - **统一交互与可访问性**：全局命令面板（`Ctrl+K` / `⌘K`）、键盘行导航（`J`/`K`/`Enter`/`Esc`）、原生 Top-Layer `<Select>` 与统一 `ConfirmDialogHost`（零 `window.confirm()`）、页面不可见时自动暂停后台轮询（`useVisibleInterval`）。
 
+### 6.1 国标设备与通道目录
+
+- `GET /api/v1/devices` 与 `GET /api/v1/channels` 不传分页参数时保留数组响应。传入 `page` 或 `page_size` 后，每页最多 200 条。SQLite 和 PostgreSQL 在同一事务快照内按相同权限和筛选条件计算总数并取当前页。超出末页时返回空数组和实际总数，界面据此回到最后一页。
+- 国标设备状态来自 SIP 内存。分页查询只为统计读取可见设备的编号，在内存中匹配状态，随后由数据库筛选和分页读取详情。`counts` 反映账号可见范围，`total` 反映筛选结果。
+- 目录页用 `GET /api/v1/channels/tree?mode=device&summary=true` 查询分支和计数。另支持 `civil` 和 `group` 两种模式。移除 `summary=true` 可取得完整树。设备或业务分组的子目录通过 `parent` 搭配 `device_id` 或 `business_group` 查询，行政区划使用 `civil_code` 前缀。
+- 设备页每 20 秒按当前条件刷新。页面恢复可见时立即刷新。SSE 通知在 400 毫秒窗口内合并，避免逐条重载目录。打开实时监控、批量授权和全局搜索等需要完整候选项的功能时，仍会加载相应的完整列表。
+
 ---
 
 ## 7. 容量规划与多实例扩展基线

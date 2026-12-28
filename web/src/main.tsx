@@ -3,6 +3,7 @@ import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./style.css";
 import { lazy, Suspense, useEffect, useState, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { useVisibleInterval } from "./lib/use-interval";
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
 import { ShareDialog } from "./shares";
@@ -117,6 +118,7 @@ import {
   Activity,
   Trash2,
   ListChecks,
+  RefreshCw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -499,6 +501,7 @@ function Devices({
     ),
     [cmdkOpen, setCmdkOpen] = useState(false),
     [helpOpen, setHelpOpen] = useState(false),
+    [sipOpen, setSipOpen] = useState(false),
     [sipSignal, setSipSignal] = useState(0),
     [sessionsSignal, setSessionsSignal] = useState(0),
     [liveAlarm, setLiveAlarm] = useState<{
@@ -524,7 +527,6 @@ function Devices({
     [diagDeviceId, setDiagDeviceId] = useState<string | null>(null),
     needChannels =
       cmdkOpen ||
-      tab === "catalog" ||
       tab === "streams" ||
       tab === "cascade" ||
       (tab === "devices" && deviceProto !== "gb28181") ||
@@ -547,8 +549,12 @@ function Devices({
     ),
     [devPage, setDevPage] = useState(1),
     [devPageSize, setDevPageSize] = useState(50),
-    [devPageItems, setDevPageItems] = useState<Device[] | undefined>(undefined),
-    [devPageTotal, setDevPageTotal] = useState(0),
+    [devicePage, setDevicePage] = useState<{
+      query: string;
+      items: Device[];
+      total: number;
+      updated: string;
+    }>(),
     [devCounts, setDevCounts] = useState<{
       total: number;
       online: number;
@@ -658,6 +664,20 @@ function Devices({
     [q, search] = useState(""),
     [error, fail] = useState(""),
     [issue, warn] = useState("");
+  const showDevicePage = tab === "devices" && deviceProto === "gb28181";
+  const deviceQuery = new URLSearchParams({
+    page: String(showDevicePage ? devPage : 1),
+    page_size: String(showDevicePage ? devPageSize : 1),
+    q: showDevicePage ? q.trim() : "",
+    status: showDevicePage ? statusFilter : "all",
+  }).toString();
+  const currentPage = devicePage?.query === deviceQuery ? devicePage : undefined;
+  const results = currentPage?.items;
+  const detailId = testId || diagDeviceId;
+  const needDevices = cmdkOpen || sipOpen ||
+    ["overview", "security", "access", "records", "live", "alarms", "tasks", "map", "catalog"].includes(tab) ||
+    Boolean(detailId && !results?.some(d => d.id === detailId));
+  const [directoryError, setDirectoryError] = useState("");
   const modal = useRef<HTMLDialogElement>(null),
     input = useRef<HTMLInputElement>(null);
 
@@ -679,23 +699,24 @@ function Devices({
   }, []);
 
   useEffect(() => {
-    localStorage.setItem("wvp.sidebar", sidebarOpen ? "1" : "0");
-  }, [sidebarOpen]);
+    const narrow = matchMedia("(max-width:1024px)");
+    const resize = () => {
+      setSidebarOpen(!narrow.matches && localStorage.getItem("wvp.sidebar") !== "0");
+    };
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
 
-  async function loadDevicePage(
-    page = devPage,
-    pageSize = devPageSize,
-    keyword = q,
-    status = statusFilter,
-  ) {
+  function toggleSidebar() {
+    if (!matchMedia("(max-width:1024px)").matches) {
+      localStorage.setItem("wvp.sidebar", sidebarOpen ? "0" : "1");
+    }
+    setSidebarOpen(!sidebarOpen);
+  }
+
+  async function loadDevicePage() {
     const seq = ++pageReqRef.current;
     try {
-      const qs = new URLSearchParams({
-        page: String(page),
-        page_size: String(pageSize),
-        q: keyword.trim(),
-        status,
-      });
       const res = await api<{
         items: Device[];
         total: number;
@@ -723,10 +744,17 @@ function Devices({
             vendor_online: number;
           };
         };
-      }>("devices?" + qs.toString());
+      }>("devices?" + deviceQuery);
       if (seq !== pageReqRef.current) return;
-      setDevPageItems(res.items);
-      setDevPageTotal(res.total);
+      const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      if (showDevicePage) {
+        const lastPage = Math.max(1, Math.ceil(res.total / devPageSize));
+        if (devPage > lastPage) {
+          setDevPage(lastPage);
+          return;
+        }
+        setDevicePage({ query: deviceQuery, items: res.items, total: res.total, updated: time });
+      }
       if (res.counts) setDevCounts(res.counts);
       if (typeof res.seq === "number") {
         setSyncSeq(res.seq);
@@ -735,7 +763,7 @@ function Devices({
         }
       }
       fail("");
-      stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      stamp(time);
     } catch (e) {
       if (seq === pageReqRef.current) fail((e as Error).message);
     }
@@ -759,20 +787,17 @@ function Devices({
       setSyncSeq(state.seq);
       if (drifted) {
         void load();
-        void loadDevicePage();
         setChannelsRev((n) => n + 1);
       }
     } catch {
       void load();
-      void loadDevicePage();
     }
   }
 
-  const sseRefreshRef = useRef<() => void>(() => {});
-  sseRefreshRef.current = () => {
-    void loadDevicePage();
-    void load();
-  };
+  const pageRefreshRef = useRef(loadDevicePage);
+  pageRefreshRef.current = loadDevicePage;
+  const directoryRefreshRef = useRef(loadDirectory);
+  directoryRefreshRef.current = loadDirectory;
   const sseVerifyRef = useRef<() => void>(() => {});
   sseVerifyRef.current = () => {
     void verifyConsistencyAfterReconnect();
@@ -781,6 +806,24 @@ function Devices({
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/v1/events");
+    let refreshTimer = 0;
+    let refreshDirectory = false;
+    let refreshPage = false;
+    let refreshCatalog = false;
+    // Merge event bursts without resetting the timer on each individual message.
+    function schedule(page: boolean, directory: boolean, catalog = false) {
+      refreshCatalog ||= catalog;
+      refreshDirectory ||= directory;
+      refreshPage ||= page;
+      if (refreshTimer) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = 0;
+        if (refreshDirectory) void directoryRefreshRef.current();
+        if (refreshPage) void pageRefreshRef.current();
+        if (refreshCatalog) setChannelsRev((n) => n + 1);
+        refreshDirectory = refreshPage = refreshCatalog = false;
+      }, 400);
+    }
     es.addEventListener("connected", (ev) => {
       setSseState("live");
       try {
@@ -823,11 +866,11 @@ function Devices({
           lastSyncRef.current.seq = Math.max(lastSyncRef.current.seq, d.seq);
         }
         if (d.action === "add" || d.action === "delete") {
-          sseRefreshRef.current();
+          schedule(true, true);
           return;
         }
-        const patchList = (list: Device[] | undefined) =>
-          list?.map((row) =>
+        const patchList = (list: Device[]) =>
+          list.map((row) =>
             row.id !== d.device_id
               ? row
               : {
@@ -837,8 +880,10 @@ function Devices({
                   sync: d.sync ?? row.sync,
                 },
           );
-        set((prev) => patchList(prev));
-        setDevPageItems((prev) => patchList(prev));
+        set((prev) => prev && patchList(prev));
+        setDevicePage((prev) => prev && { ...prev, items: patchList(prev.items) });
+        // A status change can move an item into or out of the active filter.
+        schedule(true, false);
         stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       } catch {
         /* ignore */
@@ -854,8 +899,7 @@ function Devices({
       } catch {
         /* ignore */
       }
-      setChannelsRev((n) => n + 1);
-      if (needChannels) void load();
+      schedule(false, true, true);
     });
     es.addEventListener("alarm", (ev) => {
       try {
@@ -878,40 +922,61 @@ function Devices({
         /* ignore */
       }
     });
-    return () => es.close();
-  }, [needChannels]);
+    return () => {
+      es.close();
+      window.clearTimeout(refreshTimer);
+    };
+  }, []);
 
   const [updated, stamp] = useState("");
   const request = useRef(0);
 
-  async function load() {
+  async function loadDirectory() {
     const seq = ++request.current;
+    if (!needDevices && !needChannels) {
+      setDirectoryError("");
+      return;
+    }
     try {
       const [data, items] = await Promise.all([
-        api<Device[]>("devices"),
+        needDevices ? api<Device[]>("devices") : Promise.resolve(null),
         needChannels ? api<Channel[]>("channels") : Promise.resolve(null),
       ]);
       if (seq !== request.current) return;
-      set(data);
+      if (data) set(data);
       if (items) setChannels(items);
-      fail("");
-      stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      setDirectoryError("");
     } catch (e) {
-      if (seq === request.current) fail((e as Error).message);
+      if (seq === request.current) setDirectoryError((e as Error).message);
     }
   }
 
-  useEffect(() => {
-    setDevPage(1);
-  }, [q, statusFilter]);
+  async function load() {
+    // An operation may finish after the operator has changed tabs or filters.
+    await Promise.all([pageRefreshRef.current(), directoryRefreshRef.current()]);
+  }
 
   useEffect(() => {
-    void loadDevicePage(devPage, devPageSize, q, statusFilter);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [devPage, devPageSize, q, statusFilter]);
+    void loadDirectory();
+    return () => { ++request.current; };
+  }, [needDevices, needChannels]);
 
   useEffect(() => {
-    load();
+    void loadDevicePage();
+    return () => { ++pageReqRef.current; };
+  }, [deviceQuery, showDevicePage]);
+
+  useVisibleInterval(() => void loadDevicePage(), 20000);
+  // Full directories are only used by pickers, the wall and bulk workflows.
+  useVisibleInterval(
+    () => {
+      void loadDirectory();
+      if (tab === "catalog") setChannelsRev((n) => n + 1);
+    },
+    !needChannels && !needDevices ? null : sseState === "live" ? 120000 : 20000,
+  );
+
+  useEffect(() => {
     function key(e: KeyboardEvent) {
       if (
         (e.metaKey || e.ctrlKey) &&
@@ -938,21 +1003,8 @@ function Devices({
       }
     }
     window.addEventListener("keydown", key);
-    function refresh() {
-      if (!document.hidden) {
-        void load();
-        void loadDevicePage();
-      }
-    }
-    const timer = setInterval(refresh, 20000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      ++request.current;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-      window.removeEventListener("keydown", key);
-    };
-  }, [needChannels]);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
 
   const issueCount =
     devCounts?.issues ??
@@ -966,13 +1018,34 @@ function Devices({
   const allDevicesOnline = devCounts?.all_online ?? onlineCount;
   const protoCounts = devCounts?.by_protocol;
 
-  const results = devPageItems;
-  const devTotalPages = Math.max(1, Math.ceil(devPageTotal / devPageSize));
-  const devVirt = useVirtualSlice(results?.length ?? 0, 44, 6);
+  const devVirt = useVirtualSlice(results?.length ?? 0, 45, 6);
 
-  const testDevice = testId && rows?.find(d => d.id === testId);
-  const diagDevice =
-    (diagDeviceId && rows?.find((d) => d.id === diagDeviceId)) || null;
+  useEffect(() => {
+    if (!showDevicePage) return;
+    setSelectedDeviceIdx(0);
+    devVirt.containerRef.current?.scrollTo(0, 0);
+  }, [showDevicePage, devPage, devPageSize, q, statusFilter]);
+
+  useEffect(() => {
+    const list = devVirt.containerRef.current;
+    if (!showDevicePage || !list || !results?.length) return;
+    const active = list.querySelector<HTMLElement>("tr.row-selected");
+    if (!active) {
+      // The selected row can be outside the mounted virtual window.
+      list.scrollTop = selectedDeviceIdx * 45;
+      return;
+    }
+    const row = active.getBoundingClientRect();
+    const bounds = list.getBoundingClientRect();
+    const top = bounds.top + (list.querySelector("thead")?.clientHeight ?? 0);
+    if (row.top < top) list.scrollTop += row.top - top;
+    else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+  }, [selectedDeviceIdx]);
+
+  const findDevice = (id: string) =>
+    (showDevicePage && results?.find(d => d.id === id)) || rows?.find(d => d.id === id);
+  const testDevice = testId && findDevice(testId);
+  const diagDevice = (diagDeviceId && findDevice(diagDeviceId)) || null;
 
   useEffect(() => {
     function nav(e: KeyboardEvent) {
@@ -995,7 +1068,8 @@ function Devices({
           target.isContentEditable)
       )
         return;
-      if (!results?.length) return;
+      if (!results?.length || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (document.querySelector("dialog[open], [role=dialog]")) return;
       if (e.key === "j" || e.key === "J") {
         e.preventDefault();
         setSelectedDeviceIdx((i) => Math.min(results.length - 1, i + 1));
@@ -1003,8 +1077,9 @@ function Devices({
         e.preventDefault();
         setSelectedDeviceIdx((i) => Math.max(0, i - 1));
       } else if (e.key === "Enter" && results[selectedDeviceIdx]) {
-        const d = results[selectedDeviceIdx];
-        setDiagDeviceId(d.id);
+        if (target?.closest("button, a, [role=button]")) return;
+        e.preventDefault();
+        setDiagDeviceId(results[selectedDeviceIdx].id);
       }
     }
     window.addEventListener("keydown", nav);
@@ -1290,7 +1365,7 @@ function Devices({
             aria-label={sidebarOpen ? "收起导航栏" : "展开导航栏"}
             aria-pressed={sidebarOpen}
             title={sidebarOpen ? "收起导航栏" : "展开导航栏"}
-            onClick={() => setSidebarOpen((v) => !v)}
+            onClick={toggleSidebar}
           >
             <PanelLeft size={16} />
           </button>
@@ -1328,6 +1403,7 @@ function Devices({
               <SipSettings
                 devices={rows ?? []}
                 reload={load}
+                onOpenChange={setSipOpen}
                 openSignal={sipSignal}
                 triggerVariant="ghost"
                 triggerSize="sm"
@@ -1424,7 +1500,7 @@ function Devices({
                 .filter((n) => n.group === grp)
                 .map((n) => {
                   const Icon = n.icon;
-                  const showDevBadge = n.id === "devices" && rows !== undefined;
+                  const showDevBadge = n.id === "devices" && devCounts !== null;
                   return (
                     <button
                       key={n.id}
@@ -1520,6 +1596,11 @@ function Devices({
             actions={pageActions}
           />
 
+          {directoryError && (
+            <Banner variant="error" onRetry={() => void loadDirectory()}>
+              {directoryError}，目录未更新。
+            </Banner>
+          )}
           {feedback && (
             <Banner
               variant={feedbackKind}
@@ -1548,6 +1629,7 @@ function Devices({
                 canSip={canSip}
                 onDrillDevices={(filter, proto) => {
                   setDeviceProto(proto ?? "gb28181");
+                  setDevPage(1);
                   setStatusFilter(filter);
                   setSelectedDeviceIdx(0);
                   view("devices");
@@ -1593,11 +1675,6 @@ function Devices({
               />
             ) : tab === "live" && canPlay ? (
               <>
-                {error && (
-                  <Banner variant="error" onRetry={() => void load()}>
-                    {error}，目录未更新。
-                  </Banner>
-                )}
                 <Live
                   devices={rows ?? []}
                   channels={channels}
@@ -1646,14 +1723,8 @@ function Devices({
               />
             ) : tab === "catalog" ? (
               <>
-                {error && (
-                  <Banner variant="error" onRetry={() => void load()}>
-                    {error}，目录未更新。
-                  </Banner>
-                )}
                 <Catalog
                   devices={rows ?? []}
-                  channels={channels}
                   syncRev={channelsRev}
                   sync={sync}
                   canSync={canAdd}
@@ -1742,7 +1813,6 @@ function Devices({
                     }}
                     onChanged={() => {
                       void load();
-                      void loadDevicePage();
                     }}
                   />
                 ) : deviceProto === "onvif" ? (
@@ -1757,7 +1827,6 @@ function Devices({
                     onOpenDiscover={() => setOnvifOpen(true)}
                     onChanged={() => {
                       void load();
-                      void loadDevicePage();
                     }}
                   />
                 ) : deviceProto === "vendor" ? (
@@ -1771,7 +1840,6 @@ function Devices({
                     }}
                     onChanged={() => {
                       void load();
-                      void loadDevicePage();
                     }}
                   />
                 ) : (
@@ -1797,6 +1865,7 @@ function Devices({
                             type="button"
                             aria-pressed={statusFilter === key}
                             onClick={() => {
+                              setDevPage(1);
                               setStatusFilter(key);
                               setSelectedDeviceIdx(0);
                             }}
@@ -1813,6 +1882,7 @@ function Devices({
                           ref={input}
                           value={q}
                           onChange={(e) => {
+                            setDevPage(1);
                             search(e.target.value);
                             setSelectedDeviceIdx(0);
                           }}
@@ -1950,14 +2020,14 @@ function Devices({
                           onRetry={() => void load()}
                           className="mb-0"
                         >
-                          {error}，设备状态未更新。
+                          {error}，设备状态未更新{currentPage ? `，保留 ${currentPage.updated} 的数据` : ""}。
                         </Banner>
                       </div>
                     )}
 
                     {(!error || results) && (
                       <div
-                        className="scroll"
+                        className="scroll device-list"
                         ref={devVirt.containerRef}
                         onScroll={devVirt.onScroll}
                         style={{ maxHeight: "62vh" }}
@@ -1989,8 +2059,8 @@ function Devices({
                                 </th>
                               )}
                               <th>设备名称</th>
-                              <th>国标编号</th>
                               <th>接入状态</th>
+                              <th>国标编号</th>
                               <th>目录同步</th>
                               <th>登记时间</th>
                               <th className="text-right">操作</th>
@@ -2051,9 +2121,24 @@ function Devices({
                                         size={15}
                                         className="text-muted-foreground shrink-0"
                                       />
-                                      <span className="font-medium">
-                                        {d.name}
-                                      </span>
+                                      <div className="device-name">
+                                        <span className="block font-medium truncate" title={d.name}>
+                                          {d.name}
+                                        </span>
+                                        <span className="mono text-xs text-muted-foreground sm:hidden" title={d.id}>
+                                          …{d.id.slice(-6)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <div className="flex items-center gap-1.5">
+                                      <Status status={d.status} />
+                                      {d.transport && (
+                                        <span className="mono text-[11px] text-muted-foreground">
+                                          {d.transport}
+                                        </span>
+                                      )}
                                     </div>
                                   </td>
                                   <td>
@@ -2074,16 +2159,6 @@ function Devices({
                                       )}
                                     </button>
                                   </td>
-                                  <td>
-                                    <div className="flex items-center gap-1.5">
-                                      <Status status={d.status} />
-                                      {d.transport && (
-                                        <span className="mono text-[11px] text-muted-foreground">
-                                          {d.transport}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </td>
                                   <td className="text-xs text-muted-foreground">
                                     {phases[d.sync]}
                                   </td>
@@ -2099,6 +2174,8 @@ function Devices({
                                       <Button
                                         variant="ghost"
                                         size="sm"
+                                        title="同步目录"
+                                        aria-label={`同步目录 ${d.name}`}
                                         disabled={
                                           !canAdd ||
                                           d.status !== "online" ||
@@ -2109,31 +2186,36 @@ function Devices({
                                           void sync(d.id);
                                         }}
                                       >
-                                        同步目录
+                                        <RefreshCw size={14} className="min-[1360px]:hidden" />
+                                        <span className="max-[1360px]:sr-only">同步目录</span>
                                       </Button>
                                       {canPlay && (
                                         <Button
                                           variant="outline"
                                           size="sm"
+                                          title="视频诊断"
                                           aria-label={`视频诊断 ${d.name}`}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             setTestId(d.id);
                                           }}
                                         >
-                                          视频诊断
+                                          <Activity size={14} className="min-[1360px]:hidden" />
+                                          <span className="max-[1360px]:sr-only">视频诊断</span>
                                         </Button>
                                       )}
                                       <Button
                                         variant="outline"
                                         size="sm"
+                                        title="详情与信令"
+                                        aria-label={`详情与信令 ${d.name}`}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           setDiagDeviceId(d.id);
                                         }}
                                       >
                                         <FileText size={13} />
-                                        详情与信令
+                                        <span className="max-[1360px]:sr-only">详情与信令</span>
                                       </Button>
                                       {canAdd && (
                                         <Button
@@ -2208,7 +2290,7 @@ function Devices({
                     )}
 
                     <PaginationBar
-                      total={devPageTotal}
+                      total={currentPage?.total ?? null}
                       unit="台设备"
                       page={devPage}
                       pageSize={devPageSize}
@@ -2219,7 +2301,7 @@ function Devices({
                       }}
                       extra={
                         <>
-                          {devCounts && devCounts.total !== devPageTotal
+                          {devCounts && currentPage && devCounts.total !== currentPage.total
                             ? `（全部 ${devCounts.total} 台）`
                             : ""}
                           <span
@@ -2248,7 +2330,6 @@ function Devices({
                   onEnrolled={() => {
                     setDeviceProto("onvif");
                     void load();
-                    void loadDevicePage();
                   }}
                 />
               )}

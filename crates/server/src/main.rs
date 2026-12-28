@@ -11,6 +11,7 @@ mod events;
 mod gb2022;
 mod hook;
 mod jt808_gw;
+mod listing;
 mod live;
 mod media_pool;
 mod onvif_gw;
@@ -35,6 +36,7 @@ use axum::{
     middleware,
     routing::{get, post},
 };
+use listing::count_external_protocols;
 use sa_token_plugin_axum::{SaTokenState, TokenStyle, TokenValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -271,6 +273,7 @@ async fn logout(
 }
 #[derive(Deserialize, Default)]
 struct ListPageQuery {
+    parent: Option<String>,
     device_id: Option<String>,
     #[serde(default)]
     page: Option<usize>,
@@ -288,200 +291,26 @@ struct ListPageQuery {
     business_group: String,
 }
 
-struct ProtocolCounts {
-    onvif_total: usize,
-    onvif_online: usize,
-    jt808_total: usize,
-    jt808_online: usize,
-    vendor_total: usize,
-    vendor_online: usize,
-    offline_issues: Vec<Value>,
-}
-
-async fn count_external_protocols(db: &DbPool, user: &str) -> Result<ProtocolCounts, Code> {
-    let (all_ch, allowed) = auth::allowed_channels_for_action(db, user, "device:list").await?;
-
-    let mut out = ProtocolCounts {
-        onvif_total: 0,
-        onvif_online: 0,
-        jt808_total: 0,
-        jt808_online: 0,
-        vendor_total: 0,
-        vendor_online: 0,
-        offline_issues: Vec::new(),
-    };
-
-    // ONVIF devices visible to user
-    let onvif_rows: Vec<(String, String, String, String)> =
-        wvp_storage::db::query_as("SELECT id,name,gb_device_id,status FROM onvif_devices")
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
-    for (id, name, gb_id, st) in onvif_rows {
-        let visible = if all_ch {
-            true
-        } else {
-            let chs: Vec<String> = wvp_storage::db::query_scalar(
-                "SELECT channel_id FROM onvif_profiles WHERE onvif_device_id=?",
-            )
-            .bind(&id)
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
-            chs.iter().any(|c| allowed.contains(c))
-        };
-        if visible {
-            out.onvif_total += 1;
-            if st == "online" {
-                out.onvif_online += 1;
-            } else {
-                out.offline_issues.push(json!({
-                    "id": if gb_id.is_empty() { id } else { gb_id },
-                    "name": name,
-                    "status": "offline",
-                    "sync": "idle",
-                    "protocol": "onvif",
-                }));
-            }
-        }
-    }
-
-    // JT/T 808 terminals visible to user
-    let jt_rows: Vec<(String, String, String)> =
-        wvp_storage::db::query_as("SELECT gb_device_id,name,status FROM jt808_terminals")
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
-    for (gb_dev, name, st) in jt_rows {
-        let visible = if all_ch {
-            true
-        } else {
-            let chs: Vec<String> =
-                wvp_storage::db::query_scalar("SELECT channel_id FROM channels WHERE device_id=?")
-                    .bind(&gb_dev)
-                    .fetch_all(db)
-                    .await
-                    .map_err(internal)?;
-            chs.iter().any(|c| allowed.contains(c))
-        };
-        if visible {
-            out.jt808_total += 1;
-            if st == "online" {
-                out.jt808_online += 1;
-            } else {
-                out.offline_issues.push(json!({
-                    "id": gb_dev,
-                    "name": name,
-                    "status": "offline",
-                    "sync": "idle",
-                    "protocol": "jt808",
-                }));
-            }
-        }
-    }
-
-    // Vendor SDK / ISUP devices visible to user
-    let vendor_rows: Vec<(String, String, String, String)> =
-        wvp_storage::db::query_as("SELECT id,name,gb_device_id,status FROM vendor_devices")
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
-    for (vid, name, gb_id, st) in vendor_rows {
-        let visible = if all_ch {
-            true
-        } else {
-            let chs: Vec<String> = wvp_storage::db::query_scalar(
-                "SELECT channel_id FROM vendor_channels WHERE vendor_device_id=?",
-            )
-            .bind(&vid)
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
-            chs.iter().any(|c| allowed.contains(c))
-        };
-        if visible {
-            out.vendor_total += 1;
-            if st == "online" {
-                out.vendor_online += 1;
-            } else {
-                out.offline_issues.push(json!({
-                    "id": if gb_id.is_empty() { vid } else { gb_id },
-                    "name": name,
-                    "status": "offline",
-                    "sync": "idle",
-                    "protocol": "vendor",
-                }));
-            }
-        }
-    }
-
-    Ok(out)
-}
-
 async fn devices(
     State(a): State<App>,
     h: HeaderMap,
     axum::extract::Query(pq): axum::extract::Query<ListPageQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT d.id,d.name,d.created,d.manufacturer,d.model,d.firmware,d.max_channels,d.device_status,d.device_reason,d.rtp_mode,d.strict_ssrc,d.network_zone,d.gb_version,d.gb35114_enabled,d.sgcc_b_enabled,d.info_updated,d.status_updated FROM devices d WHERE d.source_type='gb28181' AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND (rs.scope IN ('*', d.id, 'device:' || d.id) OR EXISTS(SELECT 1 FROM channels c WHERE c.device_id=d.id AND c.channel_id=rs.scope))) ORDER BY d.created DESC, d.id DESC",
-    )
-    .bind(&user)
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
+    let (rows, total, stats) = listing::devices(&a, &user, &pq).await?;
+    let cnt_total = stats.states.len();
+    let cnt_online = stats.online;
+    let cnt_offline = stats.offline;
     let state = a.presence.read().await;
-    let kw = pq.q.trim().to_ascii_lowercase();
-    let zone_f = pq.zone.trim().to_ascii_lowercase();
-    let status_f = pq.status.trim().to_ascii_lowercase();
-    let mut cnt_total = 0usize;
-    let mut cnt_online = 0usize;
-    let mut cnt_offline = 0usize;
-    let mut cnt_pending = 0usize;
-    let mut cnt_unconfigured = 0usize;
-    let mut cnt_issues = 0usize;
-    let mut items: Vec<Value> = rows
+    let items: Vec<Value> = rows
         .into_iter()
-        .filter_map(|r| {
+        .map(|r| {
             let id: String = r.get("id");
-            let name: String = r.get("name");
-            let zone: String = r.get("network_zone");
-            let dev_status = state.status(&id);
-            let dev_sync = state.sync_status(&id);
-            cnt_total += 1;
-            match dev_status {
-                "online" => cnt_online += 1,
-                "offline" => cnt_offline += 1,
-                "pending" => cnt_pending += 1,
-                _ => cnt_unconfigured += 1,
-            }
-            let is_issue = dev_status == "offline" || matches!(dev_sync, "partial" | "failed");
-            if is_issue {
-                cnt_issues += 1;
-            }
-            if !kw.is_empty()
-                && !id.to_ascii_lowercase().contains(&kw)
-                && !name.to_ascii_lowercase().contains(&kw)
-            {
-                return None;
-            }
-            if !zone_f.is_empty() && zone.to_ascii_lowercase() != zone_f {
-                return None;
-            }
-            if !status_f.is_empty() && status_f != "all" {
-                let matched = if status_f == "issues" {
-                    is_issue
-                } else {
-                    dev_status == status_f
-                };
-                if !matched {
-                    return None;
-                }
-            }
-            Some(json!({
+            let (dev_status, dev_sync) = stats.states.get(&id).copied()
+                .unwrap_or_else(|| (state.status(&id), state.sync_status(&id)));
+            json!({
                 "id": id,
-                "name": name,
+                "name": r.get::<String, _>("name"),
                 "created": r.get::<String, _>("created"),
                 "status": dev_status,
                 "transport": state.transport(&id),
@@ -497,31 +326,28 @@ async fn devices(
                 "device_reason": r.get::<String, _>("device_reason"),
                 "rtp_mode": r.get::<String, _>("rtp_mode"),
                 "strict_ssrc": r.get::<Option<i64>, _>("strict_ssrc").map(|v| v != 0),
-                "network_zone": zone,
+                "network_zone": r.get::<String, _>("network_zone"),
                 "gb_version": r.get::<String, _>("gb_version"),
                 "gb35114_enabled": r.get::<i64, _>("gb35114_enabled") != 0,
                 "sgcc_b_enabled": r.get::<i64, _>("sgcc_b_enabled") != 0,
                 "info_updated": r.get::<Option<String>, _>("info_updated"),
                 "status_updated": r.get::<Option<String>, _>("status_updated"),
-            }))
+            })
         })
         .collect();
+    drop(state);
     if pq.page.is_some() || pq.page_size.is_some() {
-        let ext = count_external_protocols(&a.db, &user).await?;
+        let ext = count_external_protocols(&a.db, &user, false).await?;
         let all_total = cnt_total + ext.onvif_total + ext.jt808_total + ext.vendor_total;
         let all_online = cnt_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
         let all_offline = cnt_offline
             + ext.onvif_total.saturating_sub(ext.onvif_online)
             + ext.jt808_total.saturating_sub(ext.jt808_online)
             + ext.vendor_total.saturating_sub(ext.vendor_online);
-        let total = items.len();
         let page_size = pq.page_size.unwrap_or(25).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
-        let start = (page - 1).saturating_mul(page_size).min(total);
-        let end = (start + page_size).min(total);
-        let slice = items.drain(start..end).collect::<Vec<_>>();
         return Ok(Json(json!({
-            "items": slice,
+            "items": items,
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -530,9 +356,9 @@ async fn devices(
                 "total": cnt_total,
                 "online": cnt_online,
                 "offline": cnt_offline,
-                "pending": cnt_pending,
-                "unconfigured": cnt_unconfigured,
-                "issues": cnt_issues,
+                "pending": stats.pending,
+                "unconfigured": stats.unconfigured,
+                "issues": stats.issues,
                 "all_total": all_total,
                 "all_online": all_online,
                 "all_offline": all_offline,
@@ -731,83 +557,31 @@ async fn channels(
     axum::extract::Query(pq): axum::extract::Query<ListPageQuery>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT c.channel_id,c.device_id,COALESCE(d.name,'') AS device_name,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status,c.updated FROM channels c LEFT JOIN devices d ON d.id=c.device_id WHERE (? IS NULL OR c.device_id=?) AND EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
-    )
-    .bind(pq.device_id.as_deref())
-    .bind(pq.device_id.as_deref())
-    .bind(&user)
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
-    let kw = pq.q.trim().to_ascii_lowercase();
-    let status_f = pq.status.trim().to_ascii_uppercase();
-    let civil_f = pq.civil_code.trim();
-    let group_f = pq.business_group.trim();
-    let mut items: Vec<Value> = rows
+    let (rows, total) = listing::channels(&a.db, &user, &pq).await?;
+    let items: Vec<Value> = rows
         .into_iter()
-        .filter_map(|row| {
+        .map(|row| {
             let field = |k: &str| row.get::<String, _>(k);
-            let name = field("name");
-            let dev_name = field("device_name");
-            let code = field("code");
-            let civil = field("civil_code");
-            let bg = field("business_group");
-            let status = field("status");
-            if !civil_f.is_empty() {
-                if civil_f == "unassigned" {
-                    if !civil.is_empty() {
-                        return None;
-                    }
-                } else if !civil.starts_with(civil_f) {
-                    return None;
-                }
-            }
-            if !group_f.is_empty() {
-                if group_f == "unassigned" {
-                    if !bg.is_empty() {
-                        return None;
-                    }
-                } else if bg != group_f {
-                    return None;
-                }
-            }
-            if !status_f.is_empty() && status_f != "ALL" && status.to_ascii_uppercase() != status_f {
-                return None;
-            }
-            if !kw.is_empty()
-                && !name.to_ascii_lowercase().contains(&kw)
-                && !dev_name.to_ascii_lowercase().contains(&kw)
-                && !code.to_ascii_lowercase().contains(&kw)
-                && !civil.to_ascii_lowercase().contains(&kw)
-                && !bg.to_ascii_lowercase().contains(&kw)
-            {
-                return None;
-            }
-            Some(json!({
+            json!({
                 "id": field("channel_id"),
                 "device": field("device_id"),
-                "device_name": dev_name,
-                "code": code,
-                "name": name,
+                "device_name": field("device_name"),
+                "code": field("code"),
+                "name": field("name"),
                 "parent": field("parent"),
-                "civil_code": civil,
-                "business_group": bg,
+                "civil_code": field("civil_code"),
+                "business_group": field("business_group"),
                 "source_type": field("source_type"),
-                "status": status,
+                "status": field("status"),
                 "updated": field("updated")
-            }))
+            })
         })
         .collect();
     if pq.page.is_some() || pq.page_size.is_some() {
-        let total = items.len();
         let page_size = pq.page_size.unwrap_or(50).clamp(1, 200);
         let page = pq.page.unwrap_or(1).max(1);
-        let start = (page - 1).saturating_mul(page_size).min(total);
-        let end = (start + page_size).min(total);
-        let slice = items.drain(start..end).collect::<Vec<_>>();
         return Ok(Json(json!({
-            "items": slice,
+            "items": items,
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -864,6 +638,8 @@ async fn sync_state(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, C
 #[derive(Deserialize)]
 struct TreeQuery {
     #[serde(default)]
+    summary: bool,
+    #[serde(default)]
     mode: String,
 }
 async fn channels_tree(
@@ -873,18 +649,7 @@ async fn channels_tree(
 ) -> Result<Json<Value>, Code> {
     use std::collections::BTreeMap;
     let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let dev_rows: Vec<(String, String)> = wvp_storage::db::query_as("SELECT id,name FROM devices")
-        .fetch_all(&a.db)
-        .await
-        .map_err(internal)?;
-    let dev_names: std::collections::HashMap<String, String> = dev_rows.into_iter().collect();
-    let rows = wvp_storage::db::query(
-        "SELECT c.channel_id,c.device_id,c.code,c.name,c.parent,c.civil_code,c.business_group,c.source_type,c.status FROM channels c WHERE EXISTS(SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role=ur.role AND rp.action='device:list' JOIN role_channel_scopes rs ON rs.role=ur.role WHERE ur.username=? AND rs.scope IN ('*', c.channel_id, c.device_id, 'device:' || c.device_id)) ORDER BY c.device_id,c.code",
-    )
-    .bind(&user)
-    .fetch_all(&a.db)
-    .await
-    .map_err(internal)?;
+    let rows = listing::tree(&a.db, &user, &q.mode, q.summary).await?;
 
     #[derive(Default)]
     struct NodeBuf {
@@ -892,15 +657,23 @@ async fn channels_tree(
         kind: &'static str,
         children: BTreeMap<String, NodeBuf>,
         channels: Vec<Value>,
+        direct_count: usize,
     }
     impl NodeBuf {
+        fn add(&mut self, leaf: Option<Value>, count: usize) {
+            self.direct_count += count;
+            if let Some(leaf) = leaf {
+                self.channels.push(leaf);
+            }
+        }
+
         fn into_json(self, key: String) -> Value {
             let children: Vec<Value> = self
                 .children
                 .into_iter()
                 .map(|(k, v)| v.into_json(k))
                 .collect();
-            let count = self.channels.len()
+            let count = self.direct_count
                 + children
                     .iter()
                     .map(|c| c["count"].as_u64().unwrap_or(0) as usize)
@@ -923,26 +696,22 @@ async fn channels_tree(
     };
     let mut roots: BTreeMap<String, NodeBuf> = BTreeMap::new();
     for r in rows {
-        let ch_id: String = r.get("channel_id");
         let dev_id: String = r.get("device_id");
-        let code: String = r.get("code");
-        let name: String = r.get("name");
         let parent: String = r.get("parent");
         let civil: String = r.get("civil_code");
         let bg: String = r.get("business_group");
-        let status: String = r.get("status");
-        let source_type: String = r.get("source_type");
-        let leaf = json!({
-            "id": ch_id,
+        let count = r.get::<i64, _>("direct_count") as usize;
+        let leaf = (!q.summary).then(|| json!({
+            "id": r.get::<String, _>("channel_id"),
             "device": dev_id,
-            "code": code,
-            "name": name,
+            "code": r.get::<String, _>("code"),
+            "name": r.get::<String, _>("name"),
             "parent": parent,
             "civil_code": civil,
             "business_group": bg,
-            "source_type": source_type,
-            "status": status,
-        });
+            "source_type": r.get::<String, _>("source_type"),
+            "status": r.get::<String, _>("status"),
+        }));
         match mode {
             "civil" => {
                 if civil.is_empty() {
@@ -951,11 +720,11 @@ async fn channels_tree(
                         kind: "civil",
                         ..Default::default()
                     });
-                    node.channels.push(leaf);
+                    node.add(leaf, count);
                 } else {
                     let mut steps = Vec::new();
                     for n in [2usize, 4, 6, 8, 10] {
-                        if civil.len() > n {
+                        if civil.len() > n && civil.is_char_boundary(n) {
                             steps.push(civil[..n].to_owned());
                         }
                     }
@@ -970,7 +739,7 @@ async fn channels_tree(
                             ..Default::default()
                         });
                         if idx + 1 == steps.len() {
-                            entry.channels.push(leaf);
+                            entry.add(leaf, count);
                             break;
                         }
                         map = &mut entry.children;
@@ -1003,16 +772,13 @@ async fn channels_tree(
                             kind: "parent",
                             ..Default::default()
                         });
-                    p_node.channels.push(leaf);
+                    p_node.add(leaf, count);
                 } else {
-                    g_node.channels.push(leaf);
+                    g_node.add(leaf, count);
                 }
             }
             _ => {
-                let d_label = dev_names
-                    .get(&dev_id)
-                    .cloned()
-                    .unwrap_or_else(|| dev_id.clone());
+                let d_label: String = r.get("device_name");
                 let d_node = roots.entry(dev_id.clone()).or_insert_with(|| NodeBuf {
                     label: d_label,
                     kind: "device",
@@ -1027,9 +793,9 @@ async fn channels_tree(
                             kind: "parent",
                             ..Default::default()
                         });
-                    p_node.channels.push(leaf);
+                    p_node.add(leaf, count);
                 } else {
-                    d_node.channels.push(leaf);
+                    d_node.add(leaf, count);
                 }
             }
         }
@@ -1748,7 +1514,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
     let storage = a.cloud_record.storage_summary(&a.db).await;
     let alarms_pending = alarm::count_pending(&a.db, vis_all, &vis_ch).await;
     let media_nodes = a.media.summary(&a.db).await;
-    let ext = count_external_protocols(&a.db, &user).await?;
+    let ext = count_external_protocols(&a.db, &user, true).await?;
     let all_total = devices.len() + ext.onvif_total + ext.jt808_total + ext.vendor_total;
     let all_online = dev_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
     let all_offline = dev_offline

@@ -82,11 +82,12 @@ export function SipLogsDrawer({
   const [updated, setUpdated] = useState("");
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
+  const deviceId = device?.id;
   const load = useCallback(async () => {
-    if (!device) return;
+    if (!deviceId) return;
     setBusy(true);
     try {
-      const res = await fetch(`/api/v1/devices/${device.id}/sip-logs`);
+      const res = await fetch(`/api/v1/devices/${deviceId}/sip-logs`);
       if (!res.ok) {
         if (res.status === 401) location.reload();
         throw Error(
@@ -102,7 +103,7 @@ export function SipLogsDrawer({
     } finally {
       setBusy(false);
     }
-  }, [device]);
+  }, [deviceId]);
 
   async function trigger(kind: "info" | "subscribe") {
     if (!device) return;

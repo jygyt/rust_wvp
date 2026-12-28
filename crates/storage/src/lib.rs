@@ -454,16 +454,13 @@ mod tests {
         conformance::run_session_conformance(&store).await;
         conformance::run_repository_conformance(&repo).await;
 
-        // If WVP_TEST_PG_URL is provided in environment, run the EXACT SAME suite against PostgreSQL!
-        if let Ok(pg_url) = std::env::var("WVP_TEST_PG_URL")
-            && !pg_url.trim().is_empty()
-        {
-            let pg_pool = sqlx::PgPool::connect(&pg_url).await.unwrap();
+        conformance::with_test_postgres(|pg_pool| async move {
             init_postgres_schema(&pg_pool).await.unwrap();
             let pg_store = PgStore(pg_pool.clone());
             let pg_repo = PgRepo(pg_pool);
             conformance::run_session_conformance(&pg_store).await;
             conformance::run_repository_conformance(&pg_repo).await;
-        }
+        })
+        .await;
     }
 }

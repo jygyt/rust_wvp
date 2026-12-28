@@ -44,12 +44,14 @@ async function request<T>(data?: unknown): Promise<T> {
 export function SipSettings({
   devices,
   reload,
+  onOpenChange,
   openSignal = 0,
   triggerVariant = "outline",
   triggerSize = "default",
 }: {
   devices: Device[];
   reload: () => void;
+  onOpenChange?: (open: boolean) => void;
   openSignal?: number;
   triggerVariant?: "outline" | "ghost";
   triggerSize?: "sm" | "default";
@@ -68,6 +70,7 @@ export function SipSettings({
     set(undefined);
     fail("");
     say("");
+    onOpenChange?.(true);
     ref.current?.showModal();
     wait(true);
     try {
@@ -158,7 +161,7 @@ export function SipSettings({
         <Settings2 size={14} />
         <span className="hidden xl:inline">SIP 设置</span>
       </Button>
-      <dialog ref={ref} className="sip-settings" aria-labelledby="sip-heading">
+      <dialog ref={ref} onClose={() => onOpenChange?.(false)} className="sip-settings" aria-labelledby="sip-heading">
         <div className="row">
           <h1 id="sip-heading">SIP 接入设置</h1>
           <button

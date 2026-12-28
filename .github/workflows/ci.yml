@@ -36,7 +36,7 @@ jobs:
       - run: cargo test --workspace --locked -- --test-threads=4
 
   postgres-conformance:
-    name: PostgreSQL Storage & Sa-Token Conformance
+    name: PostgreSQL Storage, Sa-Token & API Conformance
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -57,4 +57,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - env:
           WVP_TEST_PG_URL: postgres://wvp:wvp_ci_password@127.0.0.1:5432/wvp_test
-        run: cargo test -p wvp-storage --locked
+        run: |
+          cargo test -p wvp-storage --locked
+          cargo test -p wvp-server --locked postgres_

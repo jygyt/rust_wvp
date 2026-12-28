@@ -9587,3 +9587,175 @@ async fn production_audit_pagination_search_and_exact_counts() {
     assert_eq!(us["counts"]["active"], 1);
     assert_eq!(us["items"][0]["username"], "admin");
 }
+
+async fn check_directory_pages(app: &App) {
+    async fn get(app: &App, cookie: &str, route: &str) -> Value {
+        let response = call(app, route, cookie, None).await;
+        assert_eq!(response.status(), Code::OK, "{route}");
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    let login = call(
+        app,
+        "login",
+        "",
+        Some(json!({"password": "DirectoryTest-1234", "setup": true})),
+    )
+    .await;
+    assert_eq!(login.status(), Code::NO_CONTENT);
+    let admin = cookie(&login);
+    for (i, name) in ["东楼 10%_!", "东楼 1001", "西楼"].iter().enumerate() {
+        let id = format!("3402000000132000000{i}");
+        wvp_storage::db::query("INSERT INTO devices(id,name,network_zone) VALUES(?,?,?)")
+            .bind(&id)
+            .bind(*name)
+            .bind(if i == 2 { "wan" } else { "lan" })
+            .execute(&app.db)
+            .await
+            .unwrap();
+        for n in 0..3 {
+            wvp_storage::db::query(
+                "INSERT INTO channels(channel_id,device_id,code,name,parent,civil_code,business_group,status,revision)
+                 VALUES(?,?,?,?,?,?,?,?,'1')",
+            )
+            .bind(format!("chan-{i}-{n}")).bind(&id).bind(format!("340200000013100000{i}{n}"))
+            .bind(format!("Gate_{n}")).bind(if n == 2 { "root" } else { "p1" })
+            .bind(if n == 2 { "" } else { "340201" })
+            .bind(if n == 2 { "" } else { "a/b" }).bind(if n == 2 { "OFF" } else { "ON" })
+            .execute(&app.db).await.unwrap();
+        }
+    }
+    let pg = get(
+        app,
+        &admin,
+        "devices?page=2&page_size=1&zone=LAN&status=unconfigured",
+    )
+    .await;
+    assert_eq!(pg["total"], 2);
+    assert_eq!(pg["counts"]["unconfigured"], 3);
+    assert_eq!(pg["items"].as_array().unwrap().len(), 1);
+    let literal = get(app, &admin, "devices?page=1&q=%25_%21").await;
+    assert_eq!(literal["total"], 1);
+    assert_eq!(literal["items"][0]["name"], "东楼 10%_!");
+    let empty = get(app, &admin, "devices?page=999&page_size=1").await;
+    assert_eq!(empty["total"], 3);
+    assert_eq!(empty["items"], json!([]));
+    let by_parent = get(
+        app,
+        &admin,
+        "channels?page=2&page_size=1&device_id=34020000001320000000&parent=p1&q=GaTe_&status=on",
+    )
+    .await;
+    assert_eq!(by_parent["total"], 2);
+    assert_eq!(by_parent["items"][0]["id"], "chan-0-1");
+    let grouped = get(
+        app,
+        &admin,
+        "channels?business_group=a%2Fb&parent=p1&civil_code=3402&page_size=2&page=3",
+    )
+    .await;
+    assert_eq!(grouped["total"], 6);
+    assert_eq!(grouped["items"][1]["id"], "chan-2-1");
+    let unmatched = get(
+        app,
+        &admin,
+        "channels?business_group=unassigned&page=5&page_size=1",
+    )
+    .await;
+    assert_eq!(unmatched["total"], 3);
+    assert_eq!(unmatched["items"], json!([]));
+    let legacy = get(app, &admin, "channels?q=%E4%B8%9C%E6%A5%BC").await;
+    assert_eq!(legacy.as_array().unwrap().len(), 6);
+    for mode in ["device", "civil", "group"] {
+        let summary = get(
+            app,
+            &admin,
+            &format!("channels/tree?mode={mode}&summary=true"),
+        )
+        .await;
+        let full = get(app, &admin, &format!("channels/tree?mode={mode}")).await;
+        assert_eq!(summary["nodes"][0]["count"], full["nodes"][0]["count"]);
+        assert!(!summary.to_string().contains("chan-0-1"));
+        assert!(full.to_string().contains("chan-0-1"));
+    }
+    for i in 0..2 {
+        let id = format!("od-{i}");
+        wvp_storage::db::query(
+            "INSERT INTO onvif_devices(id,name,xaddr,manufacturer,model,gb_device_id,status) VALUES(?,?,?,'test','test',?,'offline')",
+        )
+        .bind(&id).bind(format!("镜头{i}")).bind(format!("http://192.0.2.{i}/onvif/device_service"))
+        .bind(format!("3402000000132000000{i}")).execute(&app.db).await.unwrap();
+        wvp_storage::db::query(
+            "INSERT INTO onvif_profiles(id,onvif_device_id,channel_id,profile_token,name,rtsp_uri,stream_id) VALUES(?,?,?,'p1','主码流','rtsp://localhost/stream',?)",
+        ).bind(format!("op-{i}")).bind(&id).bind(format!("chan-{i}-0")).bind(format!("stream-{i}"))
+        .execute(&app.db).await.unwrap();
+    }
+    let overview = get(app, &admin, "overview").await;
+    assert_eq!(overview["devices"]["by_protocol"]["onvif"], 2);
+    // A role limited to two leaves must not see the third channel or other devices.
+    let role = call(
+        app,
+        "roles",
+        &admin,
+        Some(json!({
+            "name":"paged_view", "description":"directory", "actions":["device:list"],
+            "scopes":["chan-1-0","chan-1-2"]
+        })),
+    )
+    .await;
+    assert_eq!(role.status(), Code::OK);
+    let user = call(
+        app,
+        "users",
+        &admin,
+        Some(json!({
+            "username":"paged_user","password":"ViewerTest-12345","roles":["paged_view"]
+        })),
+    )
+    .await;
+    assert_eq!(user.status(), Code::CREATED);
+    let login = call(
+        app,
+        "login",
+        "",
+        Some(json!({
+            "username":"paged_user","password":"ViewerTest-12345","setup":false
+        })),
+    )
+    .await;
+    assert_eq!(login.status(), Code::NO_CONTENT);
+    let restricted = cookie(&login);
+    let visible = get(app, &restricted, "devices?page=1&status=unconfigured").await;
+    assert_eq!(visible["counts"]["total"], 1);
+    assert_eq!(visible["items"][0]["name"], "东楼 1001");
+    assert_eq!(visible["counts"]["by_protocol"]["onvif"], 1);
+    let overview = get(app, &restricted, "overview").await;
+    assert_eq!(overview["devices"]["all_total"], 2);
+    assert_eq!(overview["devices"]["issues"][0]["name"], "镜头1");
+    assert_eq!(overview["devices"]["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["channels"]["total"], 2);
+    let visible = get(app, &restricted, "channels?parent=p1&page_size=1").await;
+    assert_eq!(visible["total"], 1);
+    assert_eq!(visible["items"][0]["id"], "chan-1-0");
+    let visible = get(app, &restricted, "channels/tree?mode=device&summary=true").await;
+    assert_eq!(visible["nodes"][0]["count"], 2);
+    assert_eq!(visible["nodes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sqlite_directory_pages_and_scopes() {
+    let app = init("sqlite::memory:").await.unwrap();
+    check_directory_pages(&app).await;
+}
+
+#[tokio::test]
+async fn postgres_directory_pages_and_scopes() {
+    wvp_storage::conformance::with_test_postgres(|pool| async move {
+        let app = init_with_db(DbPool::Postgres(pool), None).await.unwrap();
+        check_directory_pages(&app).await;
+    })
+    .await;
+}

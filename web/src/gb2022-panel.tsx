@@ -98,7 +98,7 @@ export function Gb2022Panel({
 
   const loadChannels = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/channels");
+      const res = await fetch("/api/v1/channels?device_id=" + encodeURIComponent(deviceId));
       if (!res.ok) return;
       const list = (await res.json()) as ChannelLite[];
       const mine = list.filter((c) => c.device === deviceId);

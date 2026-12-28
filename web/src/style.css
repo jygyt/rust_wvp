@@ -1446,25 +1446,37 @@
     max-height: 62vh;
   }
 
-  .catalog th:last-child,
-  .catalog td:last-child {
+  .device-list .device-name {
+    max-width: 220px;
+  }
+
+  .catalog .channel-name {
+    max-width: 180px;
+  }
+
+  :is(.catalog, .device-list) th:last-child,
+  :is(.catalog, .device-list) td:last-child:not([colspan]) {
     position: sticky;
     right: 0;
     box-shadow: -1px 0 0 var(--border);
   }
 
-  .catalog th:last-child {
+  :is(.catalog, .device-list) th:last-child {
     z-index: 3;
     background: var(--surface-subtle);
   }
 
-  .catalog td:last-child {
+  :is(.catalog, .device-list) td:last-child:not([colspan]) {
     z-index: 1;
     background: var(--card);
   }
 
-  .catalog tbody tr:hover td:last-child {
+  :is(.catalog, .device-list) tbody tr:hover td:last-child {
     background: var(--hover-bg);
+  }
+
+  .device-list tr.row-selected td:last-child {
+    background: linear-gradient(var(--selected-bg), var(--selected-bg)), var(--card);
   }
 
   .catalog footer.row {
@@ -3201,6 +3213,37 @@
   }
 
   @media (max-width: 640px) {
+    :is(.catalog, .device-list) :is(th, td) {
+      padding-inline: 5px;
+    }
+
+    :is(.catalog, .device-list) .ov-row-actions {
+      gap: 2px;
+    }
+
+    :is(.catalog, .device-list) .ov-row-actions button {
+      width: 30px;
+      padding-inline: 0;
+    }
+
+    .device-list .device-name {
+      max-width: clamp(60px, 100vw - 282px, 200px);
+    }
+
+    .catalog .channel-name {
+      max-width: clamp(76px, 100vw - 234px, 180px);
+    }
+
+    :is(.catalog, .device-list) td:has(.device-name, .channel-name) {
+      padding-block: 3px;
+      line-height: 17px;
+    }
+
+    .device-list td:has(.device-name) svg,
+    .catalog td:first-child svg {
+      display: none;
+    }
+
     .bar {
       padding-inline: var(--space-2);
       gap: 6px;

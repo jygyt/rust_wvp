@@ -5,6 +5,8 @@ import {
   FolderTree,
   Network,
   Pencil,
+  Play,
+  Share2,
   Plus,
   RefreshCw,
   Search,
@@ -13,7 +15,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { EmptyState, PaginationBar } from "@/components/ui/primitives";
+import { Banner, EmptyState, PaginationBar, TableSkeleton } from "@/components/ui/primitives";
 
 import { Select } from "@/components/ui/select";
 import { useVirtualSlice } from "@/lib/use-virtual";
@@ -48,7 +50,6 @@ type TreeNode = {
   kind: string;
   count: number;
   children: TreeNode[];
-  channels: { id: string }[];
 };
 
 type Source = {
@@ -57,29 +58,6 @@ type Source = {
   status: string;
   sync: keyof typeof phases;
 };
-
-function collectIds(node: TreeNode): Set<string> {
-  const out = new Set<string>();
-  for (const ch of node.channels) out.add(ch.id);
-  for (const child of node.children) {
-    for (const id of collectIds(child)) out.add(id);
-  }
-  return out;
-}
-
-function findNode(
-  nodes: TreeNode[],
-  path: string,
-  prefix = "",
-): TreeNode | null {
-  for (const node of nodes) {
-    const full = prefix ? `${prefix}/${node.key}` : node.key;
-    if (full === path) return node;
-    const hit = findNode(node.children, path, full);
-    if (hit) return hit;
-  }
-  return null;
-}
 
 type CascadePlatformLite = {
   id: string;
@@ -99,7 +77,6 @@ function generateGb20Code(civil = "") {
 
 export function Catalog({
   devices,
-  channels,
   syncRev = 0,
   sync,
   play,
@@ -112,7 +89,6 @@ export function Catalog({
   share?: (c: Channel) => void;
   reload?: () => void;
   devices: Source[];
-  channels: Channel[];
   syncRev?: number;
   sync: (id: string) => Promise<void>;
   canSync?: boolean;
@@ -125,9 +101,13 @@ export function Catalog({
   const [q, setQ] = useState("");
   const [page, go] = useState(0);
   const [pageSize, setPageSize] = useState(50);
-  const [pageItems, setPageItems] = useState<Channel[] | null>(null);
-  const [pageTotal, setPageTotal] = useState(0);
-  const pageReqRef = useRef(0);
+  const [pageData, setPageData] = useState<{
+    query: string; items: Channel[]; total: number; updated: string;
+  }>();
+  const [pageError, setPageError] = useState("");
+  const [treeError, setTreeError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [treeLoaded, setTreeLoaded] = useState(false);
 
   const addRef = useRef<HTMLDialogElement>(null);
   const editRef = useRef<HTMLDialogElement>(null);
@@ -157,103 +137,75 @@ export function Catalog({
   const [mBusy, setMBusy] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    void fetch(`/api/v1/channels/tree?mode=${mode}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!active || !data) return;
-        setTreeNodes((data.nodes as TreeNode[]) ?? []);
+    const controller = new AbortController();
+    void fetch(`/api/v1/channels/tree?mode=${mode}&summary=true`, { signal: controller.signal })
+      .then(async r => {
+        if (!r.ok) throw Error();
+        const data = await r.json();
+        if (controller.signal.aborted) return;
+        setTreeNodes(data.nodes ?? []);
+        setTreeLoaded(true);
+        setTreeError(false);
       })
       .catch(() => {
-        if (active) setTreeNodes([]);
+        if (!controller.signal.aborted) setTreeError(true);
       });
-    return () => {
-      active = false;
-    };
-  }, [mode, channels.length, syncRev]);
+    return () => controller.abort();
+  }, [mode, syncRev, retry]);
 
   const sources = useMemo(
     () => new Map(devices.map((d) => [d.id, d])),
     [devices],
   );
 
-  const selectedIds = useMemo(() => {
-    if (!selectedPath) return null;
-    const node = findNode(treeNodes, selectedPath);
-    return node ? collectIds(node) : new Set<string>();
-  }, [treeNodes, selectedPath]);
-
-  const selectedDevice =
-    mode === "device" && selectedPath && !selectedPath.includes("/")
-      ? sources.get(selectedPath)
-      : undefined;
+  // Encode each branch independently so a group name containing "/" stays intact.
+  const selectedDevice = mode === "device" && selectedPath && !selectedPath.includes("/")
+    ? sources.get(decodeURIComponent(selectedPath)) : undefined;
 
   const serverFilterParams = useMemo(() => {
-    const qs = new URLSearchParams({
-      page: String(page + 1),
-      page_size: String(pageSize),
-    });
-    if (q.trim()) qs.set("q", q.trim());
-    if (selectedPath && !selectedPath.includes("/")) {
-      if (mode === "device") qs.set("device_id", selectedPath);
-      else if (mode === "civil") qs.set("civil_code", selectedPath);
-      else if (mode === "group") qs.set("business_group", selectedPath);
+    const params = new URLSearchParams({ page: String(page + 1), page_size: String(pageSize) });
+    if (q.trim()) params.set("q", q.trim());
+    if (selectedPath) {
+      const parts = selectedPath.split("/").map(decodeURIComponent);
+      if (mode === "civil") params.set("civil_code", parts[parts.length - 1]);
+      else {
+        params.set(mode === "device" ? "device_id" : "business_group", parts[0]);
+        if (parts[1]) params.set("parent", parts[1]);
+      }
     }
-    return qs.toString();
+    return params.toString();
   }, [page, pageSize, q, mode, selectedPath]);
 
-  const useSubtreeClientFilter = Boolean(
-    selectedPath && selectedPath.includes("/"),
-  );
-
   useEffect(() => {
-    if (useSubtreeClientFilter) {
-      setPageItems(null);
-      return;
-    }
-    const seq = ++pageReqRef.current;
-    void fetch(`/api/v1/channels?${serverFilterParams}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { items?: Channel[]; total?: number } | null) => {
-        if (seq !== pageReqRef.current || !data || !Array.isArray(data.items))
+    const controller = new AbortController();
+    setPageError("");
+    void fetch(`/api/v1/channels?${serverFilterParams}`, { signal: controller.signal })
+      .then(async res => {
+        if (!res.ok) throw Error();
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        const last = Math.max(0, Math.ceil(data.total / pageSize) - 1);
+        if (page > last) {
+          go(last);
           return;
-        setPageItems(data.items);
-        setPageTotal(data.total ?? data.items.length);
+        }
+        setPageData({
+          query: serverFilterParams, items: data.items, total: data.total,
+          updated: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+        });
       })
       .catch(() => {
-        if (seq === pageReqRef.current) setPageItems(null);
+        if (!controller.signal.aborted) setPageError("通道列表更新失败");
       });
-  }, [serverFilterParams, useSubtreeClientFilter, syncRev, channels.length]);
+    return () => controller.abort();
+  }, [serverFilterParams, syncRev, retry, pageSize, page]);
 
-  const clientFiltered = useMemo(() => {
-    if (!useSubtreeClientFilter && pageItems !== null) return [];
-    return channels.filter((c) => {
-      if (selectedIds && !selectedIds.has(c.id)) return false;
-      const kw = q.trim().toLowerCase();
-      if (!kw) return true;
-      return (
-        c.name +
-        c.code +
-        (c.civil_code ?? "") +
-        (c.business_group ?? "") +
-        (sources.get(c.device)?.name ?? "")
-      )
-        .toLowerCase()
-        .includes(kw);
-    });
-  }, [useSubtreeClientFilter, pageItems, channels, selectedIds, q, sources]);
-
-  const totalCount =
-    !useSubtreeClientFilter && pageItems !== null
-      ? pageTotal
-      : clientFiltered.length;
-  const pages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const index = Math.min(page, pages - 1);
-  const visibleRows =
-    !useSubtreeClientFilter && pageItems !== null
-      ? pageItems
-      : clientFiltered.slice(index * pageSize, index * pageSize + pageSize);
-  const virt = useVirtualSlice(visibleRows.length, 44, 6);
+  const current = pageData?.query === serverFilterParams ? pageData : undefined;
+  const visibleRows = current?.items ?? [];
+  const virt = useVirtualSlice(visibleRows.length, 45, 6);
+  useEffect(() => {
+    virt.containerRef.current?.scrollTo(0, 0);
+  }, [serverFilterParams]);
 
   function toggleExpand(path: string) {
     setExpanded((old) => {
@@ -266,7 +218,8 @@ export function Catalog({
 
   function renderNodes(nodes: TreeNode[], prefix = "", depth = 0) {
     return nodes.map((node) => {
-      const full = prefix ? `${prefix}/${node.key}` : node.key;
+      const key = encodeURIComponent(node.key);
+      const full = prefix ? `${prefix}/${key}` : key;
       const isOpen = expanded.has(full);
       const hasChildren = node.children.length > 0;
       return (
@@ -459,6 +412,10 @@ export function Catalog({
               type="button"
               aria-pressed={mode === k}
               onClick={() => {
+                if (k !== mode) {
+                  setTreeLoaded(false);
+                  setTreeNodes([]);
+                }
                 setMode(k);
                 setSelectedPath("");
                 setExpanded(new Set());
@@ -478,8 +435,11 @@ export function Catalog({
           }}
         >
           <Network size={16} />
-          全部通道 <b>{channels.length}</b>
+          全部通道 <b>{treeLoaded ? treeNodes.reduce((n, node) => n + node.count, 0) : "—"}</b>
         </button>
+        {treeError && (
+          <Banner variant="error" onRetry={() => setRetry(n => n + 1)}>分组更新失败</Banner>
+        )}
         {renderNodes(treeNodes)}
       </aside>
       <section>
@@ -548,15 +508,16 @@ export function Catalog({
             <thead>
               <tr>
                 <th>通道名称</th>
+                <th>目录状态</th>
                 <th>国标编号</th>
                 <th>所属设备</th>
                 <th>区划 / 分组</th>
-                <th>目录状态</th>
                 <th>上次同步</th>
                 <th className="text-right">操作</th>
               </tr>
             </thead>
             <tbody>
+              {!current && !pageError && <TableSkeleton cols={7} rows={4} />}
               {virt.topSpacer > 0 && (
                 <tr aria-hidden="true">
                   <td
@@ -613,12 +574,14 @@ export function Catalog({
                           size={14}
                           className="text-muted-foreground shrink-0"
                         />
-                        <span
-                          className="font-medium truncate max-w-[180px]"
-                          title={c.name}
-                        >
-                          {c.name}
-                        </span>
+                        <div className="channel-name">
+                          <span className="block font-medium truncate" title={c.name}>
+                            {c.name}
+                          </span>
+                          <span className="mono text-xs text-muted-foreground sm:hidden" title={c.code}>
+                            …{c.code.slice(-6)}
+                          </span>
+                        </div>
                         {c.source_type === "manual" && (
                           <span className="session-tag shrink-0">手工</span>
                         )}
@@ -639,6 +602,11 @@ export function Catalog({
                         )}
                       </div>
                     </td>
+                    <td>
+                      <span className={"presence " + statusCls}>
+                        {statusText}
+                      </span>
+                    </td>
                     <td className="mono text-xs text-muted-foreground">
                       {c.code}
                     </td>
@@ -658,11 +626,6 @@ export function Catalog({
                         {groupMeta || "—"}
                       </span>
                     </td>
-                    <td>
-                      <span className={"presence " + statusCls}>
-                        {statusText}
-                      </span>
-                    </td>
                     <td className="mono text-xs text-muted-foreground">
                       {new Date(
                         c.updated.replace(" ", "T") + "Z",
@@ -678,28 +641,35 @@ export function Catalog({
                             (!isVirtual && source?.status !== "online") ||
                             c.status === "OFF"
                           }
+                          title="预览"
+                          aria-label={`预览 ${c.name}`}
                           onClick={() => play(c)}
                         >
-                          预览
+                          <Play size={14} className="min-[640px]:hidden" />
+                          <span className="max-[640px]:sr-only">预览</span>
                         </Button>
                         {canSync && (
                           <Button
                             size="sm"
                             variant="outline"
+                            aria-label={`编辑国标 ${c.name}`}
                             title="编辑 20 位国标编码、行政区划/分组并一键向上级国标平台注册"
                             onClick={() => void openEditGb(c)}
                           >
                             <Pencil size={12} />
-                            编辑国标
+                            <span className="max-[640px]:sr-only">编辑国标</span>
                           </Button>
                         )}
                         {canPlay && share && (
                           <Button
                             size="sm"
                             variant="ghost"
+                            title="分享"
+                            aria-label={`分享 ${c.name}`}
                             onClick={() => share(c)}
                           >
-                            分享
+                            <Share2 size={14} className="min-[640px]:hidden" />
+                            <span className="max-[640px]:sr-only">分享</span>
                           </Button>
                         )}
                       </div>
@@ -718,7 +688,12 @@ export function Catalog({
             </tbody>
           </table>
         </div>
-        {!visibleRows.length && (
+        {pageError && (
+          <Banner variant="error" onRetry={() => setRetry(n => n + 1)}>
+            {pageError}{current ? `，保留 ${current.updated} 的数据` : ""}
+          </Banner>
+        )}
+        {current && !pageError && !visibleRows.length && (
           <EmptyState
             compact
             icon={<Cctv size={20} />}
@@ -746,9 +721,9 @@ export function Catalog({
           />
         )}
         <PaginationBar
-          total={totalCount}
+          total={current?.total ?? null}
           unit="个通道"
-          page={index + 1}
+          page={page + 1}
           pageSize={pageSize}
           onPageChange={(p) => go(p - 1)}
           onPageSizeChange={(sz) => {

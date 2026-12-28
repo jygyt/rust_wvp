@@ -3,6 +3,46 @@ use crate::repo::{ChannelRecord, Repository};
 use sa_token_adapter::storage::SaStorage;
 use std::time::Duration;
 
+/// Run fixtures in a private schema so the session clear and fixed device IDs
+/// never touch an existing installation or interfere with a concurrent suite.
+pub async fn with_test_postgres<F, Fut>(test: F)
+where
+    F: FnOnce(sqlx::PgPool) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let Ok(url) = std::env::var("WVP_TEST_PG_URL") else {
+        return;
+    };
+    if url.trim().is_empty() {
+        return;
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("wvp_test_{}_{nonce}", std::process::id());
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Join first so a failed assertion still allows the schema to be dropped.
+    let run = tokio::spawn(test(pool.clone())).await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    run.unwrap();
+}
+
 pub async fn run_session_conformance<S: SaStorage + Sync>(store: &S) {
     store.clear().await.unwrap();
 
