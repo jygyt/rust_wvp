@@ -5,6 +5,9 @@ import { lazy, Suspense, useEffect, useState, useRef, type ReactNode } from "rea
 import { createRoot } from "react-dom/client";
 import { useVisibleInterval } from "./lib/use-interval";
 import { FirstFrameProvider } from "./lib/first-frame";
+import { apiRequest } from "@/api/client";
+import { deriveCapabilities, type Me } from "@/stores/auth";
+import { BatchSelectionBar } from "@/features/devices/BatchSelectionBar";
 import { SipSettings } from "./sip-settings";
 import { LiveSessions } from "./sessions";
 import { ShareDialog } from "./shares";
@@ -130,13 +133,6 @@ import {
 } from "@/components/ui/confirm-dialog";
 import { useVirtualSlice } from "@/lib/use-virtual";
 
-type Me = {
-  user: string | null;
-  setup: boolean;
-  permissions?: string[];
-  roles?: string[];
-};
-
 const statuses = {
   online: [CircleCheck, "在线"],
   offline: [CircleOff, "离线"],
@@ -184,40 +180,22 @@ function Status({ status }: { status: Device["status"] }) {
   );
 }
 
-async function api<T>(path: string, data?: unknown): Promise<T> {
-  const res = await fetch(
-    "/api/v1/" + path,
-    data
-      ? {
-          method: "POST",
-          headers: { "X-WVP": "1", "Content-Type": "application/json" },
-          body: JSON.stringify(data),
-        }
-      : {},
-  );
-  if (!res.ok) {
-    if (res.status === 401 && path !== "login") location.reload();
-    throw Error(
-      (
-        {
-          400: "请检查输入格式",
-          401: "账户名或密码不正确",
-          403:
-            path === "login"
-              ? "该账户已被禁用，请联系管理员"
-              : "没有操作权限",
-          409:
-            path === "devices"
-              ? "此国标编号已存在"
-              : path.endsWith("/catalog")
-                ? "设备未连接，请等待重新注册"
-                : "管理员状态已改变，请刷新页面",
-        } as Record<number, string>
-      )[res.status] || "服务暂时不可用",
-    );
-  }
-  const text = await res.text();
-  return (text ? JSON.parse(text) : undefined) as T;
+function api<T>(path: string, data?: unknown): Promise<T> {
+  return apiRequest<T>(path, {
+    data,
+    reloadOnUnauthorized: path !== "login",
+    statusMessages: {
+      400: "请检查输入格式",
+      401: "账户名或密码不正确",
+      403: path === "login" ? "该账户已被禁用，请联系管理员" : "没有操作权限",
+      409:
+        path === "devices"
+          ? "此国标编号已存在"
+          : path.endsWith("/catalog")
+            ? "设备未连接，请等待重新注册"
+            : "管理员状态已改变，请刷新页面",
+    },
+  });
 }
 
 function Brand() {
@@ -489,11 +467,11 @@ function Devices({
   user: string;
   permissions: string[];
 }) {
-  const canAdd = permissions.includes("device:add");
-  const canPlay = permissions.includes("live:play");
-  const canPtz = permissions.includes("ptz:control");
-  const canSip = permissions.includes("sip:configure");
-  const canUsers = permissions.includes("user:manage");
+  const { canAdd, canPlay, canPtz, canSip, canUsers } = deriveCapabilities({
+    user,
+    setup: false,
+    permissions,
+  });
   const [tab, setTab] = useState(tabFromPath),
     [sidebarOpen, setSidebarOpen] = useState(
       () =>
@@ -1925,83 +1903,24 @@ function Devices({
                       for (const id of selectedIds) {
                         if (visibleIds.has(id)) visibleCount++;
                       }
-                      const hiddenCount = selectedIds.size - visibleCount;
                       return (
-                      <div className="batch-bar">
-                        <strong className="font-medium text-foreground">
-                          已选 {selectedIds.size} 台设备
-                        </strong>
-                        {hiddenCount > 0 && (
-                          <span className="text-xs text-[var(--warning)]">
-                            含当前页/筛选外 {hiddenCount} 台（批量操作将覆盖全部 {selectedIds.size} 台）
-                          </span>
-                        )}
-                        {hiddenCount > 0 && visibleCount > 0 && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() =>
-                              setSelectedIds(
-                                new Set(
-                                  Array.from(selectedIds).filter((id) =>
-                                    visibleIds.has(id),
-                                  ),
-                                ),
-                              )
-                            }
-                          >
-                            仅保留本页 ({visibleCount})
-                          </Button>
-                        )}
-                        <datalist id="wvp-batch-zones">
-                          <option value="lan">内网 (lan)</option>
-                          <option value="wan">公网 (wan)</option>
-                          <option value="vpn">专网 (vpn)</option>
-                          <option value="gatekeeper">网闸 (gatekeeper)</option>
-                        </datalist>
-                        <Input
-                          list="wvp-batch-zones"
-                          className="mono w-32 h-8 text-xs"
-                          aria-label="批量目标网域"
-                          value={batchZone}
-                          placeholder="lan / zone-a"
-                          onChange={(e) => setBatchZone(e.target.value)}
-                        />
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={batchBusy}
-                          onClick={() =>
-                            void runBatchConfig({ network_zone: batchZone.trim().toLowerCase() })
+                        <BatchSelectionBar
+                          selectedCount={selectedIds.size}
+                          visibleCount={visibleCount}
+                          batchZone={batchZone}
+                          batchRtp={batchRtp}
+                          batchBusy={batchBusy}
+                          onBatchZoneChange={setBatchZone}
+                          onBatchRtpChange={setBatchRtp}
+                          onApplyZone={() =>
+                            void runBatchConfig({
+                              network_zone: batchZone.trim().toLowerCase(),
+                            })
                           }
-                        >
-                          应用网域
-                        </Button>
-                        <Select
-                          className="policy text-xs"
-                          aria-label="批量传输模式"
-                          value={batchRtp}
-                          onChange={(e) => setBatchRtp(e.target.value)}
-                        >
-                          <option value="udp">UDP</option>
-                          <option value="tcp_passive">TCP 被动</option>
-                          <option value="tcp_active">TCP 主动</option>
-                        </Select>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={batchBusy}
-                          onClick={() =>
+                          onApplyRtp={() =>
                             void runBatchConfig({ rtp_mode: batchRtp })
                           }
-                        >
-                          应用传输
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={batchBusy}
-                          onClick={() => {
+                          onBatchCatalogSync={() => {
                             setBatchBusy(true);
                             void api<{ succeeded: number; failed: number }>(
                               "tasks/batch-ops",
@@ -2022,14 +1941,7 @@ function Devices({
                               })
                               .finally(() => setBatchBusy(false));
                           }}
-                        >
-                          批量同步目录
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={batchBusy}
-                          onClick={() => {
+                          onBatchSubscribeAlarm={() => {
                             setBatchBusy(true);
                             void api<{ succeeded: number; failed: number }>(
                               "tasks/batch-ops",
@@ -2050,17 +1962,17 @@ function Devices({
                               })
                               .finally(() => setBatchBusy(false));
                           }}
-                        >
-                          批量订阅告警
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setSelectedIds(new Set())}
-                        >
-                          清空全部选择
-                        </Button>
-                      </div>
+                          onKeepVisibleOnly={() =>
+                            setSelectedIds(
+                              new Set(
+                                Array.from(selectedIds).filter((id) =>
+                                  visibleIds.has(id),
+                                ),
+                              ),
+                            )
+                          }
+                          onClearAll={() => setSelectedIds(new Set())}
+                        />
                       );
                     })()}
 

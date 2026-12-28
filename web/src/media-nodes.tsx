@@ -28,6 +28,7 @@ import {
 import { Select } from "@/components/ui/select";
 import { confirmAction } from "@/components/ui/confirm-dialog";
 import { useVisibleInterval } from "@/lib/use-interval";
+import { apiRequest } from "@/api/client";
 
 type PresetZone = "lan" | "wan" | "vpn" | "gatekeeper";
 
@@ -156,34 +157,18 @@ function formatZone(zone: string): string {
   return zoneLabels[zone] ?? zone;
 }
 
-async function mediaApi<T>(path: string, data?: unknown): Promise<T> {
-  const res = await fetch(
-    "/api/v1/" + path,
-    data !== undefined
-      ? {
-          method: "POST",
-          headers: { "X-WVP": "1", "Content-Type": "application/json" },
-          body: JSON.stringify(data),
-        }
-      : {},
-  );
-  if (!res.ok) {
-    if (res.status === 401) location.reload();
-    throw Error(
-      (
-        {
-          400: "请检查节点地址（HTTP 须勾选明文）、网络域（仅小写字母/数字/-/_）、端口段与 IPv4 格式",
-          403: "没有媒体节点管理权限",
-          404: "节点不存在，请刷新列表",
-          409: "节点 ID 已存在",
-          502: "节点不可达或 ZLM 拒绝下发配置",
-          503: "当前无可用健康媒体节点",
-        } as Record<number, string>
-      )[res.status] || "媒体节点服务暂不可用",
-    );
-  }
-  const text = await res.text();
-  return (text ? JSON.parse(text) : undefined) as T;
+function mediaApi<T>(path: string, data?: unknown): Promise<T> {
+  return apiRequest<T>(path, {
+    data,
+    statusMessages: {
+      400: "请检查节点地址（HTTP 须勾选明文）、网络域（仅小写字母/数字/-/_）、端口段与 IPv4 格式",
+      403: "没有媒体节点管理权限",
+      404: "节点不存在，请刷新列表",
+      409: "节点 ID 已存在",
+      502: "节点不可达或 ZLM 拒绝下发配置",
+      503: "当前无可用健康媒体节点",
+    },
+  });
 }
 
 const emptyRoute = (zone: string): NodeRoute => ({

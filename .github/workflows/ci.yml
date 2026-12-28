@@ -60,3 +60,21 @@ jobs:
         run: |
           cargo test -p wvp-storage --locked
           cargo test -p wvp-server --locked postgres_
+
+  e2e:
+    name: Playwright Browser Regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web build
+      - run: pnpm --dir web exec playwright install --with-deps chromium
+      - run: cargo build --locked --bin wvp-server
+      - run: pnpm --dir web test:e2e
