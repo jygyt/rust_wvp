@@ -28,7 +28,11 @@ struct Inner {
 
 #[derive(Default, Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub struct StreamPool(Arc<Mutex<Inner>>);
+pub struct StreamPool(Arc<Mutex<Inner>>, Arc<Mutex<()>>);
+
+fn retry_time(retries: i64) -> i64 {
+    now_epoch() + (15_i64 << retries.clamp(0, 5)).min(300)
+}
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -359,7 +363,7 @@ impl StreamPool {
 
     async fn start_locked(&self, a: &App, id: &str) -> Result<&'static str, Code> {
         let row = wvp_storage::db::query(
-            "SELECT stream_id,url,rtp_type,enable_hls,enable_mp4,enabled,network_zone,zlm_node FROM stream_proxies WHERE id=?",
+            "SELECT stream_id,url,rtp_type,enable_hls,enable_mp4,enabled,network_zone,zlm_node,proxy_key,status FROM stream_proxies WHERE id=?",
         )
         .bind(id)
         .fetch_optional(&a.db)
@@ -368,6 +372,18 @@ impl StreamPool {
         .ok_or(Code::NOT_FOUND)?;
         if row.get::<i64, _>("enabled") == 0 {
             return Err(Code::CONFLICT);
+        }
+        let status: String = row.get("status");
+        if status == "stop_pending" {
+            return Err(Code::CONFLICT);
+        }
+        if !row.get::<String, _>("proxy_key").is_empty() {
+            match status.as_str() {
+                "online" => return Ok("online"),
+                "pulling" => return Ok("pulling"),
+                "reconnecting" => return Ok("reconnecting"),
+                _ => {}
+            }
         }
         let stream_id: String = row.get("stream_id");
         let url: String = row.get("url");
@@ -409,24 +425,35 @@ impl StreamPool {
         key: &str,
         retry: Option<i64>,
     ) -> Result<(), Code> {
-        let saved = wvp_storage::db::query(
-            "UPDATE stream_proxies SET proxy_key=?,zlm_node=?,status=?,retries=?,retry_at=0,last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
-        )
-        .bind(key)
-        .bind(media.node_id())
-        .bind(if retry.is_some() { "reconnecting" } else { "pulling" })
-        .bind(retry.unwrap_or_default())
-        .bind(id)
-        .execute(&a.db)
-        .await;
-        if !matches!(&saved, Ok(r) if r.rows_affected() == 1) {
-            if !media.del_stream_proxy(key).await {
-                tracing::error!(id, node = media.node_id(), "proxy compensation failed");
-            }
-            saved.map_err(internal)?;
-            return Err(Code::CONFLICT);
+        let saved = async {
+            let mut tx = a.db.begin().await.map_err(internal)?;
+            // A probe may not yet have declared the previous node offline.
+            wvp_storage::db::query(
+                "INSERT INTO pending_proxy_stops(node_id,proxy_key,proxy_id,network_zone)
+                 SELECT zlm_node,proxy_key,id,network_zone FROM stream_proxies
+                 WHERE id=? AND zlm_node<>'' AND proxy_key<>'' AND (zlm_node<>? OR proxy_key<>?)
+                 ON CONFLICT(node_id,proxy_key) DO NOTHING",
+            ).bind(id).bind(media.node_id()).bind(key).execute(&mut tx).await.map_err(internal)?;
+            let result = wvp_storage::db::query(
+                "UPDATE stream_proxies SET proxy_key=?,zlm_node=?,status=?,retries=?,retry_at=?,last_error='',updated=CURRENT_TIMESTAMP WHERE id=?",
+            )
+            .bind(key)
+            .bind(media.node_id())
+            .bind(if retry.is_some() { "reconnecting" } else { "pulling" })
+            .bind(retry.unwrap_or_default())
+            .bind(retry.map(|n| retry_time(n-1)).unwrap_or_default())
+            .bind(id)
+            .execute(&mut tx).await.map_err(internal)?;
+            if result.rows_affected() != 1 {return Err(Code::CONFLICT);}
+            wvp_storage::db::query("DELETE FROM pending_proxy_stops WHERE node_id=? AND proxy_key=?")
+                .bind(media.node_id()).bind(key).execute(&mut tx).await.map_err(internal)?;
+            tx.commit().await.map_err(internal)?;
+            Ok(())
+        }.await;
+        if saved.is_err() && !media.del_stream_proxy(key).await {
+            tracing::error!(id, node = media.node_id(), "proxy compensation failed");
         }
-        Ok(())
+        saved
     }
 
     async fn start_error(&self, a: &App, id: &str, message: &str) -> Result<(), Code> {
@@ -650,7 +677,63 @@ impl StreamPool {
         Ok((stream_id, media))
     }
 
+    async fn cleanup_detached(&self, a: &App) -> Result<u64, Code> {
+        let tasks = wvp_storage::db::query(
+            "SELECT p.proxy_id,p.node_id,p.proxy_key,p.network_zone,p.retries FROM pending_proxy_stops p
+             JOIN media_nodes n ON n.id=p.node_id WHERE p.retry_at<=? AND n.enabled=1 AND n.status='online'
+             ORDER BY p.retry_at,p.node_id,p.proxy_key LIMIT 32",
+        ).bind(now_epoch()).fetch_all(&a.db).await.map_err(internal)?;
+        let mut failed = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for task in tasks {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let id: String = task.get("proxy_id");
+            let node: String = task.get("node_id");
+            let key: String = task.get("proxy_key");
+            let zone: String = task.get("network_zone");
+            let _guard = self.operation(&id).await;
+            // Recheck after waiting. A new start may have reclaimed this exact ZLM key.
+            let pending: bool = wvp_storage::db::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pending_proxy_stops WHERE node_id=? AND proxy_key=? AND proxy_id=?)",
+            ).bind(&node).bind(&key).bind(&id).fetch_one(&a.db).await.map_err(internal)?;
+            if !pending {
+                continue;
+            }
+            let reused: bool = wvp_storage::db::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM stream_proxies WHERE zlm_node=? AND proxy_key=?)",
+            )
+            .bind(&node)
+            .bind(&key)
+            .fetch_one(&a.db)
+            .await
+            .map_err(internal)?;
+            if !reused
+                && !(match a.media.healthy_media_by_id(&a.db, &node, &zone).await {
+                    Some(media) => media.del_stream_proxy(&key).await,
+                    None => false,
+                })
+            {
+                failed += 1;
+                wvp_storage::db::query("UPDATE pending_proxy_stops SET retries=retries+1,retry_at=? WHERE node_id=? AND proxy_key=?")
+                    .bind(retry_time(task.get("retries"))).bind(node).bind(key).execute(&a.db).await.map_err(internal)?;
+                continue;
+            }
+            wvp_storage::db::query(
+                "DELETE FROM pending_proxy_stops WHERE node_id=? AND proxy_key=?",
+            )
+            .bind(node)
+            .bind(key)
+            .execute(&a.db)
+            .await
+            .map_err(internal)?;
+        }
+        Ok(failed)
+    }
+
     pub async fn reconcile(&self, a: &App) -> Value {
+        let _pass = self.1.lock().await;
         let ids = match wvp_storage::db::query_scalar::<String>(
             "SELECT id FROM stream_proxies WHERE ((enabled=1 AND on_demand=0 AND status<>'paused') OR status='stop_pending') AND retry_at<=?",
         ).bind(now_epoch()).fetch_all(&a.db).await {
@@ -682,7 +765,11 @@ impl StreamPool {
                 }
             }
         }
-        json!({"checked":checked,"online":online,"reconnected":reconnected,"failed":failed})
+        let cleanup_failed = self.cleanup_detached(a).await.unwrap_or_else(|code| {
+            tracing::warn!(%code, "detached proxy cleanup failed");
+            1
+        });
+        json!({"cleanup_failed":cleanup_failed,"checked":checked,"online":online,"reconnected":reconnected,"failed":failed})
     }
 
     async fn reconcile_one(&self, a: &App, id: &str) -> Result<&'static str, Code> {
@@ -785,9 +872,8 @@ impl StreamPool {
         status: &str,
         message: &str,
     ) -> Result<(), Code> {
-        let delay = (15_i64 << retries.clamp(0, 5)).min(300);
         wvp_storage::db::query("UPDATE stream_proxies SET status=?,retries=?,retry_at=?,last_error=?,updated=CURRENT_TIMESTAMP WHERE id=?")
-            .bind(status).bind(retries+1).bind(now_epoch()+delay).bind(message).bind(id)
+            .bind(status).bind(retries+1).bind(retry_time(retries)).bind(message).bind(id)
             .execute(&a.db).await.map_err(internal)?;
         Ok(())
     }

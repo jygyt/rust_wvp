@@ -323,6 +323,41 @@ fn build_routed_media(
     )
 }
 
+pub(crate) async fn detach_node_proxies(db: &DbPool, node_id: &str) -> Result<(), Code> {
+    let mut tx = db.begin().await.map_err(internal)?;
+    // Queue the old key before releasing the binding. A pending manual cleanup
+    // already has a retry path and must retain its original binding.
+    wvp_storage::db::query(
+        "INSERT INTO pending_proxy_stops(node_id,proxy_key,proxy_id,network_zone)
+         SELECT zlm_node,proxy_key,id,network_zone FROM stream_proxies
+         WHERE zlm_node=? AND proxy_key<>'' AND status<>'stop_pending'
+         ON CONFLICT(node_id,proxy_key) DO NOTHING",
+    )
+    .bind(node_id)
+    .execute(&mut tx)
+    .await
+    .map_err(internal)?;
+    wvp_storage::db::query(
+        "UPDATE stream_proxies SET zlm_node='',proxy_key='',retry_at=0,
+         status=CASE WHEN status='paused' THEN 'paused' WHEN enabled=0 THEN 'disabled'
+         WHEN on_demand=0 THEN 'reconnecting' ELSE 'idle' END,updated=CURRENT_TIMESTAMP
+         WHERE zlm_node=? AND status<>'stop_pending'",
+    )
+    .bind(node_id)
+    .execute(&mut tx)
+    .await
+    .map_err(internal)?;
+    wvp_storage::db::query(
+        "UPDATE push_streams SET online=0,zlm_node='',updated=CURRENT_TIMESTAMP WHERE zlm_node=?",
+    )
+    .bind(node_id)
+    .execute(&mut tx)
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(())
+}
+
 async fn cleanup_node_orphans(
     db: &DbPool,
     presence: &sip::Shared,
@@ -330,7 +365,8 @@ async fn cleanup_node_orphans(
     record: Option<&crate::record::RecordPool>,
     talk: Option<&crate::talk::TalkPool>,
     node_id: &str,
-) -> usize {
+) -> Result<usize, Code> {
+    detach_node_proxies(db, node_id).await?;
     let mut evicted = live.evict_node(node_id).await;
     if let Some(rec) = record {
         evicted += rec.evict_node(node_id).await;
@@ -338,20 +374,6 @@ async fn cleanup_node_orphans(
     if let Some(tk) = talk {
         evicted += tk.evict_node(presence, node_id).await;
     }
-    // Detach permanent pull proxies bound to this offline node so reconcile fails them over.
-    let _ = wvp_storage::db::query(
-        "UPDATE stream_proxies SET zlm_node='',proxy_key='',status=CASE WHEN on_demand=0 AND enabled=1 THEN 'reconnecting' WHEN enabled=1 THEN 'idle' ELSE 'disabled' END,updated=CURRENT_TIMESTAMP WHERE zlm_node=?",
-    )
-    .bind(node_id)
-    .execute(db)
-    .await;
-    let _ = wvp_storage::db::query(
-        "UPDATE push_streams SET online=0,zlm_node='',updated=CURRENT_TIMESTAMP WHERE zlm_node=?",
-    )
-    .bind(node_id)
-    .execute(db)
-    .await;
-
     if let Ok(rows) = wvp_storage::db::query(
         "SELECT call_id,device_id,channel_code,from_header,to_header,remote_target,peer_addr,transport,cseq,established FROM active_dialogs WHERE zlm_node=?",
     )
@@ -384,7 +406,7 @@ async fn cleanup_node_orphans(
             // Keep the RTP cleanup record until its original node responds.
         }
     }
-    evicted
+    Ok(evicted)
 }
 
 fn scheduling_reason(node: &NodeRow, effective_sources: i64, total_ports: i64) -> String {
@@ -697,15 +719,15 @@ impl MediaPool {
         }
 
         let msg = format!("{reason}（连续失败 {next_failures}/{threshold}，已判定离线并回收会话）");
-        let _ = wvp_storage::db::query(
+        wvp_storage::db::query(
             "UPDATE media_nodes SET status='offline',consecutive_failures=?,active_streams=0,bandwidth_kbps=0,rtp_ports_used=0,last_error=?,updated=CURRENT_TIMESTAMP WHERE id=?",
         )
         .bind(next_failures)
         .bind(&msg)
         .bind(&node.id)
         .execute(db)
-        .await;
-        let evicted = cleanup_node_orphans(db, presence, live, record, talk, &node.id).await;
+        .await.map_err(internal)?;
+        let evicted = cleanup_node_orphans(db, presence, live, record, talk, &node.id).await?;
         Ok(("offline".into(), evicted))
     }
 
@@ -1614,7 +1636,7 @@ pub async fn update_node(
     tx.commit().await.map_err(internal)?;
 
     if !enabled {
-        let _ = cleanup_node_orphans(
+        cleanup_node_orphans(
             &a.db,
             &a.presence,
             &a.live,
@@ -1622,7 +1644,7 @@ pub async fn update_node(
             Some(&a.talk),
             &id,
         )
-        .await;
+        .await?;
     }
     audit::record(
         &a.db,
@@ -1690,7 +1712,7 @@ pub async fn delete_node(
     Path(id): Path<String>,
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
-    let _ = cleanup_node_orphans(
+    cleanup_node_orphans(
         &a.db,
         &a.presence,
         &a.live,
@@ -1698,7 +1720,7 @@ pub async fn delete_node(
         Some(&a.talk),
         &id,
     )
-    .await;
+    .await?;
     let res = wvp_storage::db::query("DELETE FROM media_nodes WHERE id=?")
         .bind(&id)
         .execute(&a.db)

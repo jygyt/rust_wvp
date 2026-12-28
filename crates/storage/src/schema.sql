@@ -331,6 +331,16 @@ CREATE TABLE IF NOT EXISTS media_nodes(
   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS pending_proxy_stops(
+  node_id TEXT NOT NULL REFERENCES media_nodes(id) ON DELETE CASCADE,
+  proxy_key TEXT NOT NULL,
+  proxy_id TEXT NOT NULL,
+  network_zone TEXT NOT NULL,
+  retries INTEGER NOT NULL DEFAULT 0,
+  retry_at BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY(node_id,proxy_key)
+);
+
 CREATE TABLE IF NOT EXISTS network_routes(
   id TEXT PRIMARY KEY,
   node_id TEXT NOT NULL REFERENCES media_nodes(id) ON DELETE CASCADE,

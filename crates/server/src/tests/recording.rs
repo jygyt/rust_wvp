@@ -451,3 +451,103 @@ async fn failed_binding_write_compensates_reconnect() {
     assert_eq!(result["reconnected"], 0);
     assert_eq!(f.b.count("delStreamProxy") + f.a.count("delStreamProxy"), 1);
 }
+
+#[tokio::test]
+async fn detached_proxy_survives_outage_and_retries_only_original_node() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    let db = &f.app.db;
+    query("UPDATE media_nodes SET status='offline' WHERE id='node-b'")
+        .execute(db)
+        .await
+        .unwrap();
+    query("UPDATE stream_proxies SET on_demand=0")
+        .execute(db)
+        .await
+        .unwrap();
+    crate::media_pool::detach_node_proxies(db, "node-b")
+        .await
+        .unwrap();
+    let report = f.app.streams.reconcile(&f.app).await;
+    assert_eq!(report["reconnected"], 1);
+    assert_eq!(f.a.count("addStreamProxy"), 1);
+    assert_eq!(f.b.count("delStreamProxy"), 0);
+    query("UPDATE media_nodes SET status='online' WHERE id='node-b'")
+        .execute(db)
+        .await
+        .unwrap();
+    f.b.refuse.store(true, Ordering::SeqCst);
+    let report = f.app.streams.reconcile(&f.app).await;
+    assert_eq!(report["checked"], 0);
+    assert_eq!(report["cleanup_failed"], 1);
+    f.b.refuse.store(false, Ordering::SeqCst);
+    query("UPDATE pending_proxy_stops SET retry_at=0")
+        .execute(db)
+        .await
+        .unwrap();
+    f.app.streams.reconcile(&f.app).await;
+    assert_eq!(f.b.count("delStreamProxy"), 2);
+    assert_eq!(f.a.count("delStreamProxy"), 0);
+    let left: i64 = query_scalar("SELECT COUNT(*) FROM pending_proxy_stops")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn detached_cleanup_skips_reused_key_and_keeps_pending_stops() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    let db = &f.app.db;
+    crate::media_pool::detach_node_proxies(db, "node-b")
+        .await
+        .unwrap();
+    query("UPDATE stream_proxies SET proxy_key='k',zlm_node='node-b',status='online'")
+        .execute(db)
+        .await
+        .unwrap();
+    f.app.streams.reconcile(&f.app).await;
+    assert_eq!(f.b.count("delStreamProxy"), 0);
+    query("UPDATE stream_proxies SET status='stop_pending'")
+        .execute(db)
+        .await
+        .unwrap();
+    crate::media_pool::detach_node_proxies(db, "node-b")
+        .await
+        .unwrap();
+    f.app.streams.reconcile(&f.app).await;
+    assert_eq!(f.b.count("delStreamProxy"), 1);
+}
+
+#[tokio::test]
+async fn concurrent_proxy_starts_create_one_binding() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    f.app.streams.stop_proxy_by_id(&f.app, "p").await.unwrap();
+    let (first, second) = tokio::join!(
+        f.app.streams.start_proxy_by_id(&f.app, "p"),
+        f.app.streams.start_proxy_by_id(&f.app, "p")
+    );
+    assert_eq!(first.unwrap(), "pulling");
+    assert_eq!(second.unwrap(), "pulling");
+    assert_eq!(f.a.count("addStreamProxy") + f.b.count("addStreamProxy"), 1);
+}
+
+#[tokio::test]
+async fn failed_cleanup_enqueue_does_not_lose_original_binding() {
+    let f = Fixture::new().await;
+    seed_proxy(&f).await;
+    let db = &f.app.db;
+    query("CREATE TRIGGER reject_detach BEFORE INSERT ON pending_proxy_stops BEGIN SELECT RAISE(ABORT,'test'); END").execute(db).await.unwrap();
+    assert!(
+        crate::media_pool::detach_node_proxies(db, "node-b")
+            .await
+            .is_err()
+    );
+    let key: String = query_scalar("SELECT proxy_key FROM stream_proxies WHERE zlm_node='node-b'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(key, "k");
+}
