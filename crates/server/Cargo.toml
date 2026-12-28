@@ -38,5 +38,6 @@ md-5 = "0.10"
 hmac = "0.12"
 
 [dev-dependencies]
+wvp-tools = { path = "../tools" }
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["test-util"] }

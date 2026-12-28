@@ -9781,3 +9781,4 @@ async fn postgres_directory_pages_and_scopes() {
 mod recording;
 mod media_scheduling;
 mod onvif_zones;
+mod real_sip_stress;

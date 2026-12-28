@@ -1684,8 +1684,12 @@ fn configured_allowed_hosts() -> Vec<String> {
 }
 
 fn router(a: App) -> Router {
+    router_with_allowed_hosts(a, configured_allowed_hosts())
+}
+
+fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
     let metrics_for_mw = a.metrics.clone();
-    let allowed_hosts = Arc::new(configured_allowed_hosts());
+    let allowed_hosts = Arc::new(hosts);
     Router::new()
         .route("/api/v1/me", get(auth::me))
         .route("/api/v1/events", get(events::sse_stream))
