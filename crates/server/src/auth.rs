@@ -1263,12 +1263,27 @@ pub async fn update_user_access(
     tx.commit().await.map_err(internal)?;
 
     if p.disabled {
-        let _ = a.auth.manager.kick_out("login", &username).await;
+        let kicked = a.auth.manager.kick_out("login", &username).await;
         a.live.revoke_account(&username).await;
         a.record.revoke_account(&username).await;
         a.talk.revoke_account(&a.presence, &username).await;
-        let _ = a.auth.manager.set_permissions(&username, Vec::new()).await;
+        let cleared = a.auth.manager.set_permissions(&username, Vec::new()).await;
         a.events.notify_auth_changed(&username);
+        if kicked.is_err() || cleared.is_err() {
+            crate::audit::record(
+                &a.db,
+                &actor,
+                "rbac.user.disable_partial",
+                &username,
+                &format!(
+                    "kick_ok={} permissions_cleared={}",
+                    kicked.is_ok(),
+                    cleared.is_ok()
+                ),
+            )
+            .await;
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
     } else {
         sync_and_reconcile_user(&a, &username).await?;
     }
@@ -1306,11 +1321,22 @@ pub async fn kick_user(
     if !exists {
         return Err(Code::NOT_FOUND);
     }
-    let _ = a.auth.manager.kick_out("login", &username).await;
+    let kicked = a.auth.manager.kick_out("login", &username).await;
     let revoked = a.live.revoke_account(&username).await;
     let revoked_playbacks = a.record.revoke_account(&username).await;
     a.talk.revoke_account(&a.presence, &username).await;
     a.events.notify_auth_changed(&username);
+    if kicked.is_err() {
+        crate::audit::record(
+            &a.db,
+            &caller,
+            "rbac.user.kick_failed",
+            &username,
+            "session revocation failed",
+        )
+        .await;
+        return Err(Code::SERVICE_UNAVAILABLE);
+    }
     crate::audit::record(
         &a.db,
         &caller,
