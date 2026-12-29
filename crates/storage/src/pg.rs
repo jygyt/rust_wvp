@@ -32,23 +32,102 @@ fn glob_to_like(pattern: &str) -> String {
     out
 }
 
+pub(crate) const PG_UPGRADE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("devices", "manufacturer", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "model", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "firmware", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "max_channels", "INTEGER NOT NULL DEFAULT 0"),
+    ("devices", "device_status", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "device_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "rtp_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "strict_ssrc", "INTEGER"),
+    ("devices", "info_updated", "TEXT"),
+    ("devices", "status_updated", "TEXT"),
+    ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+    ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+    ("devices", "lease_epoch", "BIGINT NOT NULL DEFAULT 0"),
+    ("devices", "gb_version", "TEXT NOT NULL DEFAULT '2016'"),
+    ("devices", "gb35114_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("devices", "sgcc_b_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+    ("channels", "ptz_type", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels", "resolution", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "ext_2022_json", "TEXT NOT NULL DEFAULT '{}'"),
+    (
+        "active_dialogs",
+        "session_kind",
+        "TEXT NOT NULL DEFAULT 'live'",
+    ),
+    ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+    ("active_dialogs", "lease_epoch", "BIGINT NOT NULL DEFAULT 0"),
+    ("active_dialogs", "stream_gen", "BIGINT NOT NULL DEFAULT 0"),
+    (
+        "cloud_records",
+        "storage_kind",
+        "TEXT NOT NULL DEFAULT 'local'",
+    ),
+    ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "cloud_records",
+        "archive_status",
+        "TEXT NOT NULL DEFAULT 'local'",
+    ),
+    ("cloud_records", "local_copy", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "cloud_records",
+        "storage_id",
+        "TEXT NOT NULL DEFAULT 'default'",
+    ),
+    ("cloud_records", "record_tag", "TEXT NOT NULL DEFAULT ''"),
+    ("s3_targets", "direct_play", "INTEGER NOT NULL DEFAULT 0"),
+    ("s3_targets", "public_endpoint", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "s3_targets",
+        "auto_upload_local",
+        "INTEGER NOT NULL DEFAULT 1",
+    ),
+    ("s3_upload_jobs", "lease", "TEXT NOT NULL DEFAULT ''"),
+    ("media_nodes", "maintenance", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "media_nodes",
+        "consecutive_failures",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "media_nodes",
+        "fail_threshold",
+        "INTEGER NOT NULL DEFAULT 3",
+    ),
+    (
+        "stream_proxies",
+        "network_zone",
+        "TEXT NOT NULL DEFAULT 'lan'",
+    ),
+    ("stream_proxies", "retry_at", "BIGINT NOT NULL DEFAULT 0"),
+    ("stream_proxies", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "push_streams",
+        "network_zone",
+        "TEXT NOT NULL DEFAULT 'lan'",
+    ),
+    ("push_streams", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "onvif_devices",
+        "network_zone",
+        "TEXT NOT NULL DEFAULT 'lan'",
+    ),
+];
+
 pub async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA_PG_SQL).execute(pool).await?;
+    for &(table, col, def) in PG_UPGRADE_COLUMNS {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {def}");
+        sqlx::query(&alter).execute(pool).await?;
+    }
     for stmt in [
-        "ALTER TABLE cloud_records ADD COLUMN IF NOT EXISTS storage_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE cloud_records ADD COLUMN IF NOT EXISTS record_tag TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE s3_targets ADD COLUMN IF NOT EXISTS public_endpoint TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE s3_targets ADD COLUMN IF NOT EXISTS auto_upload_local INTEGER NOT NULL DEFAULT 1",
-        "ALTER TABLE s3_upload_jobs ADD COLUMN IF NOT EXISTS lease TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS maintenance INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS fail_threshold INTEGER NOT NULL DEFAULT 3",
-        "ALTER TABLE stream_proxies ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
-        "ALTER TABLE stream_proxies ADD COLUMN IF NOT EXISTS retry_at BIGINT NOT NULL DEFAULT 0",
-        "ALTER TABLE stream_proxies ADD COLUMN IF NOT EXISTS zlm_node TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE push_streams ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
-        "ALTER TABLE push_streams ADD COLUMN IF NOT EXISTS zlm_node TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE onvif_devices ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
+        "CREATE INDEX IF NOT EXISTS idx_cloud_records_local_copy ON cloud_records(local_copy,start_time) WHERE local_copy=1",
         "CREATE INDEX IF NOT EXISTS idx_cloud_records_storage_expiry ON cloud_records(storage_id, storage_kind, start_time)",
         "CREATE INDEX IF NOT EXISTS idx_cloud_records_local_cleanup ON cloud_records(storage_kind, archive_status, start_time)",
         "CREATE INDEX IF NOT EXISTS idx_cloud_records_start_id ON cloud_records(start_time DESC, id DESC)",
@@ -63,6 +142,7 @@ pub async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_media_nodes_status_zone ON media_nodes(enabled, maintenance, status, network_zone)",
         "CREATE INDEX IF NOT EXISTS idx_record_plans_enabled_rec ON record_plans(enabled, recording)",
         "INSERT INTO s3_targets(id,enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) SELECT 'default',enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days FROM s3_config WHERE id=1 ON CONFLICT(id) DO NOTHING",
+        crate::RESTORE_LOCAL_COPIES,
     ] {
         sqlx::query(stmt).execute(pool).await?;
     }

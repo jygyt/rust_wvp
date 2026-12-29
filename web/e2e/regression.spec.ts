@@ -82,6 +82,54 @@ test.describe.serial("Rust WVP Browser Regression Suite", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
   });
 
+  test("S3 selection ignores stale responses and failed loads cannot be saved", async ({ page }, info) => {
+    await loginAs(page, "admin", ADMIN_PASS);
+    await page.getByRole("button", { name: /计划录像/ }).first().click();
+    const targets = ["default", "east", "west"].map((id) => ({
+      id, enabled: true, endpoint: `https://${id}.example.invalid`, bucket: id, record_count: 0,
+    }));
+    let failEast = false;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/cloud-records/s3/config?*", async (route) => {
+      const id = new URL(route.request().url()).searchParams.get("id");
+      if (id === "east") {
+        if (failEast) return route.fulfill({ status: 503 });
+        await waiting;
+      }
+      const target = targets.find((t) => t.id === id);
+      await route.fulfill({ json: { ...target, targets, routes: [], access_key: "demo",
+        prefix: "record/", remote_retention_days: 30, path_style: true } });
+    });
+    await page.getByRole("button", { name: "存储与归档" }).click();
+    const east = page.getByRole("button", { name: /east/ }).first();
+    await east.click();
+    await expect(page.getByText("正在加载 east 的配置…")).toBeVisible();
+    await page.getByRole("button", { name: /west/ }).first().click();
+    release();
+    const endpoint = page.getByLabel(/内网 Endpoint 地址/);
+    await expect(endpoint).toHaveValue("https://west.example.invalid");
+    for (const theme of ["浅色","深色"]) {
+      await page.getByRole("button", { name: theme + "主题", exact: true }).click();
+      for (const width of [1440,1280,1024,390]) {
+        await page.setViewportSize({width,height:900});
+        await expect(endpoint).toHaveValue("https://west.example.invalid");
+        const header = page.locator(".rec-box-head").filter({hasText:"S3 / MinIO"});
+        expect(await header.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(2);
+        await page.screenshot({path:info.outputPath(`s3-${theme}-${width}.png`)});
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(2);
+      }
+      await page.setViewportSize({width:1440,height:900});
+    }
+    failEast = true;
+    await east.click();
+    await expect(page.getByRole("button", {name:"重新加载 east"})).toBeVisible();
+    await expect(page.getByRole("button", {name:"保存节点配置"})).toHaveCount(0);
+    failEast = false;
+    await page.getByRole("button", {name:"重新加载 east"}).press("Enter");
+    await expect(endpoint).toHaveValue("https://east.example.invalid");
+  });
+
   test("Storage operations: capacity, stale data, responsive alerts and plan drill-down", async ({ page }, info) => {
     await loginAs(page, "admin", ADMIN_PASS);
     await page.getByRole("button", { name: /计划录像/ }).first().click();

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Cloud,
   Plus,
@@ -23,6 +23,8 @@ type TargetSummary = {
   bucket: string;
   remote_retention_days: number;
   record_count: number;
+  pending_jobs?: number;
+  failed_jobs?: number;
 };
 
 type RouteRow = {
@@ -119,6 +121,11 @@ export function S3StorageSettings({
 
   const [jobs, setJobs] = useState<S3JobRow[]>([]);
   const [busy, setBusy] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const reqSeq = useRef(0);
+  const [loading, setLoading] = useState(true);
+  const [loadedId, setLoadedId] = useState<string | null>(null);
+  const ready = creating || loadedId === selectedId;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -144,47 +151,59 @@ export function S3StorageSettings({
   }, []);
 
   const load = useCallback(
-    async (targetId = selectedId) => {
+    async (targetId: string) => {
+      request.current?.abort();
+      const seq = ++reqSeq.current;
+      const controller = new AbortController();
+      request.current = controller;
+      const { signal } = controller;
+      setLoading(true);
+      setLoadedId(null);
+      setError("");
       try {
         const [cRes, jRes] = await Promise.all([
-          fetch(`/api/v1/cloud-records/s3/config?id=${encodeURIComponent(targetId)}`),
-          fetch("/api/v1/cloud-records/s3/jobs"),
+          fetch(`/api/v1/cloud-records/s3/config?id=${encodeURIComponent(targetId)}`, { signal }),
+          fetch("/api/v1/cloud-records/s3/jobs", { signal }),
         ]);
-        if (cRes.ok) {
-          const c = (await cRes.json()) as S3ConfigDto;
-          applyConfig(c);
-          const enabledFirst =
-            c.targets?.find((t) => t.enabled)?.id ??
-            c.targets?.[0]?.id ??
-            "default";
+        const config: S3ConfigDto | null = cRes.ok ? await cRes.json() : null;
+        const queue: S3JobRow[] | null = jRes.ok ? await jRes.json() : null;
+        if (signal.aborted || reqSeq.current !== seq) return;
+        if (config) {
+          applyConfig(config);
+          setLoadedId(targetId);
+          const enabledFirst = config.targets?.find((t) => t.enabled)?.id ?? "default";
           setRouteTarget((prev) =>
-            c.targets?.some((t) => t.id === prev) ? prev : enabledFirst,
+            config.targets?.some((t) => t.id === prev && t.enabled) ? prev : enabledFirst,
           );
         }
-        if (jRes.ok) {
-          setJobs((await jRes.json()) as S3JobRow[]);
-        }
-        if (!cRes.ok || !jRes.ok) {
+        if (queue) setJobs(queue);
+        if (!config || !queue) {
           setError(
             cRes.status === 403 || jRes.status === 403
               ? "没有查看对象存储配置的权限"
               : "加载对象存储配置或上传队列失败",
           );
-        } else {
-          setError("");
         }
       } catch {
-        setError("无法加载对象存储配置");
+        if (!signal.aborted && reqSeq.current === seq) {
+          setError("无法加载对象存储配置");
+        }
+      } finally {
+        if (!signal.aborted && reqSeq.current === seq) setLoading(false);
       }
     },
-    [applyConfig, selectedId],
+    [applyConfig],
   );
 
   useEffect(() => {
-    void load(selectedId);
-  }, [load, selectedId]);
+    void load("default");
+    return () => request.current?.abort();
+  }, [load]);
 
   function startCreate() {
+    request.current?.abort();
+    reqSeq.current += 1;
+    setLoading(false);
     setCreating(true);
     setNewTargetId("");
     setHasRecords(false);
@@ -208,18 +227,16 @@ export function S3StorageSettings({
   }
 
   function selectTarget(id: string) {
-    const reloadSame = creating || id === selectedId;
     setCreating(false);
     setSelectedId(id);
     setError("");
     setNotice("");
-    if (reloadSame) {
-      void load(id);
-    }
+    void load(id);
   }
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    if (busy || loading || !ready) return;
     const targetId = creating ? newTargetId.trim() : selectedId;
     if (!TARGET_ID_RE.test(targetId)) {
       setError("存储节点 ID 仅允许 1-64 位字母、数字、下划线或连字符");
@@ -253,7 +270,7 @@ export function S3StorageSettings({
       if (!res.ok) {
         throw Error(
           res.status === 409
-            ? "该节点已关联历史录像，禁止修改内网 Endpoint、Bucket 或 Path-Style（可新建节点承接新录像）"
+            ? "请检查同一存储桶的内外网地址是否与已启用节点重复。已关联录像的节点不能更改内网地址、桶或寻址方式。"
             : res.status === 400
               ? "请检查内网/对外 Endpoint（HTTP 须勾选明文）、Bucket、AccessKey 与 SecretKey"
               : res.status === 403
@@ -410,12 +427,12 @@ export function S3StorageSettings({
   return (
     <div className="rec-tables">
       <div className="rec-box">
-        <div className="rec-box-head">
+        <div className="rec-box-head flex-wrap gap-2">
           <h3 className="inline-flex items-center gap-1.5">
-            <Cloud size={15} /> S3 / MinIO 多存储节点与直连回放（AWS SigV4）
+            <Cloud size={15} /> S3 / MinIO 存储节点与回放
           </h3>
           {canManage && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
                 variant="outline"
@@ -427,10 +444,10 @@ export function S3StorageSettings({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={busy || creating || loading}
                 onClick={() => void syncNow()}
               >
-                <RefreshCw size={13} /> 立即同步与远端清理
+                <RefreshCw size={13} /> 同步并清理过期录像
               </Button>
             </div>
           )}
@@ -457,11 +474,12 @@ export function S3StorageSettings({
             {targets.length === 0 ? (
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => selectTarget("default")}
                 className="text-left px-3 py-2 rounded-md border border-[var(--primary)] bg-[var(--primary)]/10"
               >
                 <div className="mono font-medium">default</div>
-                <div className="text-[11px] text-[var(--muted-foreground)]">
+                <div className="text-xs text-[var(--muted-foreground)]">
                   尚未配置
                 </div>
               </button>
@@ -472,12 +490,14 @@ export function S3StorageSettings({
                   <button
                     key={t.id}
                     type="button"
+                    disabled={busy}
+                    aria-pressed={active}
                     onClick={() => selectTarget(t.id)}
                     className={
                       "min-w-[168px] lg:min-w-0 text-left px-3 py-2 rounded-md border transition-colors " +
                       (active
                         ? "border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--foreground)]"
-                        : "border-[var(--border)] hover:bg-[var(--muted)]/50 text-[var(--foreground)]")
+                        : "border-[var(--border)] hover:bg-[var(--hover-bg)]/50 text-[var(--foreground)]")
                     }
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -490,7 +510,7 @@ export function S3StorageSettings({
                         {t.enabled ? "已启用" : "停用"}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between gap-1 text-[11px] text-[var(--muted-foreground)]">
+                    <div className="mt-1 flex items-center justify-between gap-1 text-xs text-[var(--muted-foreground)]">
                       <span className="mono truncate">
                         {t.bucket || "未填 Bucket"}
                       </span>
@@ -500,13 +520,23 @@ export function S3StorageSettings({
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1">
                       {t.direct_play && (
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] text-xs">
                           307 直连
                         </span>
                       )}
                       {!t.auto_upload_local && (
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--muted)] text-[var(--muted-foreground)] text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] text-[var(--muted-foreground)] text-xs">
                           仅 ZLM 直传
+                        </span>
+                      )}
+                      {(t.pending_jobs ?? 0) > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--warning)]/15 text-[var(--warning)] mono text-xs">
+                          待传 {t.pending_jobs}
+                        </span>
+                      )}
+                      {(t.failed_jobs ?? 0) > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--destructive)]/15 text-[var(--destructive)] mono text-xs">
+                          失败 {t.failed_jobs}
                         </span>
                       )}
                     </div>
@@ -517,7 +547,17 @@ export function S3StorageSettings({
           </div>
 
           {/* Selected / new target configuration form */}
-          <form onSubmit={save} className="flex-1 flex flex-col gap-3 min-w-0">
+          {!ready && (
+            <div className="flex-1 min-w-0 py-2 text-muted-foreground" role="status">
+              {loading ? `正在加载 ${selectedId} 的配置…` : (
+                <Button size="sm" variant="outline" onClick={() => void load(selectedId)}>
+                  <RefreshCw size={13} /> 重新加载 {selectedId}
+                </Button>
+              )}
+            </div>
+          )}
+          {ready && <form onSubmit={save} className="flex-1 min-w-0">
+            <fieldset disabled={busy} className="flex flex-col gap-3 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
               <div className="flex items-center gap-2">
                 {creating ? (
@@ -533,21 +573,21 @@ export function S3StorageSettings({
                   </label>
                 ) : (
                   <>
-                    <span className="font-medium text-sm mono">{selectedId}</span>
+                    <span className="font-medium text-sm mono break-all">{selectedId}</span>
                     {hasRecords && (
-                      <span className="px-1.5 py-0.5 rounded border border-[var(--border)] text-[11px] text-[var(--muted-foreground)]">
+                      <span className="px-1.5 py-0.5 rounded border border-[var(--border)] text-xs text-[var(--muted-foreground)]">
                         已绑定历史录像 · 寻址字段锁定
                       </span>
                     )}
                   </>
                 )}
               </div>
-              <span className="text-[11px] text-[var(--muted-foreground)]">
-                ZLM 直传录像按内网 Endpoint + Bucket 自动匹配入库
+              <span className="text-xs text-[var(--muted-foreground)]">
+                同一存储桶的内外网地址不能与其他已启用节点重复
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3 items-end">
               <label className="flex flex-col gap-1 font-medium text-muted-foreground">
                 内网 Endpoint 地址（匹配 ZLM Hook）
                 <Input
@@ -680,7 +720,7 @@ export function S3StorageSettings({
                     if (!checked) setDeleteLocal(false);
                   }}
                 />
-                同时归档本机本地录像（纯 ZLM 直传节点建议关闭）
+                同时归档本机录像（仅使用 ZLM 直传时可关闭）
               </label>
               <label className="flex items-center gap-1.5">
                 <input
@@ -694,7 +734,7 @@ export function S3StorageSettings({
             </div>
 
             {canManage && (
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border)]">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--border)]">
                 {creating && (
                   <Button
                     type="button"
@@ -721,18 +761,19 @@ export function S3StorageSettings({
                 </Button>
               </div>
             )}
-          </form>
+            </fieldset>
+          </form>}
         </div>
       </div>
 
       {/* Local fallback routing rules */}
       <div className="rec-box">
-        <div className="rec-box-head">
+        <div className="rec-box-head flex-wrap gap-2">
           <h3 className="inline-flex items-center gap-1.5">
-            <Route size={15} /> 本机本地录像归档路由 ({routes.length})
+            <Route size={15} /> 本机录像归档路由 ({routes.length})
           </h3>
           <span className="text-xs text-[var(--muted-foreground)]">
-            仅对本机回落上传生效；ZLM 直传录像按 Endpoint + Bucket 自动绑定
+            仅用于本机录像。ZLM 直传按地址和存储桶匹配。
           </span>
         </div>
         {canManage && (
@@ -779,7 +820,7 @@ export function S3StorageSettings({
             <Button
               size="sm"
               variant="outline"
-              disabled={busy || enabledTargets.length === 0}
+              disabled={busy || creating || loading || !ready || enabledTargets.length === 0}
             >
               绑定路由
             </Button>
@@ -813,7 +854,7 @@ export function S3StorageSettings({
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={busy}
+                          disabled={busy || creating || loading || !ready}
                           onClick={() => void removeRoute(r)}
                         >
                           <Trash2 size={12} /> 移除
@@ -830,7 +871,7 @@ export function S3StorageSettings({
 
       {/* Local fallback upload queue */}
       <div className="rec-box">
-        <div className="rec-box-head">
+        <div className="rec-box-head flex-wrap gap-2">
           <h3>本机归档上传队列 ({jobs.length})</h3>
         </div>
         <div className="scroll">

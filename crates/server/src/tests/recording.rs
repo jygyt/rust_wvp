@@ -929,6 +929,10 @@ async fn zlm_s3_hook_ingests_registered_target_directly_and_rejects_unknown_or_t
         )
         .await;
         assert_eq!(r.status(), Code::OK);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], 400);
         let cnt: i64 = query_scalar("SELECT COUNT(*) FROM cloud_records WHERE file_name=?")
             .bind(fname)
             .fetch_one(&f.app.db)
@@ -1329,4 +1333,612 @@ async fn s3_expiry_query_uses_composite_index_and_throttles_idle_scans() {
         plan_text.contains("start_time<?"),
         "expiry query must bind an indexed start_time range predicate: {plan_text}"
     );
+}
+
+#[tokio::test]
+async fn s3_late_hook_survives_stop_and_failed_writes_replay_once() {
+    let mut f = Fixture::new().await;
+    f.app.hook = Some(("h".repeat(32), "node-b".into()));
+    let db = &f.app.db;
+    assert_eq!(f.tick().await["started"], 1);
+    let stream: String =
+        query_scalar("SELECT stream_id FROM record_stream_bindings WHERE node_id='node-b'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    query("UPDATE record_plans SET enabled=0")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["stopped"], 1);
+    f.app.live.evict_node("node-b").await;
+    query("DELETE FROM active_dialogs")
+        .execute(db)
+        .await
+        .unwrap();
+    query("INSERT INTO s3_targets(id,enabled,endpoint,bucket) VALUES('late',1,'https://store.invalid','video')").execute(db).await.unwrap();
+    let send = |stream: &str, name: &str| {
+        let app = f.app.clone();
+        let body = json!({"mediaServerId":"node-b","app":"rtp","vhost":"__defaultVhost__","stream":stream,
+            "file_name":name,"file_path":format!("s3://video/{name}"),"file_size":12345,
+            "start_time":1798500000,"time_len":600,"storage_type":"s3",
+            "s3_endpoint":"https://store.invalid","s3_bucket":"video","s3_object_key":name});
+        async move {
+            router(app)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/hooks/zlm/on_record_mp4")
+                        .header("content-type", "application/json")
+                        .header("x-wvp-hook", "h".repeat(32))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(send(&stream, "late.mp4").await, Code::OK);
+    query("CREATE TRIGGER fail_index BEFORE INSERT ON cloud_records BEGIN SELECT RAISE(ABORT,'forced write failure'); END").execute(db).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(send(&stream, "retry.mp4").await, Code::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(
+        query_scalar::<i64>("SELECT COUNT(*) FROM pending_record_hooks")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        1
+    );
+    query("DROP TRIGGER fail_index").execute(db).await.unwrap();
+    query("UPDATE pending_record_hooks SET retry_at=1")
+        .execute(db)
+        .await
+        .unwrap();
+    crate::hook::retry_record_hooks(&f.app).await.unwrap();
+    assert_eq!(send(&stream, "retry.mp4").await, Code::OK);
+    assert_eq!(
+        query_scalar::<i64>(
+            "SELECT COUNT(*) FROM cloud_records WHERE channel_id='ch' AND storage_id='late'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        query_scalar::<i64>("SELECT COUNT(*) FROM pending_record_hooks")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
+    );
+    query("UPDATE record_stream_bindings SET expires_at=1")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(send(&stream, "orphan.mp4").await, Code::SERVICE_UNAVAILABLE);
+    assert_eq!(send(&stream, "retry.mp4").await, Code::OK);
+    let summary = f.app.cloud_record.storage_summary(db).await.unwrap();
+    assert_eq!(summary["pending_record_hooks"], 1);
+    assert_eq!(summary["manual_recovery_hooks"], 0);
+    query("UPDATE pending_record_hooks SET retry_at=1,expires_at=1")
+        .execute(db)
+        .await
+        .unwrap();
+    crate::hook::retry_record_hooks(&f.app).await.unwrap();
+    assert_eq!(
+        query_scalar::<i64>("SELECT retry_at FROM pending_record_hooks")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
+    );
+    let summary_after = f.app.cloud_record.storage_summary(db).await.unwrap();
+    assert_eq!(summary_after["pending_record_hooks"], 0);
+    assert_eq!(summary_after["manual_recovery_hooks"], 1);
+}
+
+#[tokio::test]
+async fn s3_hook_resolves_media_node_alias_and_rejects_empty_filename() {
+    let mut f = Fixture::new().await;
+    f.app.hook = Some(("h".repeat(32), "env-fallback".into()));
+    let db = &f.app.db;
+    query("UPDATE media_nodes SET zlm_node_id='zlm-real-b' WHERE id='node-b'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["started"], 1);
+    let stream: String =
+        query_scalar("SELECT stream_id FROM record_stream_bindings WHERE node_id='node-b'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    query("UPDATE record_plans SET enabled=0")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["stopped"], 1);
+    f.app.live.evict_node("node-b").await;
+    query("DELETE FROM active_dialogs")
+        .execute(db)
+        .await
+        .unwrap();
+    query("INSERT INTO s3_targets(id,enabled,endpoint,bucket) VALUES('alias-target',1,'https://alias.invalid','video')")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // ZLM sends its own mediaServerId (`zlm-real-b`) rather than WVP's media_nodes.id (`node-b`).
+    let ok_res = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/hooks/zlm/on_record_mp4")
+                .header("content-type", "application/json")
+                .header("x-wvp-hook", "h".repeat(32))
+                .body(Body::from(
+                    json!({
+                        "mediaServerId": "zlm-real-b",
+                        "app": "rtp",
+                        "vhost": "__defaultVhost__",
+                        "stream": stream,
+                        "file_name": "alias-late.mp4",
+                        "file_path": "s3://video/alias-late.mp4",
+                        "file_size": 2048,
+                        "start_time": 1798500100,
+                        "time_len": 60.0,
+                        "storage_type": "s3",
+                        "s3_endpoint": "https://alias.invalid",
+                        "s3_bucket": "video",
+                        "s3_object_key": "clips/alias-late.mp4"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), Code::OK);
+    let ok_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ok_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_body["code"], 0);
+    assert_eq!(
+        query_scalar::<i64>(
+            "SELECT COUNT(*) FROM cloud_records WHERE channel_id='ch' AND file_name='alias-late.mp4' AND storage_id='alias-target'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        1
+    );
+
+    // Empty file_name is a client error (code 400) and must never enter pending_record_hooks.
+    let bad_res = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/hooks/zlm/on_record_mp4")
+                .header("content-type", "application/json")
+                .header("x-wvp-hook", "h".repeat(32))
+                .body(Body::from(
+                    json!({
+                        "mediaServerId": "zlm-real-b",
+                        "app": "rtp",
+                        "vhost": "__defaultVhost__",
+                        "stream": stream,
+                        "file_name": "   ",
+                        "file_path": "s3://video/empty",
+                        "file_size": 0,
+                        "start_time": 1798500200,
+                        "time_len": 1.0,
+                        "storage_type": "s3",
+                        "s3_endpoint": "https://alias.invalid",
+                        "s3_bucket": "video",
+                        "s3_object_key": "clips/empty.mp4"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), Code::OK);
+    let bad_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bad_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_body["code"], 400);
+    assert_eq!(
+        query_scalar::<i64>("SELECT COUNT(*) FROM pending_record_hooks")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn s3_conflicting_endpoint_aliases_fail_closed_for_new_and_legacy_nodes() {
+    let f = Fixture::new().await;
+    check_target_aliases(&f.app, &f.admin).await;
+
+    // Also exercise real multi-connection WAL SQLite where BEGIN IMMEDIATE prevents 500 snapshot conflicts.
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("wal-s3-aliases.db");
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        db_file.to_string_lossy().replace('\\', "/")
+    );
+    let wal_app = init(&url).await.unwrap();
+    let wal_admin = cookie(
+        &call(
+            &wal_app,
+            "login",
+            "",
+            Some(json!({"password":"Test-only-credential","setup":true})),
+        )
+        .await,
+    );
+    check_target_aliases(&wal_app, &wal_admin).await;
+    wal_app.db.close().await;
+
+    wvp_storage::conformance::with_test_postgres(|pool| async move {
+        let app = init_with_db(DbPool::Postgres(pool), None).await.unwrap();
+        let admin = call(
+            &app,
+            "login",
+            "",
+            Some(json!({"password":"Test-only-credential","setup":true})),
+        )
+        .await;
+        let cookie = admin.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        check_target_aliases(&app, cookie).await;
+    })
+    .await;
+}
+
+async fn check_target_aliases(app: &App, admin: &str) {
+    let save = |id: &str, ep: &str, public: &str| {
+        call(
+            app,
+            "cloud-records/s3/config",
+            admin,
+            Some(json!({
+                "id":id,"enabled":true,"endpoint":ep,"public_endpoint":public,"bucket":"video",
+                "access_key":"test","secret_key":"only-a-test","remote_retention_days":1
+            })),
+        )
+    };
+    let (a, b) = tokio::join!(
+        save("one", "https://Store.invalid:443/", "https://vod.invalid"),
+        save("two", "https://store.invalid", "https://vod.invalid")
+    );
+    assert!(matches!(
+        (a.status(), b.status()),
+        (Code::OK, Code::CONFLICT) | (Code::CONFLICT, Code::OK)
+    ));
+    assert_eq!(
+        save("three", "https://vod.invalid", "").await.status(),
+        Code::CONFLICT
+    );
+    assert_eq!(
+        save("four", "https://other.invalid", "https://store.invalid/")
+            .await
+            .status(),
+        Code::CONFLICT
+    );
+    query("INSERT INTO s3_targets(id,enabled,endpoint,bucket) VALUES('legacy',1,'https://store.invalid','video')").execute(&app.db).await.unwrap();
+    assert_eq!(
+        crate::s3_archive::match_registered_target(&app.db, "https://store.invalid", "", "video")
+            .await,
+        Err(Code::CONFLICT)
+    );
+}
+
+#[tokio::test]
+async fn s3_expiring_either_copy_preserves_the_remaining_recording() {
+    let (f, dir) = cleanup_fixture(0).await;
+    let db = &f.app.db;
+    for (name, expired) in [("remote.mp4", true), ("local.mp4", false)] {
+        std::fs::write(dir.path().join(name), [0; 40]).unwrap();
+        insert_clip(&f, name, expired, 40).await;
+    }
+    query("UPDATE cloud_records SET storage_kind='s3',archive_status='archived',local_copy=1,object_key=file_name").execute(db).await.unwrap();
+    query("INSERT INTO s3_upload_jobs(record_id,object_key,status) SELECT id,object_key,'completed' FROM cloud_records").execute(db).await.unwrap();
+    assert_eq!(
+        f.app.cloud_record.storage_summary(db).await.unwrap()["total_bytes"],
+        80
+    );
+    let result = f.tick().await;
+    assert_eq!(result["total_bytes"], 40);
+    assert!(!dir.path().join("remote.mp4").exists());
+    assert_eq!(query_scalar::<i64>("SELECT COUNT(*) FROM cloud_records WHERE id='remote.mp4' AND storage_kind='s3' AND local_copy=0 AND file_path=''").fetch_one(db).await.unwrap(),1);
+    for name in ["local.mp4", "remote.mp4"] {
+        assert_eq!(
+            crate::s3_archive::finish_remote_expiry(db, name, "default", name)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        query_scalar::<i64>("SELECT COUNT(*) FROM s3_upload_jobs")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        query_scalar::<String>("SELECT storage_kind FROM cloud_records")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        "local"
+    );
+    assert!(dir.path().join("local.mp4").exists());
+    assert_eq!(
+        call(&f.app, "cloud-records/local.mp4/file", &f.admin, None)
+            .await
+            .status(),
+        Code::OK
+    );
+}
+
+#[tokio::test]
+async fn s3_archive_workers_isolate_slow_target_and_report_backlog() {
+    let (f, dir) = cleanup_fixture(0).await;
+    let db = &f.app.db;
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let slow_notify = slow_started.clone();
+
+    let payload = b"0123456789ABCDEF0123456789ABCDEF";
+    let payload_len = payload.len().to_string();
+    let head_len = payload_len.clone();
+    let mock = Router::new()
+        .route(
+            "/slow-bucket/{*key}",
+            axum::routing::put(move || {
+                let notify = slow_notify.clone();
+                async move {
+                    notify.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Code::OK
+                }
+            }),
+        )
+        .route(
+            "/fast-bucket/{*key}",
+            axum::routing::put(|| async { Code::OK }).head(move || {
+                let len = head_len.clone();
+                async move {
+                    axum::http::Response::builder()
+                        .status(Code::OK)
+                        .header(header::CONTENT_LENGTH, len)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    for (id, bucket) in [("slow", "slow-bucket"), ("fast", "fast-bucket")] {
+        let save = call(
+            &f.app,
+            "cloud-records/s3/config",
+            &f.admin,
+            Some(json!({
+                "id": id,
+                "enabled": true,
+                "auto_upload_local": true,
+                "delete_local_after_upload": false,
+                "endpoint": format!("http://{addr}"),
+                "region": "us-east-1",
+                "bucket": bucket,
+                "access_key": "test-ak",
+                "secret_key": "test-sk",
+                "path_style": true,
+                "allow_plain_http": true,
+                "remote_retention_days": 0
+            })),
+        )
+        .await;
+        assert_eq!(save.status(), Code::OK);
+    }
+
+    for (rec, target, key) in [
+        ("slow.mp4", "slow", "wvp/ch/slow.mp4"),
+        ("fast.mp4", "fast", "wvp/ch/fast.mp4"),
+    ] {
+        std::fs::write(dir.path().join(rec), payload).unwrap();
+        insert_clip(&f, rec, false, payload.len() as i64).await;
+        query("UPDATE cloud_records SET storage_id=?,object_key=?,archive_status='pending' WHERE id=?")
+            .bind(target)
+            .bind(key)
+            .bind(rec)
+            .execute(db)
+            .await
+            .unwrap();
+        query("INSERT INTO s3_upload_jobs(record_id,object_key,status) VALUES(?,?,'pending')")
+            .bind(rec)
+            .bind(key)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    // Backlog counts are reported per target before workers drain the queue.
+    let cfg_res = call(&f.app, "cloud-records/s3/config?id=fast", &f.admin, None).await;
+    assert_eq!(cfg_res.status(), Code::OK);
+    let cfg_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cfg_res.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let targets = cfg_json["targets"].as_array().unwrap();
+    let fast_meta = targets.iter().find(|t| t["id"] == "fast").unwrap();
+    assert_eq!(fast_meta["pending_jobs"], 1);
+    assert_eq!(fast_meta["failed_jobs"], 0);
+
+    let worker_handle = tokio::spawn(crate::s3_archive::run_archive_workers_with_poll(
+        db.clone(),
+        dir.path().to_path_buf(),
+        std::time::Duration::from_millis(50),
+    ));
+
+    // Wait until slow upload is in flight, then confirm fast completes well before slow finishes.
+    tokio::time::timeout(std::time::Duration::from_secs(2), slow_started.notified())
+        .await
+        .expect("slow worker should start");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let status: String =
+            query_scalar("SELECT status FROM s3_upload_jobs WHERE record_id='fast.mp4'")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        if status == "completed" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fast target should not wait on slow target (status={status})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    let slow_status: String =
+        query_scalar("SELECT status FROM s3_upload_jobs WHERE record_id='slow.mp4'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(slow_status, "uploading");
+    let fast_row = query("SELECT storage_kind,local_copy FROM cloud_records WHERE id='fast.mp4'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(fast_row.get::<String, _>("storage_kind"), "s3");
+    assert_eq!(fast_row.get::<i64, _>("local_copy"), 1);
+
+    worker_handle.abort();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn s3_proxy_playback_streams_full_and_range_via_pooled_client() {
+    let f = Fixture::new().await;
+    let body_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+    let full_bytes = body_bytes.clone();
+    let mock = Router::new().route(
+        "/vod/clips/demo.mp4",
+        axum::routing::get(move |h: HeaderMap| {
+            let data = full_bytes.clone();
+            async move {
+                if let Some(raw) = h.get(header::RANGE).and_then(|v| v.to_str().ok())
+                    && raw == "bytes=4-11"
+                {
+                    return axum::http::Response::builder()
+                        .status(Code::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, "video/mp4")
+                        .header(header::CONTENT_RANGE, format!("bytes 4-11/{}", data.len()))
+                        .header(header::CONTENT_LENGTH, "8")
+                        .body(Body::from(data[4..=11].to_vec()))
+                        .unwrap();
+                }
+                axum::http::Response::builder()
+                    .status(Code::OK)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::CONTENT_LENGTH, data.len().to_string())
+                    .body(Body::from(data))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let save = call(
+        &f.app,
+        "cloud-records/s3/config",
+        &f.admin,
+        Some(json!({
+            "id": "proxy-s3",
+            "enabled": true,
+            "direct_play": false,
+            "auto_upload_local": false,
+            "endpoint": format!("http://{addr}"),
+            "region": "us-east-1",
+            "bucket": "vod",
+            "access_key": "test-ak",
+            "secret_key": "test-sk",
+            "path_style": true,
+            "allow_plain_http": true,
+            "remote_retention_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(save.status(), Code::OK);
+
+    query(
+        "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,storage_id,object_key,archive_status,local_copy) \
+         VALUES('rec-proxy','ch','wvp_proxy','demo.mp4','',?,1798500000,60,'s3','proxy-s3','clips/demo.mp4','archived',0)",
+    )
+    .bind(body_bytes.len() as i64)
+    .execute(&f.app.db)
+    .await
+    .unwrap();
+
+    // 1. Full proxy stream.
+    let full = call(&f.app, "cloud-records/rec-proxy/file", &f.admin, None).await;
+    assert_eq!(full.status(), Code::OK);
+    assert_eq!(full.headers()[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(
+        &axum::body::to_bytes(full.into_body(), 1024).await.unwrap()[..],
+        &body_bytes[..]
+    );
+
+    // 2. Range 206 proxy stream reusing the pooled streaming HTTP client.
+    let range_res = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/cloud-records/rec-proxy/file")
+                .header("host", "127.0.0.1:18080")
+                .header("Cookie", &f.admin)
+                .header(header::RANGE, "bytes=4-11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_res.status(), Code::PARTIAL_CONTENT);
+    assert_eq!(
+        range_res.headers()[header::CONTENT_RANGE],
+        format!("bytes 4-11/{}", body_bytes.len())
+    );
+    assert_eq!(
+        &axum::body::to_bytes(range_res.into_body(), 1024)
+            .await
+            .unwrap()[..],
+        &body_bytes[4..=11]
+    );
+
+    srv.abort();
 }

@@ -2471,21 +2471,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    // Callback recovery cannot delay recorder starts or stops during a backlog.
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            loop {
+                if let Err(code) = hook::retry_record_hooks(&app).await {
+                    tracing::warn!(%code, "recording callback recovery failed");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        }
+    });
     // S3 latency must never stall the recorder's one-minute scheduling loop.
     tokio::spawn({
         let app = app.clone();
         async move {
             let root = app.cloud_record.record_root().await;
-            loop {
-                let report = s3_archive::sync_queue_and_cleanup(&app.db, &root, false).await;
-                let saturated = report["uploaded"].as_u64().unwrap_or(0) >= 4;
-                tokio::time::sleep(std::time::Duration::from_secs(if saturated {
-                    1
-                } else {
-                    5
-                }))
-                .await;
-            }
+            s3_archive::run_archive_workers(app.db, root).await;
         }
     });
     tokio::spawn({

@@ -284,6 +284,9 @@ mod tests {
             for required in [
                 "s3_targets",
                 "s3_routes",
+                "record_stream_bindings",
+                "pending_record_hooks",
+                "local_copy",
                 "public_endpoint",
                 "auto_upload_local",
                 "record_tag",

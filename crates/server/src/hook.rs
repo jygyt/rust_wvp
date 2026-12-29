@@ -61,7 +61,7 @@ pub struct PublishEvent {
     #[serde(default)]
     params: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct RecordMp4Event {
     #[serde(rename = "mediaServerId")]
     node: String,
@@ -280,40 +280,103 @@ pub async fn record_mp4(
     Json(event): Json<RecordMp4Event>,
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node).await?;
-    if managed(&event.app, &event.vhost, &event.stream) {
-        let duration = if event.time_len.is_finite() && event.time_len > 0.0 {
-            event.time_len.round() as i64
-        } else {
-            0
-        };
-        let ok = a
-            .cloud_record
-            .ingest_mp4(
-                &a.db,
-                &a.live,
-                crate::cloud_record::Mp4File {
-                    node: &event.node,
-                    stream: &event.stream,
-                    file_name: &event.file_name,
-                    file_path: &event.file_path,
-                    file_size: event.file_size,
-                    start_time: event.start_time,
-                    duration,
-                    record_tag: &event.record_tag,
-                    storage_type: &event.storage_type,
-                    s3_endpoint: &event.s3_endpoint,
-                    s3_public_endpoint: &event.s3_public_endpoint,
-                    s3_bucket: &event.s3_bucket,
-                    s3_region: &event.s3_region,
-                    s3_object_key: &event.s3_object_key,
-                },
-            )
-            .await;
-        if !ok {
-            a.metrics.record_write_error();
+    if managed(&event.app, &event.vhost, &event.stream)
+        && let Err(code) = index_record(&a, &event).await
+    {
+        a.metrics.record_write_error();
+        if code.is_client_error() {
+            // ZLM does not retry a valid JSON response with a non-zero business code.
+            return Ok(Json(
+                json!({"code":code.as_u16(),"msg":"invalid recording metadata or storage target"}),
+            ));
         }
+        // If the database itself is unreachable ZLM still retries HTTP 503.
+        let now = crate::cloud_record::now_epoch();
+        if let Err(error) = wvp_storage::db::query(
+            "INSERT INTO pending_record_hooks(node_id,stream_id,file_name,payload,retry_at,expires_at)
+             VALUES(?,?,?,?,?,?) ON CONFLICT(node_id,stream_id,file_name) DO NOTHING")
+            .bind(&event.node).bind(&event.stream).bind(&event.file_name)
+            .bind(serde_json::to_string(&event).map_err(crate::internal)?)
+            .bind(now+30).bind(now+86400).execute(&a.db).await
+        {
+            tracing::error!(%error,stream=%event.stream,"failed to persist recording callback");
+        }
+        return Err(Code::SERVICE_UNAVAILABLE);
     }
     Ok(Json(json!({"code":0,"msg":"success"})))
+}
+
+async fn index_record(a: &App, event: &RecordMp4Event) -> Result<(), Code> {
+    let duration = if event.time_len.is_finite() && event.time_len > 0.0 {
+        event.time_len.round() as i64
+    } else {
+        0
+    };
+    let node = a
+        .media
+        .resolve_hook_node_id(&a.db, &event.node)
+        .await
+        .unwrap_or_else(|| event.node.clone());
+    a.cloud_record
+        .ingest_mp4(
+            &a.db,
+            &a.live,
+            crate::cloud_record::Mp4File {
+                node: &node,
+                stream: &event.stream,
+                file_name: &event.file_name,
+                file_path: &event.file_path,
+                file_size: event.file_size,
+                start_time: event.start_time,
+                duration,
+                record_tag: &event.record_tag,
+                storage_type: &event.storage_type,
+                s3_endpoint: &event.s3_endpoint,
+                s3_public_endpoint: &event.s3_public_endpoint,
+                s3_bucket: &event.s3_bucket,
+                s3_region: &event.s3_region,
+                s3_object_key: &event.s3_object_key,
+            },
+        )
+        .await
+}
+
+pub(crate) async fn retry_record_hooks(a: &App) -> Result<(), Code> {
+    use wvp_storage::db::query;
+    let now = crate::cloud_record::now_epoch();
+    let rows = query("SELECT node_id,stream_id,file_name,payload,expires_at FROM pending_record_hooks WHERE retry_at>0 AND retry_at<=? ORDER BY retry_at LIMIT 100")
+        .bind(now).fetch_all(&a.db).await.map_err(crate::internal)?;
+    for row in rows {
+        let node: String = row.get("node_id");
+        let stream: String = row.get("stream_id");
+        let name: String = row.get("file_name");
+        let result = match serde_json::from_str::<RecordMp4Event>(&row.get::<String, _>("payload"))
+        {
+            Ok(event) => index_record(a, &event).await,
+            Err(_) => Err(Code::BAD_REQUEST),
+        };
+        let q = match result {
+            Ok(()) => query(
+                "DELETE FROM pending_record_hooks WHERE node_id=? AND stream_id=? AND file_name=?",
+            ),
+            Err(code) => {
+                let retry = if code.is_client_error() || row.get::<i64, _>("expires_at") <= now {
+                    tracing::error!(%node,%stream,%name,"recording callback needs manual recovery");
+                    0
+                } else {
+                    now + 60
+                };
+                query("UPDATE pending_record_hooks SET retry_at=? WHERE node_id=? AND stream_id=? AND file_name=?").bind(retry)
+            }
+        };
+        q.bind(node)
+            .bind(stream)
+            .bind(name)
+            .execute(&a.db)
+            .await
+            .map_err(crate::internal)?;
+    }
+    Ok(())
 }
 #[test]
 fn checks_independent_key_and_node() {

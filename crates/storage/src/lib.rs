@@ -22,6 +22,13 @@ use std::time::Duration;
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
+// Legacy uploads retained the source path even after deleting the file.
+// Only recover copies whose completed upload policy retained the local file.
+const RESTORE_LOCAL_COPIES: &str = "UPDATE cloud_records SET local_copy=1
+    WHERE storage_kind='s3' AND local_copy=0 AND file_path<>'' AND id IN
+    (SELECT record_id FROM s3_upload_jobs WHERE status='completed')
+    AND storage_id IN (SELECT id FROM s3_targets WHERE delete_local_after_upload=0)";
+
 pub struct Store(pub SqlitePool);
 
 impl Store {
@@ -59,99 +66,109 @@ pub async fn ensure_column(
     Ok(())
 }
 
+pub(crate) const SQLITE_UPGRADE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("devices", "manufacturer", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "model", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "firmware", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "max_channels", "INTEGER NOT NULL DEFAULT 0"),
+    ("devices", "device_status", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "device_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "rtp_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("devices", "strict_ssrc", "INTEGER"),
+    ("devices", "info_updated", "TEXT"),
+    ("devices", "status_updated", "TEXT"),
+    ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+    ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
+    ("devices", "lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
+    ("devices", "gb_version", "TEXT NOT NULL DEFAULT '2016'"),
+    ("devices", "gb35114_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("devices", "sgcc_b_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
+    ("channels", "ptz_type", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels", "resolution", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "ext_2022_json", "TEXT NOT NULL DEFAULT '{}'"),
+    (
+        "active_dialogs",
+        "session_kind",
+        "TEXT NOT NULL DEFAULT 'live'",
+    ),
+    ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "active_dialogs",
+        "lease_epoch",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    ("active_dialogs", "stream_gen", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "cloud_records",
+        "storage_id",
+        "TEXT NOT NULL DEFAULT 'default'",
+    ),
+    (
+        "cloud_records",
+        "storage_kind",
+        "TEXT NOT NULL DEFAULT 'local'",
+    ),
+    ("cloud_records", "local_copy", "INTEGER NOT NULL DEFAULT 0"),
+    ("cloud_records", "record_tag", "TEXT NOT NULL DEFAULT ''"),
+    ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "cloud_records",
+        "archive_status",
+        "TEXT NOT NULL DEFAULT 'local'",
+    ),
+    ("s3_targets", "direct_play", "INTEGER NOT NULL DEFAULT 0"),
+    ("s3_targets", "public_endpoint", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "s3_targets",
+        "auto_upload_local",
+        "INTEGER NOT NULL DEFAULT 1",
+    ),
+    ("s3_upload_jobs", "lease", "TEXT NOT NULL DEFAULT ''"),
+    ("media_nodes", "maintenance", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "media_nodes",
+        "consecutive_failures",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "media_nodes",
+        "fail_threshold",
+        "INTEGER NOT NULL DEFAULT 3",
+    ),
+    (
+        "stream_proxies",
+        "network_zone",
+        "TEXT NOT NULL DEFAULT 'lan'",
+    ),
+    ("stream_proxies", "retry_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("stream_proxies", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "push_streams",
+        "network_zone",
+        "TEXT NOT NULL DEFAULT 'lan'",
+    ),
+    ("push_streams", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "onvif_devices",
+        "network_zone",
+        "TEXT NOT NULL DEFAULT 'lan'",
+    ),
+];
+
 pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
     let _ = sqlx::query("PRAGMA foreign_keys = ON").execute(db).await;
     let _ = sqlx::query("PRAGMA busy_timeout = 5000").execute(db).await;
     let _ = sqlx::query("PRAGMA synchronous = NORMAL").execute(db).await;
     let _ = sqlx::query("PRAGMA journal_mode = WAL").execute(db).await;
     sqlx::raw_sql(SCHEMA_SQL).execute(db).await?;
-    for (table, col, def) in [
-        ("devices", "manufacturer", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "model", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "firmware", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "max_channels", "INTEGER NOT NULL DEFAULT 0"),
-        ("devices", "device_status", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "device_reason", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "rtp_mode", "TEXT NOT NULL DEFAULT ''"),
-        ("devices", "strict_ssrc", "INTEGER"),
-        ("devices", "info_updated", "TEXT"),
-        ("devices", "status_updated", "TEXT"),
-        ("devices", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
-        ("devices", "network_zone", "TEXT NOT NULL DEFAULT 'lan'"),
-        ("devices", "lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
-        ("devices", "gb_version", "TEXT NOT NULL DEFAULT '2016'"),
-        ("devices", "gb35114_enabled", "INTEGER NOT NULL DEFAULT 0"),
-        ("devices", "sgcc_b_enabled", "INTEGER NOT NULL DEFAULT 0"),
-        ("channels", "civil_code", "TEXT NOT NULL DEFAULT ''"),
-        ("channels", "business_group", "TEXT NOT NULL DEFAULT ''"),
-        ("channels", "source_type", "TEXT NOT NULL DEFAULT 'gb28181'"),
-        ("channels", "ptz_type", "INTEGER NOT NULL DEFAULT 0"),
-        ("channels", "resolution", "TEXT NOT NULL DEFAULT ''"),
-        ("channels", "ext_2022_json", "TEXT NOT NULL DEFAULT '{}'"),
-        (
-            "active_dialogs",
-            "session_kind",
-            "TEXT NOT NULL DEFAULT 'live'",
-        ),
-        ("active_dialogs", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "active_dialogs",
-            "lease_epoch",
-            "INTEGER NOT NULL DEFAULT 0",
-        ),
-        ("active_dialogs", "stream_gen", "INTEGER NOT NULL DEFAULT 0"),
-        (
-            "cloud_records",
-            "storage_id",
-            "TEXT NOT NULL DEFAULT 'default'",
-        ),
-        ("cloud_records", "record_tag", "TEXT NOT NULL DEFAULT ''"),
-        ("s3_targets", "public_endpoint", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "s3_targets",
-            "auto_upload_local",
-            "INTEGER NOT NULL DEFAULT 1",
-        ),
-        ("s3_upload_jobs", "lease", "TEXT NOT NULL DEFAULT ''"),
-        ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "cloud_records",
-            "archive_status",
-            "TEXT NOT NULL DEFAULT 'local'",
-        ),
-        ("media_nodes", "maintenance", "INTEGER NOT NULL DEFAULT 0"),
-        (
-            "media_nodes",
-            "consecutive_failures",
-            "INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "media_nodes",
-            "fail_threshold",
-            "INTEGER NOT NULL DEFAULT 3",
-        ),
-        (
-            "stream_proxies",
-            "network_zone",
-            "TEXT NOT NULL DEFAULT 'lan'",
-        ),
-        ("stream_proxies", "retry_at", "INTEGER NOT NULL DEFAULT 0"),
-        ("stream_proxies", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "push_streams",
-            "network_zone",
-            "TEXT NOT NULL DEFAULT 'lan'",
-        ),
-        ("push_streams", "zlm_node", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "onvif_devices",
-            "network_zone",
-            "TEXT NOT NULL DEFAULT 'lan'",
-        ),
-    ] {
+    for &(table, col, def) in SQLITE_UPGRADE_COLUMNS {
         ensure_column(db, table, col, def).await?;
     }
     for idx in [
+        "CREATE INDEX IF NOT EXISTS idx_cloud_records_local_copy ON cloud_records(local_copy,start_time) WHERE local_copy=1",
         "CREATE INDEX IF NOT EXISTS idx_cloud_records_storage_expiry ON cloud_records(storage_id, storage_kind, start_time)",
         "CREATE INDEX IF NOT EXISTS idx_cloud_records_local_cleanup ON cloud_records(storage_kind, archive_status, start_time)",
         "CREATE INDEX IF NOT EXISTS idx_cloud_records_start_id ON cloud_records(start_time DESC, id DESC)",
@@ -175,6 +192,7 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+    sqlx::query(RESTORE_LOCAL_COPIES).execute(db).await?;
     Ok(())
 }
 
@@ -554,6 +572,15 @@ mod tests {
 
         conformance::with_test_postgres(|pg_pool| async move {
             init_postgres_schema(&pg_pool).await.unwrap();
+            // Recreate the older recording layout in the private test schema.
+            sqlx::raw_sql(
+                "ALTER TABLE cloud_records DROP COLUMN storage_id, DROP COLUMN storage_kind,
+                  DROP COLUMN archive_status, DROP COLUMN record_tag, DROP COLUMN object_key,
+                  DROP COLUMN local_copy;"
+            ).execute(&pg_pool).await.unwrap();
+            init_postgres_schema(&pg_pool).await.unwrap();
+            sqlx::query("SELECT storage_id,storage_kind,archive_status,record_tag,object_key,local_copy FROM cloud_records LIMIT 0")
+                .execute(&pg_pool).await.unwrap();
             let pg_store = PgStore(pg_pool.clone());
             let pg_repo = PgRepo(pg_pool);
             conformance::run_session_conformance(&pg_store).await;
@@ -598,5 +625,37 @@ mod tests {
         assert!(idxs.contains(&"idx_cloud_records_storage_expiry".to_owned()));
         assert!(idxs.contains(&"idx_cloud_records_local_cleanup".to_owned()));
         assert!(idxs.contains(&"idx_cloud_records_start_id".to_owned()));
+        assert!(idxs.contains(&"idx_cloud_records_local_copy".to_owned()));
+        sqlx::raw_sql("INSERT INTO devices(id) VALUES('d');
+            INSERT INTO channels(channel_id,device_id,code) VALUES('c','d','c');
+            INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,start_time,storage_kind,archive_status)
+              VALUES('kept','c','s','a.mp4','/record/a.mp4',1,'s3','archived'),
+                    ('direct','c','s','b.mp4','s3://legacy/b.mp4',2,'s3','archived');
+            INSERT INTO s3_upload_jobs(record_id,object_key,status) VALUES('kept','a.mp4','completed');")
+            .execute(&pool).await.unwrap();
+        init_sqlite_schema(&pool).await.unwrap();
+        let copies: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM cloud_records WHERE local_copy=1")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(copies, vec!["kept"]);
+    }
+
+    #[test]
+    fn sqlite_and_postgres_upgrade_columns_have_exact_parity() {
+        use std::collections::BTreeSet;
+        let sqlite_cols: BTreeSet<(&str, &str)> = SQLITE_UPGRADE_COLUMNS
+            .iter()
+            .map(|&(t, c, _)| (t, c))
+            .collect();
+        let pg_cols: BTreeSet<(&str, &str)> = pg::PG_UPGRADE_COLUMNS
+            .iter()
+            .map(|&(t, c, _)| (t, c))
+            .collect();
+        assert_eq!(
+            sqlite_cols, pg_cols,
+            "SQLite and PostgreSQL upgrade column lists must stay in 1:1 parity"
+        );
     }
 }

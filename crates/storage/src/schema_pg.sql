@@ -179,6 +179,24 @@ CREATE TABLE IF NOT EXISTS record_plans(
   updated TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
 
+CREATE TABLE IF NOT EXISTS record_stream_bindings(
+  node_id TEXT NOT NULL,
+  stream_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+  expires_at BIGINT NOT NULL,
+  PRIMARY KEY(node_id,stream_id)
+);
+CREATE INDEX IF NOT EXISTS idx_record_binding_expiry ON record_stream_bindings(expires_at);
+CREATE TABLE IF NOT EXISTS pending_record_hooks(
+  node_id TEXT NOT NULL,
+  stream_id TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  retry_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  PRIMARY KEY(node_id,stream_id,file_name)
+);
+CREATE INDEX IF NOT EXISTS idx_record_hook_retry ON pending_record_hooks(retry_at);
 CREATE TABLE IF NOT EXISTS cloud_records(
   id TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
@@ -191,6 +209,7 @@ CREATE TABLE IF NOT EXISTS cloud_records(
   storage_kind TEXT NOT NULL DEFAULT 'local',
   object_key TEXT NOT NULL DEFAULT '',
   archive_status TEXT NOT NULL DEFAULT 'local',
+  local_copy INTEGER NOT NULL DEFAULT 0,
   storage_id TEXT NOT NULL DEFAULT 'default',
   record_tag TEXT NOT NULL DEFAULT '',
   created TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),

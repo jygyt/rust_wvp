@@ -159,6 +159,13 @@ impl DbPool {
         }
     }
 
+    pub async fn begin_immediate(&self) -> Result<DbTx<'_>, sqlx::Error> {
+        match self {
+            Self::Sqlite(p) => Ok(DbTx::Sqlite(p.begin_with("BEGIN IMMEDIATE").await?)),
+            Self::Postgres(p) => Ok(DbTx::Postgres(p.begin().await?)),
+        }
+    }
+
     pub async fn execute_raw(&self, sql: &str) -> Result<(), sqlx::Error> {
         match self {
             Self::Sqlite(p) => {

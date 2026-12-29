@@ -193,15 +193,16 @@ impl Default for S3Config {
 }
 
 async fn load_config(db: &DbPool, id: &str) -> Result<S3Config, Code> {
-    let Some(r) = query("SELECT * FROM s3_targets WHERE id=?")
+    let row = query("SELECT * FROM s3_targets WHERE id=?")
         .bind(id)
         .fetch_optional(db)
         .await
-        .map_err(internal)?
-    else {
-        return Ok(S3Config::default());
-    };
-    Ok(S3Config {
+        .map_err(internal)?;
+    Ok(row.map(config_from_row).unwrap_or_default())
+}
+
+fn config_from_row(r: wvp_storage::DbRow) -> S3Config {
+    S3Config {
         direct_play: r.get::<i64, _>("direct_play") != 0,
         auto_upload_local: r.get::<i64, _>("auto_upload_local") != 0,
         enabled: r.get::<i64, _>("enabled") != 0,
@@ -216,7 +217,7 @@ async fn load_config(db: &DbPool, id: &str) -> Result<S3Config, Code> {
         allow_plain_http: r.get::<i64, _>("allow_plain_http") != 0,
         delete_local_after_upload: r.get::<i64, _>("delete_local_after_upload") != 0,
         remote_retention_days: r.get("remote_retention_days"),
-    })
+    }
 }
 
 fn encode(s: &str) -> String {
@@ -306,6 +307,7 @@ pub async fn match_registered_target(
     .fetch_all(db)
     .await
     .map_err(internal)?;
+    let mut found = None;
     for row in rows {
         let ep = normalize_endpoint(&row.get::<String, _>("endpoint"));
         let pub_ep = normalize_endpoint(&row.get::<String, _>("public_endpoint"));
@@ -317,10 +319,44 @@ pub async fn match_registered_target(
             hook_pub.is_some() && ((pub_ep.is_some() && hook_pub == pub_ep) || hook_pub == ep)
         };
         if matched {
-            return Ok(Some(row.get("id")));
+            if found.is_some() {
+                tracing::error!(bucket, "ambiguous S3 target, refusing automatic assignment");
+                return Err(Code::CONFLICT);
+            }
+            found = Some(row.get("id"));
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+fn control_http() -> Result<Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+fn streaming_http() -> Result<Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
 }
 
 #[derive(Clone)]
@@ -329,6 +365,7 @@ struct S3Client {
     base: Url,
     public_base: Option<Url>,
     http: Client,
+    stream_http: Client,
 }
 
 impl S3Client {
@@ -356,17 +393,14 @@ impl S3Client {
             }
             Some(pu)
         };
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let http = control_http()?;
+        let stream_http = streaming_http()?;
         Ok(Self {
             cfg,
             base,
             public_base,
             http,
+            stream_http,
         })
     }
 
@@ -531,7 +565,7 @@ impl S3Client {
             "video/mp4"
         };
         let res = self
-            .http
+            .stream_http
             .put(url)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash)
@@ -570,8 +604,9 @@ impl S3Client {
             &amz_date,
             sha256_hex(b""),
         );
+        // Playback can last hours. Reuse pooled streaming client with connect + read-idle timeouts only.
         let mut req = self
-            .http
+            .stream_http
             .get(url)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash)
@@ -779,10 +814,11 @@ async fn finish(db: &DbPool, job: &Job, result: Result<(), String>) -> Result<bo
         return Err(Code::CONFLICT);
     }
     let record = query(
-        "UPDATE cloud_records SET storage_kind=?,archive_status=? WHERE id=? AND storage_id=? AND object_key=?",
+        "UPDATE cloud_records SET storage_kind=?,archive_status=?,local_copy=? WHERE id=? AND storage_id=? AND object_key=?",
     )
     .bind(if ok { "s3" } else { "local" })
     .bind(if ok { "archived" } else { "failed" })
+    .bind(i64::from(ok))
     .bind(&job.id)
     .bind(&job.target)
     .bind(&job.key)
@@ -812,9 +848,18 @@ async fn upload_local(
     if ok
         && client.cfg.delete_local_after_upload
         && let Some(file) = path
-        && let Err(e) = tokio::fs::remove_file(file).await
     {
-        tracing::warn!(record = %job.id, error = %e, "local archive copy retained");
+        let mut tx = db.begin().await.map_err(internal)?;
+        let copy = query("UPDATE cloud_records SET local_copy=0,file_path='' WHERE id=? AND storage_kind='s3' AND local_copy=1 AND file_path=?")
+            .bind(&job.id).bind(&job.path).execute(&mut tx).await.map_err(internal)?;
+        if copy.rows_affected() == 1 {
+            match tokio::fs::remove_file(file).await {
+                Ok(()) => tx.commit().await.map_err(internal)?,
+                Err(e) => {
+                    tracing::warn!(record = %job.id, error = %e, "local archive copy retained")
+                }
+            }
+        }
     }
     Ok(ok)
 }
@@ -848,6 +893,49 @@ fn should_run_remote_expiry(target: &str, force: bool, now: i64) -> bool {
     true
 }
 
+pub(crate) async fn finish_remote_expiry(
+    db: &DbPool,
+    id: &str,
+    target: &str,
+    key: &str,
+) -> Result<u64, Code> {
+    let mut tx = db.begin().await.map_err(internal)?;
+    let retained = query("UPDATE cloud_records SET storage_kind='local',archive_status='local',object_key='',storage_id='default',local_copy=0
+        WHERE id=? AND storage_id=? AND object_key=? AND storage_kind='s3' AND local_copy=1")
+        .bind(id).bind(target).bind(key).execute(&mut tx).await.map_err(internal)?.rows_affected();
+    let affected = if retained == 1 {
+        query("DELETE FROM s3_upload_jobs WHERE record_id=?")
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(internal)?;
+        retained
+    } else {
+        query("DELETE FROM cloud_records WHERE id=? AND storage_id=? AND object_key=? AND storage_kind='s3' AND local_copy=0")
+            .bind(id).bind(target).bind(key).execute(&mut tx).await.map_err(internal)?.rows_affected()
+    };
+    tx.commit().await.map_err(internal)?;
+    Ok(affected)
+}
+
+async fn has_claimable_jobs(db: &DbPool, target: &str, force: bool) -> Result<bool, Code> {
+    let now = now_epoch();
+    query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM s3_upload_jobs j
+        JOIN cloud_records r ON r.id=j.record_id WHERE r.storage_id=?
+        AND ((j.status IN ('pending','failed') AND (?=1 OR (j.attempts<? AND j.next_retry_at<=?)))
+        OR (j.status='uploading' AND j.next_retry_at<=?)))",
+    )
+    .bind(target)
+    .bind(i64::from(force))
+    .bind(MAX_UPLOAD_ATTEMPTS)
+    .bind(now)
+    .bind(now)
+    .fetch_one(db)
+    .await
+    .map_err(internal)
+}
+
 async fn sync_target(
     db: &DbPool,
     root: &FsPath,
@@ -857,19 +945,38 @@ async fn sync_target(
     let lock = target_lock(target);
     let _guard = lock.lock().await;
     let cfg = load_config(db, target).await?;
+    if !cfg.enabled {
+        return Ok((0, 0, 0));
+    }
     let days = cfg.remote_retention_days;
     let client = S3Client::from_config(cfg).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
     let (mut uploaded, mut failed, mut deleted) = (0u64, 0u64, 0u64);
-    let mut workers = tokio::task::JoinSet::new();
-    for job in claim(db, target, force, 4).await? {
-        let (db, root, client) = (db.clone(), root.to_owned(), client.clone());
-        workers.spawn(async move { upload_local(&db, &root, &client, job).await });
-    }
-    while let Some(result) = workers.join_next().await {
-        if matches!(result, Ok(Ok(true))) {
-            uploaded += 1;
-        } else {
-            failed += 1;
+    // Avoid blocking idle or ZLM-direct targets on global upload permits so remote expiry still runs.
+    if has_claimable_jobs(db, target, force).await? {
+        let mut workers = tokio::task::JoinSet::new();
+        // Reserve capacity before claiming jobs so queued uploads cannot outlive their lease.
+        static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+        let mut permits = vec![UPLOADS.acquire().await.expect("static semaphore")];
+        while permits.len() < 4 {
+            let Ok(permit) = UPLOADS.try_acquire() else {
+                break;
+            };
+            permits.push(permit);
+        }
+        let jobs = claim(db, target, force, permits.len() as i64).await?;
+        for (job, permit) in jobs.into_iter().zip(permits) {
+            let (db, root, client) = (db.clone(), root.to_owned(), client.clone());
+            workers.spawn(async move {
+                let _permit = permit;
+                upload_local(&db, &root, &client, job).await
+            });
+        }
+        while let Some(result) = workers.join_next().await {
+            if matches!(result, Ok(Ok(true))) {
+                uploaded += 1;
+            } else {
+                failed += 1;
+            }
         }
     }
     let now = now_epoch();
@@ -899,16 +1006,7 @@ async fn sync_target(
                     if client.delete_object(&key).await.is_err() {
                         return Ok::<Option<u64>, Code>(None);
                     }
-                    let affected = query(
-                        "DELETE FROM cloud_records WHERE id=? AND storage_id=? AND object_key=? AND storage_kind='s3'",
-                    )
-                    .bind(&id)
-                    .bind(&target_id)
-                    .bind(&key)
-                    .execute(&db)
-                    .await
-                    .map_err(internal)?
-                    .rows_affected();
+                    let affected = finish_remote_expiry(&db, &id, &target_id, &key).await?;
                     Ok(Some(affected))
                 });
             }
@@ -930,6 +1028,63 @@ async fn sync_target(
         }
     }
     Ok((uploaded, failed, deleted))
+}
+
+/// One loop per enabled target. A slow store never holds the next round for other targets.
+pub async fn run_archive_workers(db: DbPool, root: std::path::PathBuf) {
+    run_archive_workers_with_poll(db, root, Duration::from_secs(5)).await;
+}
+
+pub(crate) async fn run_archive_workers_with_poll(
+    db: DbPool,
+    root: std::path::PathBuf,
+    poll: Duration,
+) {
+    let mut workers = HashMap::<String, tokio::task::JoinHandle<()>>::new();
+    loop {
+        workers.retain(|_, worker| !worker.is_finished());
+        match query_scalar::<String>("SELECT id FROM s3_targets WHERE enabled=1")
+            .fetch_all(&db)
+            .await
+        {
+            Ok(ids) => {
+                for id in ids {
+                    workers.entry(id.clone()).or_insert_with(|| {
+                        let (db, root) = (db.clone(), root.clone());
+                        tokio::spawn(async move {
+                            let mut consecutive_errors = 0u32;
+                            loop {
+                                let delay = match sync_target(&db, &root, &id, false).await {
+                                    Ok((up, _, _)) => {
+                                        consecutive_errors = 0;
+                                        if up >= 4 {
+                                            Duration::from_secs(1).min(poll)
+                                        } else {
+                                            poll
+                                        }
+                                    }
+                                    Err(code) => {
+                                        let secs = 15u64
+                                            .saturating_mul(1u64 << consecutive_errors.min(3))
+                                            .min(120);
+                                        consecutive_errors = consecutive_errors.saturating_add(1);
+                                        tracing::warn!(%id, %code, backoff_secs = secs, "archive worker failed");
+                                        Duration::from_secs(secs)
+                                    }
+                                };
+                                tokio::time::sleep(delay).await;
+                                if !matches!(load_config(&db,&id).await,Ok(cfg) if cfg.enabled) {
+                                    break;
+                                }
+                            }
+                        })
+                    });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not list archive targets"),
+        }
+        tokio::time::sleep(poll).await;
+    }
 }
 
 pub async fn sync_queue_and_cleanup(db: &DbPool, root: &FsPath, force: bool) -> Value {
@@ -1025,7 +1180,9 @@ pub async fn get_config(
     .map_err(internal)?;
     let target_rows = query(
         "SELECT t.id,t.enabled,t.direct_play,t.auto_upload_local,t.endpoint,t.public_endpoint,t.bucket,t.remote_retention_days,
-         (SELECT COUNT(*) FROM cloud_records r WHERE r.storage_id=t.id AND (r.storage_kind='s3' OR r.object_key<>'')) AS record_count
+         (SELECT COUNT(*) FROM cloud_records r WHERE r.storage_id=t.id AND (r.storage_kind='s3' OR r.object_key<>'')) AS record_count,
+         (SELECT COUNT(*) FROM s3_upload_jobs j JOIN cloud_records r ON r.id=j.record_id WHERE r.storage_id=t.id AND j.status IN ('pending','uploading')) AS pending_jobs,
+         (SELECT COUNT(*) FROM s3_upload_jobs j JOIN cloud_records r ON r.id=j.record_id WHERE r.storage_id=t.id AND j.status='failed') AS failed_jobs
          FROM s3_targets t ORDER BY t.id",
     )
     .fetch_all(&a.db)
@@ -1048,6 +1205,8 @@ pub async fn get_config(
                 "bucket": r.get::<String, _>("bucket"),
                 "remote_retention_days": r.get::<i64, _>("remote_retention_days"),
                 "record_count": r.get::<i64, _>("record_count"),
+                "pending_jobs": r.get::<i64, _>("pending_jobs"),
+                "failed_jobs": r.get::<i64, _>("failed_jobs"),
             })
         })
         .collect();
@@ -1143,7 +1302,22 @@ pub async fn save_config(
     if !valid_id(&p.id) {
         return Err(Code::BAD_REQUEST);
     }
-    let cur = load_config(&a.db, &p.id).await?;
+    // Serialize registration across processes, including upgrades with unnormalised aliases.
+    // Lock before reading peers so two concurrent saves cannot both pass the check.
+    let mut tx = a.db.begin_immediate().await.map_err(internal)?;
+    if a.db.is_postgres() {
+        query("LOCK TABLE s3_targets IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut tx)
+            .await
+            .map_err(internal)?;
+    }
+    let cur = query("SELECT * FROM s3_targets WHERE id=?")
+        .bind(&p.id)
+        .fetch_optional(&mut tx)
+        .await
+        .map_err(internal)?
+        .map(config_from_row)
+        .unwrap_or_default();
     let endpoint = p.endpoint.trim();
     let public_endpoint = p.public_endpoint.trim();
     let bucket = p.bucket.trim();
@@ -1163,7 +1337,7 @@ pub async fn save_config(
             "SELECT EXISTS(SELECT 1 FROM cloud_records WHERE storage_id=? AND (storage_kind='s3' OR object_key<>''))",
         )
         .bind(&p.id)
-        .fetch_one(&a.db)
+        .fetch_one(&mut tx)
         .await
         .map_err(internal)?;
         if used {
@@ -1197,6 +1371,23 @@ pub async fn save_config(
     {
         return Err(Code::BAD_REQUEST);
     }
+    if p.enabled {
+        let aliases = [
+            normalize_endpoint(endpoint),
+            normalize_endpoint(public_endpoint),
+        ];
+        let peers = query("SELECT endpoint,public_endpoint FROM s3_targets WHERE enabled=1 AND bucket=? AND id<>?")
+            .bind(bucket).bind(&p.id).fetch_all(&mut tx).await.map_err(internal)?;
+        for peer in peers {
+            for field in ["endpoint", "public_endpoint"] {
+                if let Some(alias) = normalize_endpoint(&peer.get::<String, _>(field))
+                    && aliases.contains(&Some(alias))
+                {
+                    return Err(Code::CONFLICT);
+                }
+            }
+        }
+    }
     query(
         "INSERT INTO s3_targets(id,direct_play,auto_upload_local,enabled,endpoint,public_endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) \
          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
@@ -1223,9 +1414,10 @@ pub async fn save_config(
     .bind(i64::from(p.allow_plain_http))
     .bind(i64::from(p.delete_local_after_upload))
     .bind(p.remote_retention_days)
-    .execute(&a.db)
+    .execute(&mut tx)
     .await
     .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     audit::record(
         &a.db,
         &actor,

@@ -22,6 +22,7 @@ const DEFAULT_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default 
 
 #[derive(Clone)]
 struct ActiveRecording {
+    binding_refresh: i64,
     since: i64,
     stream: String,
     profile: Profile,
@@ -87,7 +88,7 @@ impl Default for Inner {
 #[derive(Default, Clone)]
 pub struct CloudRecordPool(Arc<Mutex<Inner>>, Arc<Mutex<()>>);
 
-fn now_epoch() -> i64 {
+pub(crate) fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -240,14 +241,25 @@ async fn remove_clip(
         tracing::warn!(id, "recording path unavailable, keeping index");
         return Ok(false);
     };
-    // Only claim local files that are not awaiting archival. Roll back the
-    // index change on filesystem failure so the next pass can retry it.
+    // Roll back the claim on filesystem failure. A retained local copy shares
+    // its index with the remote object and must never delete that index.
     let mut tx = db.begin().await.map_err(internal)?;
-    let claimed=wvp_storage::db::query(
-        "DELETE FROM cloud_records WHERE id=? AND file_path=? AND storage_kind='local' AND archive_status='local'",
+    let copy = wvp_storage::db::query(
+        "UPDATE cloud_records SET local_copy=0,file_path='' WHERE id=? AND file_path=? AND storage_kind='s3' AND local_copy=1"
     ).bind(id).bind(path).execute(&mut tx).await.map_err(internal)?;
-    if claimed.rows_affected() != 1 {
-        return Ok(false);
+    if copy.rows_affected() == 0 {
+        let claimed = wvp_storage::db::query(
+            "DELETE FROM cloud_records WHERE id=? AND file_path=?
+             AND storage_kind='local' AND archive_status='local'",
+        )
+        .bind(id)
+        .bind(path)
+        .execute(&mut tx)
+        .await
+        .map_err(internal)?;
+        if claimed.rows_affected() != 1 {
+            return Ok(false);
+        }
     }
     if let Err(err) = tokio::fs::remove_file(file).await {
         tracing::warn!(id,%err,"recording deletion failed, keeping index");
@@ -302,6 +314,21 @@ pub struct Mp4File<'a> {
     pub s3_object_key: &'a str,
 }
 
+// ZLM may finish a multipart upload after the live session has already disappeared.
+async fn bind_record_stream(
+    db: &DbPool,
+    node: &str,
+    stream: &str,
+    channel: &str,
+) -> Result<(), Code> {
+    wvp_storage::db::query(
+        "INSERT INTO record_stream_bindings(node_id,stream_id,channel_id,expires_at) VALUES(?,?,?,?)
+         ON CONFLICT(node_id,stream_id) DO UPDATE SET channel_id=excluded.channel_id, expires_at=excluded.expires_at"
+    ).bind(node).bind(stream).bind(channel).bind(now_epoch()+86400)
+      .execute(db).await.map_err(internal)?;
+    Ok(())
+}
+
 impl CloudRecordPool {
     pub async fn record_root(&self) -> PathBuf {
         self.0.lock().await.record_root.clone()
@@ -340,28 +367,62 @@ impl CloudRecordPool {
         db: &DbPool,
         live: &crate::live::Pool,
         file: Mp4File<'_>,
-    ) -> bool {
-        let mut channel_id = live.channel_for_stream(file.stream).await;
+    ) -> Result<(), Code> {
+        if file.file_name.trim().is_empty() {
+            return Err(Code::BAD_REQUEST);
+        }
+        let mut channel_id = wvp_storage::db::query_scalar::<String>(
+            "SELECT channel_id FROM record_stream_bindings WHERE (node_id=? OR node_id='') AND stream_id=? AND expires_at>? ORDER BY node_id DESC LIMIT 1"
+        ).bind(file.node).bind(file.stream).bind(now_epoch()).fetch_optional(db).await.map_err(internal)?;
+        if channel_id.is_none() {
+            channel_id = live.channel_for_node_stream(file.node, file.stream).await;
+        }
         if channel_id.is_none() {
             let inner = self.0.lock().await;
             channel_id = inner
                 .active
                 .iter()
-                .find(|(_, active)| active.stream == file.stream)
+                .find(|(_, active)| {
+                    active.stream == file.stream
+                        && (active.media.node_id().is_empty()
+                            || active.media.node_id() == file.node)
+                })
                 .map(|(ch, _)| ch.clone());
         }
         if channel_id.is_none() {
             channel_id = wvp_storage::db::query_scalar::<String>(
-                "SELECT channel_id FROM active_dialogs WHERE stream_id=? LIMIT 1",
+                "SELECT channel_id FROM active_dialogs WHERE stream_id=? AND (zlm_node=? OR zlm_node='') LIMIT 1",
             )
             .bind(file.stream)
+            .bind(file.node)
             .fetch_optional(db)
             .await
-            .ok()
-            .flatten();
+            .map_err(internal)?;
+        }
+        if channel_id.is_none() {
+            channel_id = wvp_storage::db::query_scalar::<String>(
+                "SELECT channel_id FROM stream_proxies WHERE stream_id=? AND (zlm_node=? OR zlm_node='') LIMIT 1",
+            )
+            .bind(file.stream)
+            .bind(file.node)
+            .fetch_optional(db)
+            .await
+            .map_err(internal)?;
         }
         let Some(channel_id) = channel_id else {
-            return false;
+            let known: bool = wvp_storage::db::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM cloud_records WHERE stream_id=? AND file_name=?)",
+            )
+            .bind(file.stream)
+            .bind(file.file_name)
+            .fetch_one(db)
+            .await
+            .map_err(internal)?;
+            return if known {
+                Ok(())
+            } else {
+                Err(Code::SERVICE_UNAVAILABLE)
+            };
         };
         let id = format!("{:016x}", rand::random::<u64>());
         let clean_tag: String = file
@@ -379,7 +440,7 @@ impl CloudRecordPool {
                     key = %file.s3_object_key,
                     "rejecting ZLM S3 hook with invalid object_key"
                 );
-                return false;
+                return Err(Code::BAD_REQUEST);
             };
             let matched = match crate::s3_archive::match_registered_target(
                 db,
@@ -399,9 +460,9 @@ impl CloudRecordPool {
                         region = %file.s3_region,
                         "rejecting ZLM S3 hook for unregistered or disabled s3 target"
                     );
-                    return false;
+                    return Err(Code::BAD_REQUEST);
                 }
-                Err(_) => return false,
+                Err(code) => return Err(code),
             };
             let result = wvp_storage::db::query(
                 "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,storage_id,object_key,archive_status,record_tag) \
@@ -420,9 +481,9 @@ impl CloudRecordPool {
             .bind(&clean_tag)
             .execute(db)
             .await;
-            return result.is_ok();
+            return result.map(|_| ()).map_err(internal);
         }
-        let result = async {
+        {
             let mut tx = db.begin().await.map_err(internal)?;
             let inserted = wvp_storage::db::query(
                 "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,record_tag) \
@@ -446,8 +507,6 @@ impl CloudRecordPool {
             }
             tx.commit().await.map_err(internal)
         }
-        .await;
-        result.is_ok()
     }
 
     pub async fn recording_health(
@@ -527,7 +586,7 @@ impl CloudRecordPool {
             )
         };
         let row = wvp_storage::db::query(
-            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) AS total, COUNT(*) AS cnt FROM cloud_records WHERE storage_kind='local'",
+            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) AS total, COUNT(*) AS cnt FROM cloud_records WHERE storage_kind='local' OR local_copy=1",
         )
         .fetch_one(db)
         .await;
@@ -538,6 +597,16 @@ impl CloudRecordPool {
             ),
             Err(err) => return Err(internal(err)),
         };
+        let hook_row = wvp_storage::db::query(
+            "SELECT CAST(COALESCE(SUM(CASE WHEN retry_at>0 THEN 1 ELSE 0 END),0) AS BIGINT) AS retrying,
+                    CAST(COALESCE(SUM(CASE WHEN retry_at=0 THEN 1 ELSE 0 END),0) AS BIGINT) AS manual
+             FROM pending_record_hooks",
+        )
+        .fetch_one(db)
+        .await
+        .map_err(internal)?;
+        let pending_record_hooks = hook_row.get::<i64, _>("retrying").max(0) as u64;
+        let manual_recovery_hooks = hook_row.get::<i64, _>("manual").max(0) as u64;
         let usage_percent = if watermark == 0 {
             0.0
         } else {
@@ -550,6 +619,8 @@ impl CloudRecordPool {
             "usage_percent": (usage_percent * 10.0).round() / 10.0,
             "alert": alert,
             "record_count": count,
+            "pending_record_hooks": pending_record_hooks,
+            "manual_recovery_hooks": manual_recovery_hooks,
             "last_cleanup": last_cleanup,
             "cleanup_failed":cleanup_failed,
             "disk":probe_disk(root).await,
@@ -565,6 +636,19 @@ impl CloudRecordPool {
                 .live
                 .recording_attached(channel, active.profile, &active.stream, &reason)
                 .await;
+            if !attached || desired != Some(active.profile) || active.binding_refresh <= now_epoch()
+            {
+                if bind_record_stream(&app.db, active.media.node_id(), &active.stream, channel)
+                    .await
+                    .is_err()
+                {
+                    // A removed channel can no longer satisfy the foreign key.
+                    // Never prevent stop/unpin when the binding cannot be refreshed.
+                    tracing::warn!(channel, "could not renew recording stream binding");
+                } else if let Some(entry) = self.0.lock().await.active.get_mut(channel) {
+                    entry.binding_refresh = now_epoch() + 43200;
+                }
+            }
             if attached && desired == Some(active.profile) {
                 match active.media.recording(&active.stream).await {
                     Some(true) => return update,
@@ -643,10 +727,16 @@ impl CloudRecordPool {
                     &r.get::<String, _>("window_end"),
                 )
         });
-        if still_due && media.start_record(&stream, 600).await {
+        if still_due
+            && bind_record_stream(&app.db, media.node_id(), &stream, channel)
+                .await
+                .is_ok()
+            && media.start_record(&stream, 600).await
+        {
             self.0.lock().await.active.insert(
                 channel.to_owned(),
                 ActiveRecording {
+                    binding_refresh: now_epoch() + 43200,
                     since: now_epoch(),
                     stream,
                     profile,
@@ -720,6 +810,11 @@ impl CloudRecordPool {
         let tz = self.0.lock().await.tz_offset_min;
         let now_hhmm = current_local_hhmm(tz);
         let now = now_epoch();
+        wvp_storage::db::query("DELETE FROM record_stream_bindings WHERE expires_at<=?")
+            .bind(now)
+            .execute(db)
+            .await
+            .map_err(internal)?;
         let plans = wvp_storage::db::query(
             "SELECT channel_id,enabled,profile,window_start,window_end,retention_days,max_bytes,recording FROM record_plans",
         )
@@ -809,7 +904,7 @@ impl CloudRecordPool {
             let limit = row.get::<i64, _>("max_bytes").max(0);
             // Remove expired clips first. Quota eviction then sees only the remaining bytes.
             let expired = wvp_storage::db::query(
-                "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND archive_status='local' AND (start_time + duration) < ?",
+                "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND ((storage_kind='local' AND archive_status='local') OR local_copy=1) AND (start_time + duration) < ?",
             ).bind(&ch).bind(cutoff).fetch_all(db).await.map_err(internal)?;
             for clip in expired {
                 if remove_clip(
@@ -832,7 +927,7 @@ impl CloudRecordPool {
                 continue;
             }
             let clips = wvp_storage::db::query(
-                "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND archive_status='local' ORDER BY start_time,id",
+                "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND ((storage_kind='local' AND archive_status='local') OR local_copy=1) ORDER BY start_time,id",
             ).bind(&ch).fetch_all(db).await.map_err(internal)?;
             let clips: Vec<_> = clips
                 .into_iter()
@@ -865,12 +960,12 @@ impl CloudRecordPool {
             }
         }
         let mut total_bytes = wvp_storage::db::query_scalar::<i64>(
-            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM cloud_records WHERE storage_kind='local'",
+            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM cloud_records WHERE storage_kind='local' OR local_copy=1",
         ).fetch_one(db).await.map_err(internal)?.max(0) as u64;
         if watermark > 0 && total_bytes.saturating_sub(deferred_bytes) >= watermark {
             let target = (watermark as f64 * 0.85) as u64;
             let oldest = wvp_storage::db::query(
-                "SELECT id,file_path,file_size FROM cloud_records WHERE storage_kind='local' AND archive_status='local' ORDER BY start_time,id LIMIT 200",
+                "SELECT id,file_path,file_size FROM cloud_records WHERE (storage_kind='local' AND archive_status='local') OR local_copy=1 ORDER BY start_time,id LIMIT 200",
             ).fetch_all(db).await.map_err(internal)?;
             for clip in oldest {
                 if deferred.contains(&clip.get::<String, _>("id")) {
@@ -1216,7 +1311,7 @@ pub async fn serve_file(
     Query(q): Query<FileQuery>,
 ) -> Result<Response<Body>, Code> {
     let row = wvp_storage::db::query(
-        "SELECT channel_id,file_name,file_path,storage_kind,object_key,storage_id FROM cloud_records WHERE id=?",
+        "SELECT channel_id,file_name,file_path,storage_kind,object_key,storage_id,local_copy FROM cloud_records WHERE id=?",
     )
     .bind(&id)
     .fetch_optional(&a.db)
@@ -1250,7 +1345,11 @@ pub async fn serve_file(
         let inner = a.cloud_record.0.lock().await;
         (inner.record_root.clone(), inner.zlm_prefix.clone())
     };
-    let local_safe = resolve_record_path(&root, &file_path, zlm_prefix.as_deref());
+    let local_safe = if storage_kind == "local" || row.get::<i64, _>("local_copy") == 1 {
+        resolve_record_path(&root, &file_path, zlm_prefix.as_deref())
+    } else {
+        None
+    };
     if local_safe.is_none() && storage_kind == "s3" && !object_key.is_empty() {
         let range_val = h.get(header::RANGE).and_then(|v| v.to_str().ok());
         let download_name = (q.download == Some(1)).then_some(disp_name.as_str());

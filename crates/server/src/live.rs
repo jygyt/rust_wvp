@@ -366,11 +366,18 @@ impl Pool {
         kick_all(targets).await;
     }
     pub async fn channel_for_stream(&self, stream: &str) -> Option<String> {
-        self.0
-            .lock()
-            .await
-            .iter()
-            .find(|(_, s)| s.stream == stream)
+        self.channel_for_node_stream("", stream).await
+    }
+    pub async fn channel_for_node_stream(&self, node: &str, stream: &str) -> Option<String> {
+        let all = self.0.lock().await;
+        all.iter()
+            .find(|(_, s)| {
+                s.stream == stream
+                    && (node.is_empty()
+                        || s.media
+                            .as_ref()
+                            .is_some_and(|m| m.node_id().is_empty() || m.node_id() == node))
+            })
             .map(|((ch, _), _)| ch.clone())
     }
     #[cfg(test)]
