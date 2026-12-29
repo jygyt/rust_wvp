@@ -266,10 +266,38 @@ mod tests {
         let mysql_ddl = schema_for_dialect(MySql);
         assert!(mysql_ddl.contains("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"));
         assert!(mysql_ddl.contains("AUTO_INCREMENT"));
+        assert!(
+            !mysql_ddl.to_ascii_uppercase().contains("ON CONFLICT"),
+            "MySQL DDL must not contain PostgreSQL ON CONFLICT"
+        );
 
         let dm_ddl = schema_for_dialect(Dm8);
         assert!(dm_ddl.contains("IDENTITY(1,1)"));
         assert!(dm_ddl.contains("CLOB"));
+        assert!(
+            !dm_ddl.to_ascii_uppercase().contains("ON CONFLICT"),
+            "DM8 DDL must not contain PostgreSQL ON CONFLICT"
+        );
+
+        for d in [Sqlite, Postgres, MySql, KingbaseES, Dm8] {
+            let ddl = schema_for_dialect(d);
+            for required in [
+                "s3_targets",
+                "s3_routes",
+                "public_endpoint",
+                "auto_upload_local",
+                "record_tag",
+                "idx_cloud_records_storage_expiry",
+                "idx_cloud_records_local_cleanup",
+                "idx_s3_upload_jobs_status_retry",
+            ] {
+                assert!(ddl.contains(required), "{d:?} DDL missing {required}");
+            }
+            assert!(
+                !ddl.contains("agent_node"),
+                "{d:?} DDL should not contain removed agent_node column"
+            );
+        }
 
         let kb_ddl = schema_for_dialect(KingbaseES);
         assert!(kb_ddl.contains("KingbaseES"));

@@ -286,12 +286,20 @@ fn parse_range_header(raw: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 pub struct Mp4File<'a> {
+    pub node: &'a str,
     pub stream: &'a str,
     pub file_name: &'a str,
     pub file_path: &'a str,
     pub file_size: i64,
     pub start_time: i64,
     pub duration: i64,
+    pub record_tag: &'a str,
+    pub storage_type: &'a str,
+    pub s3_endpoint: &'a str,
+    pub s3_public_endpoint: &'a str,
+    pub s3_bucket: &'a str,
+    pub s3_region: &'a str,
+    pub s3_object_key: &'a str,
 }
 
 impl CloudRecordPool {
@@ -356,34 +364,90 @@ impl CloudRecordPool {
             return false;
         };
         let id = format!("{:016x}", rand::random::<u64>());
-        let ok = wvp_storage::db::query(
-            "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind) VALUES(?,?,?,?,?,?,?,?,'local') ON CONFLICT(stream_id,file_name) DO UPDATE SET file_path=excluded.file_path,file_size=excluded.file_size,duration=excluded.duration",
-        )
-        .bind(&id)
-        .bind(&channel_id)
-        .bind(file.stream)
-        .bind(file.file_name)
-        .bind(file.file_path)
-        .bind(file.file_size.max(0))
-        .bind(file.start_time)
-        .bind(file.duration.max(0))
-        .execute(db)
-        .await
-        .is_ok();
-        if ok {
-            let actual_id: String = wvp_storage::db::query_scalar(
-                "SELECT id FROM cloud_records WHERE stream_id=? AND file_name=? LIMIT 1",
+        let clean_tag: String = file
+            .record_tag
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        if file.storage_type.eq_ignore_ascii_case("s3") {
+            let Some(clean_key) = crate::s3_archive::clean_object_key(file.s3_object_key) else {
+                tracing::warn!(
+                    node = %file.node,
+                    stream = %file.stream,
+                    key = %file.s3_object_key,
+                    "rejecting ZLM S3 hook with invalid object_key"
+                );
+                return false;
+            };
+            let matched = match crate::s3_archive::match_registered_target(
+                db,
+                file.s3_endpoint,
+                file.s3_public_endpoint,
+                file.s3_bucket,
             )
+            .await
+            {
+                Ok(Some(storage_id)) => storage_id,
+                Ok(None) => {
+                    tracing::warn!(
+                        node = %file.node,
+                        stream = %file.stream,
+                        endpoint = %file.s3_endpoint,
+                        bucket = %file.s3_bucket,
+                        region = %file.s3_region,
+                        "rejecting ZLM S3 hook for unregistered or disabled s3 target"
+                    );
+                    return false;
+                }
+                Err(_) => return false,
+            };
+            let result = wvp_storage::db::query(
+                "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,storage_id,object_key,archive_status,record_tag) \
+                 VALUES(?,?,?,?,?,?,?,?,'s3',?,?,'archived',?) ON CONFLICT(stream_id,file_name) DO NOTHING",
+            )
+            .bind(&id)
+            .bind(&channel_id)
             .bind(file.stream)
             .bind(file.file_name)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(id);
-            crate::s3_archive::enqueue_record(db, &actual_id, &channel_id, file.file_name).await;
+            .bind(file.file_path)
+            .bind(file.file_size.max(0))
+            .bind(file.start_time)
+            .bind(file.duration.max(0))
+            .bind(&matched)
+            .bind(&clean_key)
+            .bind(&clean_tag)
+            .execute(db)
+            .await;
+            return result.is_ok();
         }
-        ok
+        let result = async {
+            let mut tx = db.begin().await.map_err(internal)?;
+            let inserted = wvp_storage::db::query(
+                "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,record_tag) \
+                 VALUES(?,?,?,?,?,?,?,?,'local',?) ON CONFLICT(stream_id,file_name) DO NOTHING",
+            )
+            .bind(&id)
+            .bind(&channel_id)
+            .bind(file.stream)
+            .bind(file.file_name)
+            .bind(file.file_path)
+            .bind(file.file_size.max(0))
+            .bind(file.start_time)
+            .bind(file.duration.max(0))
+            .bind(&clean_tag)
+            .execute(&mut tx)
+            .await
+            .map_err(internal)?;
+            if inserted.rows_affected() == 1 {
+                crate::s3_archive::enqueue_record(&mut tx, &id, &channel_id, file.file_name)
+                    .await?;
+            }
+            tx.commit().await.map_err(internal)
+        }
+        .await;
+        result.is_ok()
     }
 
     pub async fn recording_health(
@@ -1003,77 +1067,129 @@ pub async fn list_records(
     Query(q): Query<RecordFilter>,
 ) -> Result<Json<Value>, Code> {
     let user = auth::has_any_role_with_action(&a, &h, "live:play").await?;
-    let (all_ch, allowed) = auth::allowed_channels_for_action(&a.db, &user, "live:play").await?;
-    if let Some(ref ch) = q.channel_id
-        && !(all_ch || allowed.contains(ch))
-    {
-        return Err(Code::FORBIDDEN);
+    if let Some(ref ch) = q.channel_id {
+        auth::authorize(&a, &h, "live:play", ch).await?;
     }
     let paginated = q.page.is_some() || q.page_size.is_some();
     let kw =
         q.q.as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
-    let sql = if paginated {
-        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC"
-    } else {
-        "SELECT r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,r.file_size,r.start_time,r.duration,r.storage_kind,r.object_key,r.archive_status,r.created FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id WHERE (?1 IS NULL OR r.channel_id=?1) AND (?2 IS NULL OR r.start_time>=?2) AND (?3 IS NULL OR r.start_time<=?3) ORDER BY r.start_time DESC LIMIT 300"
-    };
-    let rows = wvp_storage::db::query(sql)
-        .bind(q.channel_id.as_deref())
-        .bind(q.start)
-        .bind(q.end)
-        .fetch_all(&a.db)
-        .await
-        .map_err(internal)?;
-    let mut out = Vec::new();
-    for r in rows {
-        let ch: String = r.get("channel_id");
-        if !(all_ch || allowed.contains(&ch)) {
-            continue;
+
+    enum Arg {
+        Str(String),
+        I64(i64),
+    }
+    let mut from_where = String::from(
+        "FROM cloud_records r LEFT JOIN channels c ON c.channel_id=r.channel_id \
+         WHERE EXISTS (SELECT 1 FROM user_roles ur \
+           JOIN role_permissions rp ON rp.role=ur.role AND rp.action='live:play' \
+           JOIN role_channel_scopes rs ON rs.role=ur.role \
+           WHERE ur.username=? \
+             AND (rs.scope IN ('*', r.channel_id) \
+               OR (c.device_id IS NOT NULL AND rs.scope IN (c.device_id, 'device:' || c.device_id))))",
+    );
+    let mut args = vec![Arg::Str(user)];
+    if let Some(ref ch) = q.channel_id {
+        from_where.push_str(" AND r.channel_id=?");
+        args.push(Arg::Str(ch.clone()));
+    }
+    if let Some(start) = q.start {
+        from_where.push_str(" AND r.start_time>=?");
+        args.push(Arg::I64(start));
+    }
+    if let Some(end) = q.end {
+        from_where.push_str(" AND r.start_time<=?");
+        args.push(Arg::I64(end));
+    }
+    if !kw.is_empty() {
+        let escaped = kw.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        let pattern = format!("%{escaped}%");
+        from_where.push_str(
+            " AND (LOWER(r.file_name) LIKE ? ESCAPE '!' \
+              OR LOWER(COALESCE(c.name,'')) LIKE ? ESCAPE '!' \
+              OR LOWER(r.stream_id) LIKE ? ESCAPE '!' \
+              OR LOWER(r.record_tag) LIKE ? ESCAPE '!')",
+        );
+        for _ in 0..4 {
+            args.push(Arg::Str(pattern.clone()));
         }
-        let ch_name = r
-            .get::<Option<String>, _>("channel_name")
-            .unwrap_or_default();
-        let file_name: String = r.get("file_name");
-        let stream_id: String = r.get("stream_id");
-        if !kw.is_empty()
-            && !file_name.to_ascii_lowercase().contains(&kw)
-            && !ch_name.to_ascii_lowercase().contains(&kw)
-            && !stream_id.to_ascii_lowercase().contains(&kw)
-        {
-            continue;
-        }
-        out.push(json!({
+    }
+
+    let select_cols = "r.id,r.channel_id,c.name AS channel_name,r.stream_id,r.file_name,\
+                       r.file_size,r.start_time,r.duration,r.storage_kind,r.storage_id,\
+                       r.object_key,r.archive_status,r.record_tag,r.created";
+    let map_row = |r: wvp_storage::db::DbRow| -> Value {
+        json!({
             "id": r.get::<String, _>("id"),
-            "channel_id": ch,
-            "channel_name": ch_name,
-            "stream_id": stream_id,
-            "file_name": file_name,
+            "channel_id": r.get::<String, _>("channel_id"),
+            "channel_name": r.get::<Option<String>, _>("channel_name").unwrap_or_default(),
+            "stream_id": r.get::<String, _>("stream_id"),
+            "file_name": r.get::<String, _>("file_name"),
             "file_size": r.get::<i64, _>("file_size"),
             "start_time": r.get::<i64, _>("start_time"),
             "duration": r.get::<i64, _>("duration"),
             "storage_kind": r.get::<String, _>("storage_kind"),
+            "storage_id": r.get::<String, _>("storage_id"),
             "object_key": r.get::<String, _>("object_key"),
             "archive_status": r.get::<String, _>("archive_status"),
+            "record_tag": r.get::<String, _>("record_tag"),
             "created": r.get::<String, _>("created"),
-        }));
-    }
+        })
+    };
+
     if paginated {
-        let total = out.len();
         let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
         let page = q.page.unwrap_or(1).max(1);
-        let start = (page - 1).saturating_mul(page_size).min(total);
-        let end = (start + page_size).min(total);
-        let slice = out.drain(start..end).collect::<Vec<_>>();
+        let offset = (page - 1).saturating_mul(page_size);
+        let count_sql = format!("SELECT COUNT(*) {from_where}");
+        let page_sql = format!(
+            "SELECT {select_cols} {from_where} ORDER BY r.start_time DESC, r.id DESC LIMIT ? OFFSET ?"
+        );
+        let mut tx = a.db.begin().await.map_err(internal)?;
+        let mut count_q = wvp_storage::db::query_scalar::<i64>(&count_sql);
+        for arg in &args {
+            count_q = match arg {
+                Arg::Str(s) => count_q.bind(s),
+                Arg::I64(n) => count_q.bind(*n),
+            };
+        }
+        let total = count_q.fetch_one(&mut tx).await.map_err(internal)?.max(0) as usize;
+        let mut page_q = wvp_storage::db::query(&page_sql);
+        for arg in &args {
+            page_q = match arg {
+                Arg::Str(s) => page_q.bind(s),
+                Arg::I64(n) => page_q.bind(*n),
+            };
+        }
+        let rows = page_q
+            .bind(page_size as i64)
+            .bind(offset as i64)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        let items: Vec<Value> = rows.into_iter().map(map_row).collect();
         return Ok(Json(json!({
-            "items": slice,
+            "items": items,
             "total": total,
             "page": page,
             "page_size": page_size,
         })));
     }
-    Ok(Json(Value::Array(out)))
+
+    let list_sql = format!(
+        "SELECT {select_cols} {from_where} ORDER BY r.start_time DESC, r.id DESC LIMIT 300"
+    );
+    let mut list_q = wvp_storage::db::query(&list_sql);
+    for arg in &args {
+        list_q = match arg {
+            Arg::Str(s) => list_q.bind(s),
+            Arg::I64(n) => list_q.bind(*n),
+        };
+    }
+    let rows = list_q.fetch_all(&a.db).await.map_err(internal)?;
+    Ok(Json(Value::Array(rows.into_iter().map(map_row).collect())))
 }
 
 pub async fn storage(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
@@ -1099,16 +1215,20 @@ pub async fn serve_file(
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response<Body>, Code> {
-    let row: Option<(String, String, String, String, String)> = wvp_storage::db::query_as(
-        "SELECT channel_id,file_name,file_path,storage_kind,object_key FROM cloud_records WHERE id=?",
+    let row = wvp_storage::db::query(
+        "SELECT channel_id,file_name,file_path,storage_kind,object_key,storage_id FROM cloud_records WHERE id=?",
     )
     .bind(&id)
     .fetch_optional(&a.db)
     .await
-    .map_err(internal)?;
-    let Some((channel_id, file_name, file_path, storage_kind, object_key)) = row else {
-        return Err(Code::NOT_FOUND);
-    };
+    .map_err(internal)?
+    .ok_or(Code::NOT_FOUND)?;
+    let channel_id: String = row.get("channel_id");
+    let file_name: String = row.get("file_name");
+    let file_path: String = row.get("file_path");
+    let storage_kind: String = row.get("storage_kind");
+    let object_key: String = row.get("object_key");
+    let storage_id: String = row.get("storage_id");
     auth::authorize(&a, &h, "live:play", &channel_id).await?;
 
     let clean_name: String = file_name
@@ -1120,24 +1240,48 @@ pub async fn serve_file(
     } else {
         clean_name
     };
+    let content_type = if disp_name.to_ascii_lowercase().ends_with(".flv") {
+        "video/x-flv"
+    } else {
+        "video/mp4"
+    };
 
     let (root, zlm_prefix) = {
         let inner = a.cloud_record.0.lock().await;
         (inner.record_root.clone(), inner.zlm_prefix.clone())
     };
     let local_safe = resolve_record_path(&root, &file_path, zlm_prefix.as_deref());
-    if local_safe.is_none() && (storage_kind == "s3" || !object_key.is_empty()) {
+    if local_safe.is_none() && storage_kind == "s3" && !object_key.is_empty() {
         let range_val = h.get(header::RANGE).and_then(|v| v.to_str().ok());
-        let (status_u16, content_range, bytes) =
-            crate::s3_archive::proxy_get_object(&a.db, &object_key, range_val).await?;
-        let status = Code::from_u16(status_u16).unwrap_or(Code::OK);
+        let download_name = (q.download == Some(1)).then_some(disp_name.as_str());
+        let response = match crate::s3_archive::playback(
+            &a.db,
+            &storage_id,
+            &object_key,
+            range_val,
+            download_name,
+        )
+        .await?
+        {
+            Ok(resp) => resp,
+            Err(location) => {
+                return Response::builder()
+                    .status(Code::TEMPORARY_REDIRECT)
+                    .header(header::LOCATION, location)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("referrer-policy", "no-referrer")
+                    .body(Body::empty())
+                    .map_err(internal);
+            }
+        };
         let mut builder = Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "video/mp4")
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, bytes.len().to_string());
-        if let Some(cr) = content_range {
-            builder = builder.header(header::CONTENT_RANGE, cr);
+            .status(response.status())
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes");
+        for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
+            if let Some(value) = response.headers().get(&name) {
+                builder = builder.header(name, value);
+            }
         }
         if q.download == Some(1) {
             builder = builder.header(
@@ -1145,7 +1289,9 @@ pub async fn serve_file(
                 format!("attachment; filename=\"{disp_name}\""),
             );
         }
-        return builder.body(Body::from(bytes)).map_err(internal);
+        return builder
+            .body(Body::from_stream(response.bytes_stream()))
+            .map_err(internal);
     }
 
     let safe_path = local_safe.ok_or(Code::NOT_FOUND)?;
@@ -1163,11 +1309,10 @@ pub async fn serve_file(
         file.seek(std::io::SeekFrom::Start(start))
             .await
             .map_err(internal)?;
-        let mut buf = vec![0u8; len as usize];
-        file.read_exact(&mut buf).await.map_err(internal)?;
+        let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 * 1024);
         let mut builder = Response::builder()
             .status(Code::PARTIAL_CONTENT)
-            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CONTENT_TYPE, content_type)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, len.to_string())
             .header(
@@ -1180,14 +1325,13 @@ pub async fn serve_file(
                 format!("attachment; filename=\"{disp_name}\""),
             );
         }
-        return builder.body(Body::from(buf)).map_err(internal);
+        return builder.body(Body::from_stream(stream)).map_err(internal);
     }
 
-    let mut buf = Vec::with_capacity(total as usize);
-    file.read_to_end(&mut buf).await.map_err(internal)?;
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
     let mut builder = Response::builder()
         .status(Code::OK)
-        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total.to_string());
     if q.download == Some(1) {
@@ -1196,7 +1340,7 @@ pub async fn serve_file(
             format!("attachment; filename=\"{disp_name}\""),
         );
     }
-    builder.body(Body::from(buf)).map_err(internal)
+    builder.body(Body::from_stream(stream)).map_err(internal)
 }
 
 #[cfg(test)]

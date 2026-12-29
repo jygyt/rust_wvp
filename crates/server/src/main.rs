@@ -1903,6 +1903,18 @@ fn router_with_allowed_hosts(a: App, hosts: Vec<String>) -> Router {
             "/api/v1/cloud-records/s3/config",
             get(s3_archive::get_config).post(s3_archive::save_config),
         )
+        .route(
+            "/api/v1/cloud-records/s3/targets/{id}/delete",
+            post(s3_archive::delete_target),
+        )
+        .route(
+            "/api/v1/cloud-records/s3/routes",
+            post(s3_archive::save_route),
+        )
+        .route(
+            "/api/v1/cloud-records/s3/backfill",
+            post(s3_archive::backfill),
+        )
         .route("/api/v1/cloud-records/s3/jobs", get(s3_archive::list_jobs))
         .route("/api/v1/cloud-records/s3/sync", post(s3_archive::sync_now))
         .route(
@@ -2456,8 +2468,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick.tick().await;
                 let _ = app.db.purge_expired_sessions().await;
                 let _ = app.cloud_record.reconcile_and_cleanup(&app).await;
-                let root = app.cloud_record.record_root().await;
-                let _ = s3_archive::sync_queue_and_cleanup(&app.db, &root, false).await;
+            }
+        }
+    });
+    // S3 latency must never stall the recorder's one-minute scheduling loop.
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            let root = app.cloud_record.record_root().await;
+            loop {
+                let report = s3_archive::sync_queue_and_cleanup(&app.db, &root, false).await;
+                let saturated = report["uploaded"].as_u64().unwrap_or(0) >= 4;
+                tokio::time::sleep(std::time::Duration::from_secs(if saturated {
+                    1
+                } else {
+                    5
+                }))
+                .await;
             }
         }
     });

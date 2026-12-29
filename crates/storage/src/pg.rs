@@ -35,6 +35,11 @@ fn glob_to_like(pattern: &str) -> String {
 pub async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA_PG_SQL).execute(pool).await?;
     for stmt in [
+        "ALTER TABLE cloud_records ADD COLUMN IF NOT EXISTS storage_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE cloud_records ADD COLUMN IF NOT EXISTS record_tag TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE s3_targets ADD COLUMN IF NOT EXISTS public_endpoint TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE s3_targets ADD COLUMN IF NOT EXISTS auto_upload_local INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE s3_upload_jobs ADD COLUMN IF NOT EXISTS lease TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS maintenance INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE media_nodes ADD COLUMN IF NOT EXISTS fail_threshold INTEGER NOT NULL DEFAULT 3",
@@ -44,6 +49,9 @@ pub async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE push_streams ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
         "ALTER TABLE push_streams ADD COLUMN IF NOT EXISTS zlm_node TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE onvif_devices ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'lan'",
+        "CREATE INDEX IF NOT EXISTS idx_cloud_records_storage_expiry ON cloud_records(storage_id, storage_kind, start_time)",
+        "CREATE INDEX IF NOT EXISTS idx_cloud_records_local_cleanup ON cloud_records(storage_kind, archive_status, start_time)",
+        "CREATE INDEX IF NOT EXISTS idx_s3_upload_jobs_status_retry ON s3_upload_jobs(status, next_retry_at)",
         "CREATE INDEX IF NOT EXISTS idx_onvif_devices_status_zone ON onvif_devices(status, network_zone, created DESC)",
         "CREATE INDEX IF NOT EXISTS idx_onvif_profiles_device ON onvif_profiles(onvif_device_id)",
         "CREATE INDEX IF NOT EXISTS idx_jt808_terminals_status ON jt808_terminals(status, created DESC)",
@@ -53,6 +61,7 @@ pub async fn init_postgres_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_push_streams_node_zone ON push_streams(zlm_node, network_zone, online)",
         "CREATE INDEX IF NOT EXISTS idx_media_nodes_status_zone ON media_nodes(enabled, maintenance, status, network_zone)",
         "CREATE INDEX IF NOT EXISTS idx_record_plans_enabled_rec ON record_plans(enabled, recording)",
+        "INSERT INTO s3_targets(id,enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) SELECT 'default',enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days FROM s3_config WHERE id=1 ON CONFLICT(id) DO NOTHING",
     ] {
         sqlx::query(stmt).execute(pool).await?;
     }

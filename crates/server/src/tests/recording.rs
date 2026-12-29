@@ -698,3 +698,628 @@ async fn recording_health_filters_scope_and_schedule() {
     assert_eq!(outside["due"], 0);
     assert_eq!(outside["missing"], 0);
 }
+
+#[tokio::test]
+async fn s3_routes_pin_history_and_reject_retargeting() {
+    let f = Fixture::new().await;
+    let db = &f.app.db;
+    for id in ["default", "secondary"] {
+        let result=call(&f.app,"cloud-records/s3/config",&f.admin,Some(json!({
+            "id":id,"enabled":true,"endpoint":"https://objects.example.invalid","bucket":id,
+            "access_key":"test","secret_key":"only-a-test","direct_play":true,"remote_retention_days":0
+        }))).await;
+        assert_eq!(result.status(), Code::OK);
+    }
+    query("UPDATE channels SET business_group='west' WHERE channel_id='ch'")
+        .execute(db)
+        .await
+        .unwrap();
+    for (scope, selector, target) in [
+        ("global", "*", "secondary"),
+        ("group", "west", "default"),
+        ("device", "dev", "secondary"),
+        ("channel", "ch", "default"),
+    ] {
+        let result = call(
+            &f.app,
+            "cloud-records/s3/routes",
+            &f.admin,
+            Some(json!({"scope":scope,"selector":selector,"target":target})),
+        )
+        .await;
+        assert_eq!(result.status(), Code::OK);
+        insert_clip(&f, scope, false, 42).await;
+        let result = call(
+            &f.app,
+            "cloud-records/s3/backfill",
+            &f.admin,
+            Some(json!({"channel_id":"ch"})),
+        )
+        .await;
+        assert_eq!(result.status(), Code::OK);
+        let stored: String = query_scalar("SELECT storage_id FROM cloud_records WHERE id=?")
+            .bind(scope)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(stored, target);
+    }
+    let old: String = query_scalar("SELECT storage_id FROM cloud_records WHERE id='global'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(old, "secondary");
+    query("UPDATE cloud_records SET archive_status='archived',storage_kind='s3' WHERE id='global'")
+        .execute(db)
+        .await
+        .unwrap();
+    let playback = call(&f.app, "cloud-records/global/file", &f.admin, None).await;
+    assert_eq!(playback.status(), Code::TEMPORARY_REDIRECT);
+    let location = playback.headers()["location"].to_str().unwrap();
+    assert!(location.starts_with("https://objects.example.invalid/secondary/"));
+    assert!(location.contains("X-Amz-Signature="));
+    assert!(!location.contains("only-a-test"));
+    let change=call(&f.app,"cloud-records/s3/config",&f.admin,Some(json!({
+        "id":"secondary","enabled":true,"endpoint":"https://objects.example.invalid","bucket":"changed","access_key":"test"
+    }))).await;
+    assert_eq!(change.status(), Code::CONFLICT);
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM s3_upload_jobs")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+#[tokio::test]
+async fn zlm_s3_hook_ingests_registered_target_directly_and_rejects_unknown_or_traversal() {
+    let mut f = Fixture::new().await;
+    let hook_key = "h".repeat(32);
+    f.app.hook = Some((hook_key.clone(), "node-b".into()));
+    let stream_id = f
+        .app
+        .live
+        .seed_ready_for_test(
+            "ch",
+            "viewer",
+            "operator",
+            f.app.media.media_by_id(&f.app.db, "node-b").await.unwrap(),
+        )
+        .await
+        .1;
+
+    // Register target with internal + public endpoint and auto_upload_local = false.
+    let save = call(
+        &f.app,
+        "cloud-records/s3/config",
+        &f.admin,
+        Some(json!({
+            "id": "minio-east",
+            "enabled": true,
+            "direct_play": true,
+            "auto_upload_local": false,
+            "endpoint": "http://172.30.6.252:39000/",
+            "public_endpoint": "https://vod.example.invalid/",
+            "region": "us-east-1",
+            "bucket": "video",
+            "access_key": "AKIAEAST",
+            "secret_key": "SECRET-EAST-KEY",
+            "path_style": true,
+            "allow_plain_http": true,
+            "remote_retention_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(save.status(), Code::OK);
+
+    let send_hook = |app: &App, body: Value| {
+        let key = hook_key.clone();
+        let app = app.clone();
+        async move {
+            router(app)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/hooks/zlm/on_record_mp4")
+                        .header("content-type", "application/json")
+                        .header("x-wvp-hook", key)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Valid ZLM direct S3 hook with floating time_len -> ingested directly as s3/archived without upload job.
+    let res = send_hook(
+        &f.app,
+        json!({
+            "mediaServerId": "node-b",
+            "app": "rtp",
+            "vhost": "__defaultVhost__",
+            "stream": stream_id,
+            "file_name": "2026-12-29-10-00-00-0.mp4",
+            "file_path": "s3://video/record/course-01/rtp/stream/2026-12-29-10-00-00-0.mp4",
+            "file_size": 123456,
+            "start_time": 1798500000,
+            "time_len": 599.84,
+            "record_tag": "course-01",
+            "storage_type": "s3",
+            "s3_endpoint": "http://172.30.6.252:39000",
+            "s3_public_endpoint": "https://vod.example.invalid",
+            "s3_bucket": "video",
+            "s3_region": "us-east-1",
+            "s3_object_key": "record/course-01/rtp/stream/2026-12-29-10-00-00-0.mp4"
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), Code::OK);
+
+    // Duplicate delivery is idempotent.
+    let dup = send_hook(
+        &f.app,
+        json!({
+            "mediaServerId": "node-b",
+            "app": "rtp",
+            "vhost": "__defaultVhost__",
+            "stream": stream_id,
+            "file_name": "2026-12-29-10-00-00-0.mp4",
+            "file_path": "s3://video/record/course-01/rtp/stream/2026-12-29-10-00-00-0.mp4",
+            "file_size": 123456,
+            "start_time": 1798500000,
+            "time_len": 599.84,
+            "record_tag": "course-01",
+            "storage_type": "s3",
+            "s3_endpoint": "http://172.30.6.252:39000",
+            "s3_bucket": "video",
+            "s3_object_key": "record/course-01/rtp/stream/2026-12-29-10-00-00-0.mp4"
+        }),
+    )
+    .await;
+    assert_eq!(dup.status(), Code::OK);
+
+    let row = query("SELECT storage_kind,storage_id,archive_status,object_key,duration,record_tag FROM cloud_records WHERE file_name='2026-12-29-10-00-00-0.mp4'")
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("storage_kind"), "s3");
+    assert_eq!(row.get::<String, _>("storage_id"), "minio-east");
+    assert_eq!(row.get::<String, _>("archive_status"), "archived");
+    assert_eq!(
+        row.get::<String, _>("object_key"),
+        "record/course-01/rtp/stream/2026-12-29-10-00-00-0.mp4"
+    );
+    assert_eq!(row.get::<i64, _>("duration"), 600);
+    assert_eq!(row.get::<String, _>("record_tag"), "course-01");
+    let jobs: i64 = query_scalar("SELECT COUNT(*) FROM s3_upload_jobs")
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+
+    // 2. Unregistered endpoint and traversal object_key must be rejected (not persisted).
+    for (fname, ep, key) in [
+        ("evil.mp4", "http://evil.invalid:9000", "record/a.mp4"),
+        ("trav.mp4", "http://172.30.6.252:39000", "../secret.mp4"),
+    ] {
+        let r = send_hook(
+            &f.app,
+            json!({
+                "mediaServerId": "node-b",
+                "app": "rtp",
+                "vhost": "__defaultVhost__",
+                "stream": stream_id,
+                "file_name": fname,
+                "file_path": "s3://video/bad",
+                "file_size": 1000,
+                "start_time": 1798500100,
+                "time_len": 10.0,
+                "storage_type": "s3",
+                "s3_endpoint": ep,
+                "s3_bucket": "video",
+                "s3_object_key": key
+            }),
+        )
+        .await;
+        assert_eq!(r.status(), Code::OK);
+        let cnt: i64 = query_scalar("SELECT COUNT(*) FROM cloud_records WHERE file_name=?")
+            .bind(fname)
+            .fetch_one(&f.app.db)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 0, "untrusted hook {fname} must not be stored");
+    }
+
+    // 3. Local fallback hook with auto_upload_local=false stores locally without queueing S3 upload.
+    let route = call(
+        &f.app,
+        "cloud-records/s3/routes",
+        &f.admin,
+        Some(json!({"scope": "global", "selector": "*", "target": "minio-east"})),
+    )
+    .await;
+    assert_eq!(route.status(), Code::OK);
+    let loc = send_hook(
+        &f.app,
+        json!({
+            "mediaServerId": "node-b",
+            "app": "rtp",
+            "vhost": "__defaultVhost__",
+            "stream": stream_id,
+            "file_name": "fallback.mp4",
+            "file_path": "/opt/media/bin/www/record/fallback.mp4",
+            "file_size": 2048,
+            "start_time": 1798500200,
+            "time_len": 12.2,
+            "storage_type": "local"
+        }),
+    )
+    .await;
+    assert_eq!(loc.status(), Code::OK);
+    let jobs_after: i64 = query_scalar("SELECT COUNT(*) FROM s3_upload_jobs")
+        .fetch_one(&f.app.db)
+        .await
+        .unwrap();
+    assert_eq!(jobs_after, 0);
+}
+
+#[tokio::test]
+async fn s3_public_endpoint_presign_direct_play_download_and_target_delete_guards() {
+    let f = Fixture::new().await;
+    for (id, pub_ep) in [
+        ("default", ""),
+        ("minio-east", "https://vod.example.invalid"),
+        ("unused-node", ""),
+    ] {
+        let res = call(
+            &f.app,
+            "cloud-records/s3/config",
+            &f.admin,
+            Some(json!({
+                "id": id,
+                "enabled": true,
+                "direct_play": true,
+                "auto_upload_local": false,
+                "endpoint": "http://10.0.0.10:9000",
+                "public_endpoint": pub_ep,
+                "bucket": id,
+                "access_key": "AKIA1",
+                "secret_key": "SECRET-KEY-TEST",
+                "path_style": true,
+                "allow_plain_http": true,
+                "remote_retention_days": 30
+            })),
+        )
+        .await;
+        assert_eq!(res.status(), Code::OK);
+    }
+
+    query(
+        "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,storage_id,object_key,archive_status) VALUES('rec-pub','ch','s1','demo.mp4','s3://minio-east/a/demo.mp4',4096,1798500000,60,'s3','minio-east','a/demo.mp4','archived')",
+    )
+    .execute(&f.app.db)
+    .await
+    .unwrap();
+
+    // Direct play uses public_endpoint.
+    let play = call(&f.app, "cloud-records/rec-pub/file", &f.admin, None).await;
+    assert_eq!(play.status(), Code::TEMPORARY_REDIRECT);
+    let loc = play.headers()["location"].to_str().unwrap();
+    assert!(
+        loc.starts_with("https://vod.example.invalid/minio-east/a/demo.mp4?"),
+        "unexpected direct play location: {loc}"
+    );
+    assert!(loc.contains("X-Amz-Signature="));
+
+    // Direct download also uses 307 + response-content-disposition.
+    let dl = call(
+        &f.app,
+        "cloud-records/rec-pub/file?download=1",
+        &f.admin,
+        None,
+    )
+    .await;
+    assert_eq!(dl.status(), Code::TEMPORARY_REDIRECT);
+    let dl_loc = dl.headers()["location"].to_str().unwrap();
+    assert!(
+        dl_loc.starts_with("https://vod.example.invalid/minio-east/a/demo.mp4?"),
+        "unexpected download location: {dl_loc}"
+    );
+    assert!(
+        dl_loc.contains("response-content-disposition=attachment"),
+        "download redirect must sign response-content-disposition: {dl_loc}"
+    );
+
+    // Updating public_endpoint / direct_play on a target with history succeeds; changing bucket returns 409.
+    let ok_update = call(
+        &f.app,
+        "cloud-records/s3/config",
+        &f.admin,
+        Some(json!({
+            "id": "minio-east",
+            "enabled": true,
+            "direct_play": true,
+            "auto_upload_local": false,
+            "endpoint": "http://10.0.0.10:9000",
+            "public_endpoint": "https://cdn.example.invalid",
+            "bucket": "minio-east",
+            "access_key": "AKIA1",
+            "path_style": true,
+            "allow_plain_http": true,
+            "remote_retention_days": 15
+        })),
+    )
+    .await;
+    assert_eq!(ok_update.status(), Code::OK);
+
+    let bad_bucket = call(
+        &f.app,
+        "cloud-records/s3/config",
+        &f.admin,
+        Some(json!({
+            "id": "minio-east",
+            "enabled": true,
+            "endpoint": "http://10.0.0.10:9000",
+            "bucket": "other-bucket",
+            "access_key": "AKIA1",
+            "allow_plain_http": true
+        })),
+    )
+    .await;
+    assert_eq!(bad_bucket.status(), Code::CONFLICT);
+
+    // Delete guards: default -> 409, in-use minio-east -> 409, unused-node -> 200.
+    assert_eq!(
+        call(
+            &f.app,
+            "cloud-records/s3/targets/default/delete",
+            &f.admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        Code::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &f.app,
+            "cloud-records/s3/targets/minio-east/delete",
+            &f.admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        Code::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &f.app,
+            "cloud-records/s3/targets/unused-node/delete",
+            &f.admin,
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        Code::OK
+    );
+}
+
+#[tokio::test]
+async fn cloud_records_sql_pagination_enforces_scope_and_record_tag_filter() {
+    let f = Fixture::new().await;
+    query("INSERT INTO channels(channel_id,device_id,code,name,parent,source_type,status,revision) VALUES('ch2','dev','82000000001310000002','gate2','dev','onvif','ON',1)")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+
+    // Create a restricted operator role with live:play ONLY on channel `ch` (not `ch2`).
+    assert!(
+        call(
+            &f.app,
+            "roles",
+            &f.admin,
+            Some(json!({
+                "name": "ch1-viewer",
+                "actions": ["live:play"],
+                "scopes": ["ch"]
+            })),
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    assert!(
+        call(
+            &f.app,
+            "users",
+            &f.admin,
+            Some(json!({
+                "username": "op1",
+                "password": "Operator-test-only-123",
+                "roles": ["ch1-viewer"]
+            })),
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    let op_cookie = cookie(
+        &call(
+            &f.app,
+            "login",
+            "",
+            Some(json!({"username": "op1", "password": "Operator-test-only-123"})),
+        )
+        .await,
+    );
+
+    for (id, ch, fname, ts, tag) in [
+        ("r1", "ch", "a1.mp4", 1798500100, "course-01"),
+        ("r2", "ch", "a2.mp4", 1798500200, "course-01"),
+        ("r3", "ch", "a3.mp4", 1798500300, "course-01"),
+        ("r4", "ch", "other.mp4", 1798500400, "other-tag"),
+        ("r5", "ch2", "secret.mp4", 1798500500, "course-01"),
+    ] {
+        query(
+            "INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time,duration,storage_kind,storage_id,object_key,archive_status,record_tag) \
+             VALUES(?,?,?,?,'/tmp/x',1024,?,60,'s3','default','k','archived',?)",
+        )
+        .bind(id)
+        .bind(ch)
+        .bind(format!("s_{id}"))
+        .bind(fname)
+        .bind(ts)
+        .bind(tag)
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    }
+
+    // Restricted user sees ONLY ch records matching record_tag `course-01` (total=3, never ch2!).
+    let p1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(
+                &f.app,
+                "cloud-records?q=course-01&page=1&page_size=2",
+                &op_cookie,
+                None,
+            )
+            .await
+            .into_body(),
+            16384,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p1["total"], 3, "{p1}");
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["items"][0]["id"], "r3");
+    assert_eq!(p1["items"][0]["record_tag"], "course-01");
+    assert_eq!(p1["items"][1]["id"], "r2");
+
+    let p2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            call(
+                &f.app,
+                "cloud-records?q=course-01&page=2&page_size=2",
+                &op_cookie,
+                None,
+            )
+            .await
+            .into_body(),
+            16384,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p2["total"], 3);
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["items"][0]["id"], "r1");
+}
+
+#[tokio::test]
+async fn serve_local_file_streams_full_range_and_flv_content_type() {
+    let (f, dir) = cleanup_fixture(0).await;
+    let mp4_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let flv_bytes = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00";
+    std::fs::write(dir.path().join("clip.mp4"), mp4_bytes).unwrap();
+    std::fs::write(dir.path().join("legacy.flv"), flv_bytes).unwrap();
+    insert_clip(&f, "clip.mp4", false, mp4_bytes.len() as i64).await;
+    insert_clip(&f, "legacy.flv", false, flv_bytes.len() as i64).await;
+
+    // 1. Full GET 200 streaming MP4.
+    let full = call(&f.app, "cloud-records/clip.mp4/file", &f.admin, None).await;
+    assert_eq!(full.status(), Code::OK);
+    assert_eq!(full.headers()[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(
+        &axum::body::to_bytes(full.into_body(), 1024).await.unwrap()[..],
+        mp4_bytes
+    );
+
+    // 2. Partial Range 206 streaming MP4.
+    let range_res = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/cloud-records/clip.mp4/file")
+                .header("host", "127.0.0.1:18080")
+                .header("Cookie", &f.admin)
+                .header(header::RANGE, "bytes=4-11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_res.status(), Code::PARTIAL_CONTENT);
+    assert_eq!(
+        range_res.headers()[header::CONTENT_RANGE],
+        format!("bytes 4-11/{}", mp4_bytes.len())
+    );
+    assert_eq!(
+        &axum::body::to_bytes(range_res.into_body(), 1024)
+            .await
+            .unwrap()[..],
+        &mp4_bytes[4..=11]
+    );
+
+    // 3. Invalid Range -> 416.
+    let bad_range = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/cloud-records/clip.mp4/file")
+                .header("host", "127.0.0.1:18080")
+                .header("Cookie", &f.admin)
+                .header(header::RANGE, "bytes=9999-10000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_range.status(), Code::RANGE_NOT_SATISFIABLE);
+
+    // 4. Legacy FLV returns video/x-flv.
+    let flv_res = call(&f.app, "cloud-records/legacy.flv/file", &f.admin, None).await;
+    assert_eq!(flv_res.status(), Code::OK);
+    assert_eq!(flv_res.headers()[header::CONTENT_TYPE], "video/x-flv");
+    assert_eq!(
+        &axum::body::to_bytes(flv_res.into_body(), 1024)
+            .await
+            .unwrap()[..],
+        flv_bytes
+    );
+}
+
+#[tokio::test]
+async fn s3_expiry_query_uses_composite_index_and_throttles_idle_scans() {
+    let f = Fixture::new().await;
+    let plan_rows = query(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::s3_archive::EXPIRED_RECORDS_SQL
+    ))
+    .bind("default")
+    .bind(1_700_000_000i64)
+    .bind(1_700_000_000i64)
+    .fetch_all(&f.app.db)
+    .await
+    .unwrap();
+    let plan_text: String = plan_rows
+        .into_iter()
+        .map(|r| r.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        plan_text.contains("idx_cloud_records_storage_expiry"),
+        "expiry query must use composite index: {plan_text}"
+    );
+    assert!(
+        !plan_text.contains("USE TEMP B-TREE"),
+        "expiry query should avoid temp sort b-tree: {plan_text}"
+    );
+    assert!(
+        plan_text.contains("start_time<?"),
+        "expiry query must bind an indexed start_time range predicate: {plan_text}"
+    );
+}

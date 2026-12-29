@@ -75,7 +75,21 @@ pub struct RecordMp4Event {
     #[serde(default)]
     start_time: i64,
     #[serde(default)]
-    time_len: i64,
+    time_len: f64,
+    #[serde(default)]
+    record_tag: String,
+    #[serde(default)]
+    storage_type: String,
+    #[serde(default)]
+    s3_endpoint: String,
+    #[serde(default)]
+    s3_public_endpoint: String,
+    #[serde(default)]
+    s3_bucket: String,
+    #[serde(default)]
+    s3_region: String,
+    #[serde(default)]
+    s3_object_key: String,
 }
 fn accepts(h: &HeaderMap, key: &str, node: &str, actual: &str) -> bool {
     key.len() >= 32
@@ -267,18 +281,31 @@ pub async fn record_mp4(
 ) -> Result<Json<Value>, Code> {
     verify(&a, &h, &event.node).await?;
     if managed(&event.app, &event.vhost, &event.stream) {
+        let duration = if event.time_len.is_finite() && event.time_len > 0.0 {
+            event.time_len.round() as i64
+        } else {
+            0
+        };
         let ok = a
             .cloud_record
             .ingest_mp4(
                 &a.db,
                 &a.live,
                 crate::cloud_record::Mp4File {
+                    node: &event.node,
                     stream: &event.stream,
                     file_name: &event.file_name,
                     file_path: &event.file_path,
                     file_size: event.file_size,
                     start_time: event.start_time,
-                    duration: event.time_len,
+                    duration,
+                    record_tag: &event.record_tag,
+                    storage_type: &event.storage_type,
+                    s3_endpoint: &event.s3_endpoint,
+                    s3_public_endpoint: &event.s3_public_endpoint,
+                    s3_bucket: &event.s3_bucket,
+                    s3_region: &event.s3_region,
+                    s3_object_key: &event.s3_object_key,
                 },
             )
             .await;

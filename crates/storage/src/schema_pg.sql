@@ -191,10 +191,14 @@ CREATE TABLE IF NOT EXISTS cloud_records(
   storage_kind TEXT NOT NULL DEFAULT 'local',
   object_key TEXT NOT NULL DEFAULT '',
   archive_status TEXT NOT NULL DEFAULT 'local',
+  storage_id TEXT NOT NULL DEFAULT 'default',
+  record_tag TEXT NOT NULL DEFAULT '',
   created TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   UNIQUE(stream_id, file_name)
 );
 CREATE INDEX IF NOT EXISTS idx_cloud_records_ch_start ON cloud_records(channel_id, start_time DESC);
+CREATE INDEX IF NOT EXISTS idx_cloud_records_storage_expiry ON cloud_records(storage_id, storage_kind, start_time);
+CREATE INDEX IF NOT EXISTS idx_cloud_records_local_cleanup ON cloud_records(storage_kind, archive_status, start_time);
 
 CREATE TABLE IF NOT EXISTS stream_proxies(
   id TEXT PRIMARY KEY,
@@ -398,8 +402,34 @@ CREATE TABLE IF NOT EXISTS s3_config(
   updated TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
 
+CREATE TABLE IF NOT EXISTS s3_targets(
+  id TEXT PRIMARY KEY,
+  direct_play INTEGER NOT NULL DEFAULT 0,
+  auto_upload_local INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  endpoint TEXT NOT NULL DEFAULT '',
+  public_endpoint TEXT NOT NULL DEFAULT '',
+  region TEXT NOT NULL DEFAULT 'us-east-1',
+  bucket TEXT NOT NULL DEFAULT '',
+  access_key TEXT NOT NULL DEFAULT '',
+  secret_key TEXT NOT NULL DEFAULT '',
+  prefix TEXT NOT NULL DEFAULT 'wvp/',
+  path_style INTEGER NOT NULL DEFAULT 1,
+  allow_plain_http INTEGER NOT NULL DEFAULT 0,
+  delete_local_after_upload INTEGER NOT NULL DEFAULT 0,
+  remote_retention_days INTEGER NOT NULL DEFAULT 30,
+  updated TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE TABLE IF NOT EXISTS s3_routes(
+  scope TEXT NOT NULL,
+  selector TEXT NOT NULL,
+  target TEXT NOT NULL REFERENCES s3_targets(id),
+  PRIMARY KEY(scope,selector)
+);
 CREATE TABLE IF NOT EXISTS s3_upload_jobs(
   record_id TEXT PRIMARY KEY REFERENCES cloud_records(id) ON DELETE CASCADE,
+  lease TEXT NOT NULL DEFAULT '',
   object_key TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -407,6 +437,7 @@ CREATE TABLE IF NOT EXISTS s3_upload_jobs(
   last_error TEXT NOT NULL DEFAULT '',
   updated TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
+CREATE INDEX IF NOT EXISTS idx_s3_upload_jobs_status_retry ON s3_upload_jobs(status, next_retry_at);
 
 CREATE TABLE IF NOT EXISTS jt808_terminals(
   id TEXT PRIMARY KEY,

@@ -1,21 +1,40 @@
 //! S3 / MinIO compatible cloud recording archive: pure-Rust AWS SigV4 signing,
-//! exponential-backoff async upload queue, transparent Range proxy serving, and remote lifecycle cleanup.
+//! multi-target storage management, ZLM direct-upload hook matching, presigned
+//! direct playback/download, exponential-backoff local fallback queue, and remote lifecycle cleanup.
 use crate::{App, Code, audit, auth, internal};
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{
+    Json,
+    extract::{Path as AxumPath, Query, State},
+    http::HeaderMap,
+};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    path::{Path as FsPath, PathBuf},
+    collections::HashMap,
+    path::Path as FsPath,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use wvp_storage::DbPool;
+use wvp_storage::db::{query, query_scalar};
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MAX_UPLOAD_ATTEMPTS: i64 = 12;
+const REMOTE_EXPIRY_INTERVAL_SECS: i64 = 120;
+
+/// Index-friendly remote expiration query backed by `idx_cloud_records_storage_expiry`.
+/// Since `duration >= 0`, `(start_time + duration) < cutoff` always implies `start_time < cutoff`.
+pub(crate) const EXPIRED_RECORDS_SQL: &str = "SELECT id,object_key FROM cloud_records \
+     WHERE storage_id=? AND storage_kind='s3' AND object_key<>'' \
+       AND start_time < ? AND (start_time + duration) < ? \
+     ORDER BY start_time ASC LIMIT 500";
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -61,7 +80,7 @@ fn amz_timestamp(epoch: i64) -> String {
 
 /// Computes the AWS Signature Version 4 `Authorization` header and payload SHA-256 hex digest.
 #[allow(clippy::too_many_arguments)]
-pub fn sign_sigv4(
+fn sign_sigv4(
     method: &str,
     canonical_uri: &str,
     canonical_query: &str,
@@ -70,10 +89,10 @@ pub fn sign_sigv4(
     access_key: &str,
     secret_key: &str,
     amz_date: &str,
-    payload: &[u8],
+    payload_hash: String,
 ) -> (String, String) {
     let date_stamp = &amz_date[..8];
-    let payload_hash = sha256_hex(payload);
+
     let canonical_headers =
         format!("host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
@@ -85,6 +104,14 @@ pub fn sign_sigv4(
         "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
+    let signature = sign_scope(secret_key, date_stamp, region, &string_to_sign);
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    (authorization, payload_hash)
+}
+
+fn sign_scope(secret_key: &str, date_stamp: &str, region: &str, string_to_sign: &str) -> String {
     let k_date = hmac_sha256(
         format!("AWS4{secret_key}").as_bytes(),
         date_stamp.as_bytes(),
@@ -92,11 +119,7 @@ pub fn sign_sigv4(
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
-    );
-    (authorization, payload_hash)
+    hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()))
 }
 
 #[cfg(test)]
@@ -125,15 +148,18 @@ pub fn verify_sigv4(
         access_key,
         secret_key,
         amz_date,
-        payload,
+        sha256_hex(payload),
     );
     bool::from(expected.as_bytes().ct_eq(actual_auth.as_bytes()))
 }
 
 #[derive(Clone)]
 struct S3Config {
+    direct_play: bool,
+    auto_upload_local: bool,
     enabled: bool,
     endpoint: String,
+    public_endpoint: String,
     region: String,
     bucket: String,
     access_key: String,
@@ -148,8 +174,11 @@ struct S3Config {
 impl Default for S3Config {
     fn default() -> Self {
         Self {
+            direct_play: false,
+            auto_upload_local: true,
             enabled: false,
             endpoint: String::new(),
+            public_endpoint: String::new(),
             region: "us-east-1".into(),
             bucket: String::new(),
             access_key: String::new(),
@@ -163,18 +192,21 @@ impl Default for S3Config {
     }
 }
 
-async fn load_config(db: &DbPool) -> S3Config {
-    let Ok(Some(r)) = wvp_storage::db::query(
-        "SELECT enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days FROM s3_config WHERE id=1",
-    )
-    .fetch_optional(db)
-    .await
+async fn load_config(db: &DbPool, id: &str) -> Result<S3Config, Code> {
+    let Some(r) = query("SELECT * FROM s3_targets WHERE id=?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(internal)?
     else {
-        return S3Config::default();
+        return Ok(S3Config::default());
     };
-    S3Config {
+    Ok(S3Config {
+        direct_play: r.get::<i64, _>("direct_play") != 0,
+        auto_upload_local: r.get::<i64, _>("auto_upload_local") != 0,
         enabled: r.get::<i64, _>("enabled") != 0,
         endpoint: r.get("endpoint"),
+        public_endpoint: r.get("public_endpoint"),
         region: r.get("region"),
         bucket: r.get("bucket"),
         access_key: r.get("access_key"),
@@ -184,12 +216,110 @@ async fn load_config(db: &DbPool) -> S3Config {
         allow_plain_http: r.get::<i64, _>("allow_plain_http") != 0,
         delete_local_after_upload: r.get::<i64, _>("delete_local_after_upload") != 0,
         remote_retention_days: r.get("remote_retention_days"),
+    })
+}
+
+fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn validate_endpoint(raw: &str, allow_plain_http: bool) -> bool {
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let ok_scheme = u.scheme() == "https" || (u.scheme() == "http" && allow_plain_http);
+    ok_scheme
+        && u.host_str().is_some()
+        && u.query().is_none()
+        && u.fragment().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.path() == "/"
+}
+
+/// Normalizes an S3 service endpoint for exact registered-target matching.
+pub fn normalize_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let u = Url::parse(trimmed).ok()?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    match u.port() {
+        Some(port) if port != default_port => Some(format!("{scheme}://{host}:{port}")),
+        _ => Some(format!("{scheme}://{host}")),
     }
 }
 
+/// Validates and normalizes an S3 object key from an external ZLM hook payload.
+pub fn clean_object_key(raw: &str) -> Option<String> {
+    let key = raw.trim().trim_start_matches('/');
+    if key.is_empty()
+        || key.len() > 512
+        || key.contains('\\')
+        || key.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    if key.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    Some(key.to_owned())
+}
+
+/// Matches an incoming ZLM direct-upload S3 hook against registered enabled `s3_targets`.
+/// Rejects unknown or disabled targets so external Hook payloads can never redirect playback to untrusted hosts.
+pub async fn match_registered_target(
+    db: &DbPool,
+    s3_endpoint: &str,
+    s3_public_endpoint: &str,
+    s3_bucket: &str,
+) -> Result<Option<String>, Code> {
+    let bucket = s3_bucket.trim();
+    let hook_ep = normalize_endpoint(s3_endpoint);
+    let hook_pub = normalize_endpoint(s3_public_endpoint);
+    if bucket.is_empty() || (hook_ep.is_none() && hook_pub.is_none()) {
+        return Ok(None);
+    }
+    let rows = query(
+        "SELECT id,endpoint,public_endpoint FROM s3_targets WHERE enabled=1 AND bucket=? ORDER BY id ASC",
+    )
+    .bind(bucket)
+    .fetch_all(db)
+    .await
+    .map_err(internal)?;
+    for row in rows {
+        let ep = normalize_endpoint(&row.get::<String, _>("endpoint"));
+        let pub_ep = normalize_endpoint(&row.get::<String, _>("public_endpoint"));
+        let matched = (hook_ep.is_some()
+            && (hook_ep == ep || (pub_ep.is_some() && hook_ep == pub_ep)))
+            || (hook_pub.is_some() && ((pub_ep.is_some() && hook_pub == pub_ep) || hook_pub == ep));
+        if matched {
+            return Ok(Some(row.get("id")));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone)]
 struct S3Client {
     cfg: S3Config,
     base: Url,
+    public_base: Option<Url>,
     http: Client,
 }
 
@@ -206,24 +336,53 @@ impl S3Client {
         {
             return Err("S3 凭据、协议或存储桶配置不完整".into());
         }
+        let public_base = if cfg.public_endpoint.trim().is_empty() {
+            None
+        } else {
+            let pu = Url::parse(cfg.public_endpoint.trim())
+                .map_err(|_| "无效的 S3 Public Endpoint 地址")?;
+            let pub_scheme_ok =
+                pu.scheme() == "https" || (pu.scheme() == "http" && cfg.allow_plain_http);
+            if !pub_scheme_ok || pu.host_str().is_none() {
+                return Err("S3 Public Endpoint 协议或主机名无效".into());
+            }
+            Some(pu)
+        };
         let http = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { cfg, base, http })
+        Ok(Self {
+            cfg,
+            base,
+            public_base,
+            http,
+        })
     }
 
-    fn build_target(&self, object_key: &str) -> Result<(Url, String, String), String> {
-        let clean_key = object_key.trim_start_matches('/');
-        let mut url = self.base.clone();
+    fn build_target_with_base(
+        &self,
+        base: &Url,
+        object_key: &str,
+    ) -> Result<(Url, String, String), String> {
+        let clean_key = object_key
+            .trim_start_matches('/')
+            .split('/')
+            .map(encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        if clean_key.split('/').any(|p| matches!(p, "." | "..")) {
+            return Err("无效对象键".into());
+        }
+        let mut url = base.clone();
         let canonical_uri = if self.cfg.path_style {
             let p = format!("/{}/{}", self.cfg.bucket.trim(), clean_key);
             url.set_path(&p);
             p
         } else {
-            let host = self.base.host_str().ok_or("缺少主机名")?;
+            let host = base.host_str().ok_or("缺少主机名")?;
             let vh = format!("{}.{host}", self.cfg.bucket.trim());
             url.set_host(Some(&vh)).map_err(|_| "无效的存储桶域名")?;
             let p = format!("/{clean_key}");
@@ -237,7 +396,114 @@ impl S3Client {
         Ok((url, canonical_uri, host_header))
     }
 
-    async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<(), String> {
+    fn build_target(&self, object_key: &str) -> Result<(Url, String, String), String> {
+        self.build_target_with_base(&self.base, object_key)
+    }
+
+    fn presign(
+        &self,
+        method: &str,
+        key: &str,
+        seconds: u32,
+        download_name: Option<&str>,
+    ) -> Result<String, String> {
+        let base = self.public_base.as_ref().unwrap_or(&self.base);
+        let (mut url, uri, host) = self.build_target_with_base(base, key)?;
+        let date = amz_timestamp(now_epoch());
+        let day = &date[..8];
+        let region = &self.cfg.region;
+        let scope = format!("{day}/{region}/s3/aws4_request");
+        let mut params = vec![
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
+            (
+                "X-Amz-Credential",
+                encode(&format!("{}/{scope}", self.cfg.access_key)),
+            ),
+            ("X-Amz-Date", date.clone()),
+            ("X-Amz-Expires", seconds.to_string()),
+            ("X-Amz-SignedHeaders", "host".to_owned()),
+        ];
+        if let Some(name) = download_name {
+            let disp = format!("attachment; filename=\"{name}\"");
+            params.push(("response-content-disposition", encode(&disp)));
+        }
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let query = params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let canonical = format!("{method}\n{uri}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+        let to_sign = format!(
+            "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+            sha256_hex(canonical.as_bytes())
+        );
+        let signature = sign_scope(&self.cfg.secret_key, day, region, &to_sign);
+        url.set_query(Some(&format!("{query}&X-Amz-Signature={signature}")));
+        Ok(url.into())
+    }
+
+    async fn verify_size(&self, key: &str, size: u64) -> Result<(), String> {
+        let (url, uri, host) = self.build_target(key)?;
+        let date = amz_timestamp(now_epoch());
+        let (auth, hash) = sign_sigv4(
+            "HEAD",
+            &uri,
+            "",
+            &host,
+            &self.cfg.region,
+            &self.cfg.access_key,
+            &self.cfg.secret_key,
+            &date,
+            sha256_hex(b""),
+        );
+        let res = self
+            .http
+            .head(url)
+            .header("x-amz-date", date)
+            .header("x-amz-content-sha256", hash)
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|_| "无法核对远端对象")?;
+        let length = res
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if res.status().is_success() && size > 0 && length == Some(size) {
+            Ok(())
+        } else {
+            Err("远端文件长度核验失败".into())
+        }
+    }
+
+    async fn put_object(&self, key: &str, path: &FsPath, expected: i64) -> Result<(), String> {
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| "无法读取录像")?;
+        let size = file.metadata().await.map_err(|_| "无法读取文件信息")?.len();
+        if size == 0 || (expected > 0 && size != expected as u64) {
+            return Err("录像长度与回调不符".into());
+        }
+        // Over HTTPS, use UNSIGNED-PAYLOAD to avoid reading every MP4 twice from disk.
+        // Over plain HTTP, keep full SHA-256 payload digest signing.
+        let payload_hash = if self.base.scheme() == "https" {
+            "UNSIGNED-PAYLOAD".to_owned()
+        } else {
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; 256 * 1024];
+            loop {
+                let n = file.read(&mut buffer).await.map_err(|_| "录像读取失败")?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..n]);
+            }
+            file.rewind().await.map_err(|_| "录像定位失败")?;
+            hex_lower(&hasher.finalize())
+        };
+
         let (url, uri, host) = self.build_target(key)?;
         let amz_date = amz_timestamp(now_epoch());
         let (auth, payload_hash) = sign_sigv4(
@@ -249,21 +515,30 @@ impl S3Client {
             &self.cfg.access_key,
             &self.cfg.secret_key,
             &amz_date,
-            &bytes,
+            payload_hash,
         );
+        let content_type = if key.to_ascii_lowercase().ends_with(".flv") {
+            "video/x-flv"
+        } else {
+            "video/mp4"
+        };
         let res = self
             .http
             .put(url)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash)
             .header("authorization", auth)
-            .header("content-type", "video/mp4")
-            .body(bytes)
+            .header("content-type", content_type)
+            .timeout(Duration::from_secs(900))
+            .header("content-length", size)
+            .body(reqwest::Body::wrap_stream(
+                tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024),
+            ))
             .send()
             .await
             .map_err(|e| e.to_string())?;
         if res.status().is_success() {
-            Ok(())
+            self.verify_size(key, size).await
         } else {
             Err(format!("S3 PUT 失败: HTTP {}", res.status().as_u16()))
         }
@@ -273,7 +548,7 @@ impl S3Client {
         &self,
         key: &str,
         range: Option<&str>,
-    ) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    ) -> Result<reqwest::Response, String> {
         let (url, uri, host) = self.build_target(key)?;
         let amz_date = amz_timestamp(now_epoch());
         let (auth, payload_hash) = sign_sigv4(
@@ -285,7 +560,7 @@ impl S3Client {
             &self.cfg.access_key,
             &self.cfg.secret_key,
             &amz_date,
-            b"",
+            sha256_hex(b""),
         );
         let mut req = self
             .http
@@ -301,13 +576,7 @@ impl S3Client {
         if status != 200 && status != 206 {
             return Err(format!("S3 GET 失败: HTTP {status}"));
         }
-        let content_range = res
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok((status, content_range, bytes))
+        Ok(res)
     }
 
     async fn delete_object(&self, key: &str) -> Result<(), String> {
@@ -322,7 +591,7 @@ impl S3Client {
             &self.cfg.access_key,
             &self.cfg.secret_key,
             &amz_date,
-            b"",
+            sha256_hex(b""),
         );
         let res = self
             .http
@@ -342,207 +611,462 @@ impl S3Client {
     }
 }
 
-fn path_within(root: &FsPath, candidate: &FsPath) -> Option<PathBuf> {
-    let root_canon = std::fs::canonicalize(root).ok()?;
-    let cand_canon = std::fs::canonicalize(candidate).ok()?;
-    cand_canon.starts_with(&root_canon).then_some(cand_canon)
-}
-
 fn mask_secret(s: &str) -> String {
     if s.is_empty() {
         String::new()
-    } else if s.len() <= 6 {
+    } else if s.len() <= 6 || !s.is_ascii() {
         "****".into()
     } else {
         format!("{}****{}", &s[..3], &s[s.len() - 3..])
     }
 }
 
-pub async fn enqueue_record(db: &DbPool, record_id: &str, channel_id: &str, file_name: &str) {
-    let cfg = load_config(db).await;
-    if !cfg.enabled {
-        return;
-    }
-    let clean_prefix = cfg.prefix.trim().trim_matches('/');
-    let safe_name: String = file_name
+pub async fn enqueue_record(
+    tx: &mut wvp_storage::DbTx<'_>,
+    record_id: &str,
+    channel_id: &str,
+    file_name: &str,
+) -> Result<bool, Code> {
+    let target: Option<String> = query_scalar(
+        "SELECT r.target FROM s3_routes r JOIN channels c ON c.channel_id=?
+        WHERE (r.scope='channel' AND r.selector=c.channel_id) OR (r.scope='device' AND r.selector=c.device_id)
+        OR (r.scope='group' AND r.selector=c.business_group) OR r.scope='global'
+        ORDER BY CASE r.scope WHEN 'channel' THEN 1 WHEN 'device' THEN 2 WHEN 'group' THEN 3 ELSE 4 END LIMIT 1",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?;
+    let id = target.as_deref().unwrap_or("default");
+    let prefix: Option<String> = query_scalar(
+        "SELECT prefix FROM s3_targets WHERE id=? AND enabled=1 AND auto_upload_local=1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?;
+    let Some(prefix) = prefix else {
+        return Ok(false);
+    };
+    let clean_prefix = prefix.trim().trim_matches('/');
+    let name: String = file_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    let key = if clean_prefix.is_empty() {
-        format!("{channel_id}/{record_id}_{safe_name}")
-    } else {
-        format!("{clean_prefix}/{channel_id}/{record_id}_{safe_name}")
-    };
-    let _ = wvp_storage::db::query(
-        "INSERT INTO s3_upload_jobs(record_id,object_key,status,attempts,next_retry_at,last_error) VALUES(?,?,'pending',0,0,'') ON CONFLICT(record_id) DO NOTHING",
+    let key = format!("{clean_prefix}/{channel_id}/{record_id}_{name}")
+        .trim_start_matches('/')
+        .to_owned();
+    let updated = query(
+        "UPDATE cloud_records SET storage_id=?,object_key=?,archive_status='pending'
+        WHERE id=? AND archive_status='local' AND storage_kind='local' AND object_key=''",
     )
-    .bind(record_id)
-    .bind(&key)
-    .execute(db)
-    .await;
-    let _ = wvp_storage::db::query(
-        "UPDATE cloud_records SET object_key=?,archive_status='pending' WHERE id=?",
-    )
+    .bind(id)
     .bind(&key)
     .bind(record_id)
-    .execute(db)
-    .await;
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    query("INSERT INTO s3_upload_jobs(record_id,object_key) VALUES(?,?)")
+        .bind(record_id)
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    Ok(true)
 }
 
-pub async fn sync_queue_and_cleanup(db: &DbPool, record_root: &FsPath, force_now: bool) -> Value {
-    let cfg = load_config(db).await;
-    if !cfg.enabled {
-        return json!({"enabled": false, "uploaded": 0, "failed": 0, "remote_deleted": 0});
-    }
-    let Ok(client) = S3Client::from_config(cfg.clone()) else {
-        return json!({"enabled": true, "error": "invalid_s3_config", "uploaded": 0, "failed": 0, "remote_deleted": 0});
-    };
+struct Job {
+    id: String,
+    key: String,
+    path: String,
+    size: i64,
+    attempts: i64,
+    lease: String,
+    target: String,
+}
 
+async fn claim(db: &DbPool, target: &str, force: bool, limit: i64) -> Result<Vec<Job>, Code> {
     let now = now_epoch();
-    let jobs = wvp_storage::db::query(
-        "SELECT j.record_id,j.object_key,j.attempts,r.file_path FROM s3_upload_jobs j JOIN cloud_records r ON r.id=j.record_id WHERE j.status IN ('pending','failed') AND j.attempts < 5 AND (?1=1 OR j.next_retry_at <= ?2) ORDER BY j.updated ASC LIMIT 50",
+    let rows = query(
+        "SELECT j.record_id,j.object_key,j.attempts,r.file_path,r.file_size FROM s3_upload_jobs j
+        JOIN cloud_records r ON r.id=j.record_id WHERE r.storage_id=?
+        AND ((j.status IN ('pending','failed') AND (?=1 OR (j.attempts<? AND j.next_retry_at<=?)))
+        OR (j.status='uploading' AND j.next_retry_at<=?)) ORDER BY j.attempts,j.updated,j.record_id LIMIT ?",
     )
-    .bind(i64::from(force_now))
+    .bind(target)
+    .bind(i64::from(force))
+    .bind(MAX_UPLOAD_ATTEMPTS)
     .bind(now)
+    .bind(now)
+    .bind(limit)
     .fetch_all(db)
     .await
-    .unwrap_or_default();
-
-    let mut uploaded = 0u64;
-    let mut failed = 0u64;
-
-    for row in jobs {
-        let record_id: String = row.get("record_id");
-        let object_key: String = row.get("object_key");
+    .map_err(internal)?;
+    let mut jobs = Vec::new();
+    for row in rows {
+        let id: String = row.get("record_id");
+        let lease = format!("{:032x}", rand::random::<u128>());
         let attempts: i64 = row.get("attempts");
-        let file_path: String = row.get("file_path");
-
-        let safe = crate::cloud_record::resolve_record_path(record_root, &file_path, None)
-            .or_else(|| path_within(record_root, FsPath::new(&file_path)));
-        let bytes = match safe {
-            Some(ref p) => tokio::fs::read(p).await.map_err(|e| e.to_string()),
-            None => Err("本地录像文件不存在或超出允许目录".into()),
-        };
-
-        let result = match bytes {
-            Ok(data) => client.put_object(&object_key, data).await,
-            Err(e) => Err(e),
-        };
-
-        match result {
-            Ok(()) => {
-                uploaded += 1;
-                let _ = wvp_storage::db::query(
-                    "UPDATE s3_upload_jobs SET status='completed',attempts=?,last_error='',updated=CURRENT_TIMESTAMP WHERE record_id=?",
-                )
-                .bind(attempts + 1)
-                .bind(&record_id)
-                .execute(db)
-                .await;
-                let _ = wvp_storage::db::query(
-                    "UPDATE cloud_records SET storage_kind='s3',object_key=?,archive_status='archived' WHERE id=?",
-                )
-                .bind(&object_key)
-                .bind(&record_id)
-                .execute(db)
-                .await;
-                if cfg.delete_local_after_upload
-                    && let Some(ref p) = safe
-                {
-                    let _ = tokio::fs::remove_file(p).await;
-                }
-            }
-            Err(err_msg) => {
-                failed += 1;
-                let next_attempts = attempts + 1;
-                let backoff_secs = 5i64 * (1i64 << next_attempts.min(6));
-                let _ = wvp_storage::db::query(
-                    "UPDATE s3_upload_jobs SET status='failed',attempts=?,next_retry_at=?,last_error=?,updated=CURRENT_TIMESTAMP WHERE record_id=?",
-                )
-                .bind(next_attempts)
-                .bind(now + backoff_secs)
-                .bind(err_msg.chars().take(200).collect::<String>())
-                .bind(&record_id)
-                .execute(db)
-                .await;
-                let _ = wvp_storage::db::query(
-                    "UPDATE cloud_records SET archive_status='failed' WHERE id=?",
-                )
-                .bind(&record_id)
-                .execute(db)
-                .await;
-            }
+        let result = query(
+            "UPDATE s3_upload_jobs SET status='uploading',lease=?,next_retry_at=?,updated=CURRENT_TIMESTAMP
+            WHERE record_id=? AND attempts=? AND (status IN ('pending','failed') OR (status='uploading' AND next_retry_at<=?))",
+        )
+        .bind(&lease)
+        .bind(now + 1200)
+        .bind(&id)
+        .bind(attempts)
+        .bind(now)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+        if result.rows_affected() == 1 {
+            jobs.push(Job {
+                id,
+                key: row.get("object_key"),
+                size: row.get("file_size"),
+                path: row.get("file_path"),
+                attempts,
+                lease,
+                target: target.to_owned(),
+            });
         }
     }
+    Ok(jobs)
+}
 
-    // Remote S3 retention cleanup.
-    let mut remote_deleted = 0u64;
-    if cfg.remote_retention_days > 0 {
-        let cutoff = now.saturating_sub(cfg.remote_retention_days * 86_400);
-        let expired = wvp_storage::db::query(
-            "SELECT id,object_key FROM cloud_records WHERE storage_kind='s3' AND object_key<>'' AND (start_time + duration) < ? LIMIT 100",
-        )
-        .bind(cutoff)
-        .fetch_all(db)
-        .await
-        .unwrap_or_default();
-        for r in expired {
-            let id: String = r.get("id");
-            let key: String = r.get("object_key");
-            if client.delete_object(&key).await.is_ok()
-                && wvp_storage::db::query("DELETE FROM cloud_records WHERE id=?")
+async fn finish(db: &DbPool, job: &Job, result: Result<(), String>) -> Result<bool, Code> {
+    let mut tx = db.begin().await.map_err(internal)?;
+    let ok = result.is_ok();
+    let attempts = job.attempts + 1;
+    let retry = if ok {
+        0
+    } else {
+        let backoff = (15i64.saturating_mul(1i64 << attempts.saturating_sub(1).min(8))).min(1800);
+        now_epoch() + backoff
+    };
+    let saved = query(
+        "UPDATE s3_upload_jobs SET status=?,attempts=?,lease='',next_retry_at=?,last_error=?,updated=CURRENT_TIMESTAMP
+        WHERE record_id=? AND lease=? AND status='uploading'",
+    )
+    .bind(if ok { "completed" } else { "failed" })
+    .bind(attempts)
+    .bind(retry)
+    .bind(
+        result
+            .err()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>(),
+    )
+    .bind(&job.id)
+    .bind(&job.lease)
+    .execute(&mut tx)
+    .await
+    .map_err(internal)?;
+    if saved.rows_affected() != 1 {
+        return Err(Code::CONFLICT);
+    }
+    let record = query(
+        "UPDATE cloud_records SET storage_kind=?,archive_status=? WHERE id=? AND storage_id=? AND object_key=?",
+    )
+    .bind(if ok { "s3" } else { "local" })
+    .bind(if ok { "archived" } else { "failed" })
+    .bind(&job.id)
+    .bind(&job.target)
+    .bind(&job.key)
+    .execute(&mut tx)
+    .await
+    .map_err(internal)?;
+    if record.rows_affected() != 1 {
+        return Err(Code::CONFLICT);
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(ok)
+}
+
+async fn upload_local(
+    db: &DbPool,
+    root: &FsPath,
+    client: &S3Client,
+    job: Job,
+) -> Result<bool, Code> {
+    let prefix = std::env::var("WVP_ZLM_RECORD_PREFIX").ok();
+    let path = crate::cloud_record::resolve_record_path(root, &job.path, prefix.as_deref());
+    let result = match path.as_ref() {
+        Some(p) => client.put_object(&job.key, p, job.size).await,
+        None => Err("无法定位本地录像，请检查挂载路径".into()),
+    };
+    let ok = finish(db, &job, result).await?;
+    if ok
+        && client.cfg.delete_local_after_upload
+        && let Some(file) = path
+        && let Err(e) = tokio::fs::remove_file(file).await
+    {
+        tracing::warn!(record = %job.id, error = %e, "local archive copy retained");
+    }
+    Ok(ok)
+}
+
+fn target_lock(target: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(target.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn should_run_remote_expiry(target: &str, force: bool, now: i64) -> bool {
+    static LAST_RUN: OnceLock<StdMutex<HashMap<String, i64>>> = OnceLock::new();
+    let mut map = LAST_RUN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !force
+        && map
+            .get(target)
+            .is_some_and(|prev| now.saturating_sub(*prev) < REMOTE_EXPIRY_INTERVAL_SECS)
+    {
+        return false;
+    }
+    map.insert(target.to_owned(), now);
+    true
+}
+
+async fn sync_target(
+    db: &DbPool,
+    root: &FsPath,
+    target: &str,
+    force: bool,
+) -> Result<(u64, u64, u64), Code> {
+    let lock = target_lock(target);
+    let _guard = lock.lock().await;
+    let cfg = load_config(db, target).await?;
+    let days = cfg.remote_retention_days;
+    let client = S3Client::from_config(cfg).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    let (mut uploaded, mut failed, mut deleted) = (0u64, 0u64, 0u64);
+    let mut workers = tokio::task::JoinSet::new();
+    for job in claim(db, target, force, 4).await? {
+        let (db, root, client) = (db.clone(), root.to_owned(), client.clone());
+        workers.spawn(async move { upload_local(&db, &root, &client, job).await });
+    }
+    while let Some(result) = workers.join_next().await {
+        if matches!(result, Ok(Ok(true))) {
+            uploaded += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    let now = now_epoch();
+    if days > 0 && should_run_remote_expiry(target, force, now) {
+        let cutoff = now - days * 86400;
+        let expired = query(EXPIRED_RECORDS_SQL)
+            .bind(target)
+            .bind(cutoff)
+            .bind(cutoff)
+            .fetch_all(db)
+            .await
+            .map_err(internal)?;
+        let mut iter = expired.into_iter().map(|row| {
+            (
+                row.get::<String, _>("id"),
+                row.get::<String, _>("object_key"),
+            )
+        });
+        let mut del_workers = tokio::task::JoinSet::new();
+        loop {
+            while del_workers.len() < 8 {
+                let Some((id, key)) = iter.next() else {
+                    break;
+                };
+                let (client, db, target_id) = (client.clone(), db.clone(), target.to_owned());
+                del_workers.spawn(async move {
+                    if client.delete_object(&key).await.is_err() {
+                        return Ok::<u64, Code>(0);
+                    }
+                    let affected = query(
+                        "DELETE FROM cloud_records WHERE id=? AND storage_id=? AND object_key=? AND storage_kind='s3'",
+                    )
                     .bind(&id)
-                    .execute(db)
+                    .bind(&target_id)
+                    .bind(&key)
+                    .execute(&db)
                     .await
-                    .is_ok_and(|res| res.rows_affected() > 0)
-            {
-                remote_deleted += 1;
+                    .map_err(internal)?
+                    .rows_affected();
+                    Ok(affected.max(1))
+                });
+            }
+            match del_workers.join_next().await {
+                None => break,
+                Some(Ok(Ok(n))) if n > 0 => deleted += n,
+                _ => failed += 1,
             }
         }
-        if remote_deleted > 0 {
+        if deleted > 0 {
             audit::record(
                 db,
                 "system",
                 "record.s3.cleanup",
-                "cloud_records",
-                &format!("remote_deleted={remote_deleted}"),
+                target,
+                &format!("remote_deleted={deleted}"),
             )
             .await;
         }
     }
-
-    json!({
-        "enabled": true,
-        "uploaded": uploaded,
-        "failed": failed,
-        "remote_deleted": remote_deleted,
-    })
+    Ok((uploaded, failed, deleted))
 }
 
-pub async fn proxy_get_object(
-    db: &DbPool,
-    object_key: &str,
-    range: Option<&str>,
-) -> Result<(u16, Option<String>, Vec<u8>), Code> {
-    let cfg = load_config(db).await;
-    if !cfg.enabled || object_key.is_empty() {
-        return Err(Code::NOT_FOUND);
-    }
-    let client = S3Client::from_config(cfg).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-    client
-        .get_object(object_key, range)
+pub async fn sync_queue_and_cleanup(db: &DbPool, root: &FsPath, force: bool) -> Value {
+    let Ok(nodes) = query_scalar::<String>("SELECT id FROM s3_targets WHERE enabled=1 ORDER BY id")
+        .fetch_all(db)
         .await
-        .map_err(|_| Code::BAD_GATEWAY)
+    else {
+        return json!({"error":"storage_lookup_failed","failed":1});
+    };
+    let enabled = !nodes.is_empty();
+    let mut set = tokio::task::JoinSet::new();
+    for id in nodes {
+        let (db, root) = (db.clone(), root.to_owned());
+        set.spawn(async move {
+            let res = sync_target(&db, &root, &id, force).await;
+            (id, res)
+        });
+    }
+    let (mut uploaded, mut failed, mut deleted) = (0u64, 0u64, 0u64);
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((_, Ok((up, err, del)))) => {
+                uploaded += up;
+                failed += err;
+                deleted += del;
+            }
+            Ok((id, Err(code))) => {
+                failed += 1;
+                tracing::warn!(id, %code, "archive sync failed");
+            }
+            Err(err) => {
+                failed += 1;
+                tracing::warn!(%err, "archive sync worker panicked");
+            }
+        }
+    }
+    json!({"enabled":enabled,"uploaded":uploaded,"failed":failed,"remote_deleted":deleted})
+}
+
+pub async fn playback(
+    db: &DbPool,
+    target: &str,
+    key: &str,
+    range: Option<&str>,
+    download_name: Option<&str>,
+) -> Result<Result<reqwest::Response, String>, Code> {
+    let cfg = load_config(db, target).await?;
+    let client = S3Client::from_config(cfg).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+    if client.cfg.direct_play {
+        return Ok(Err(client
+            .presign("GET", key, 900, download_name)
+            .map_err(|_| Code::BAD_GATEWAY)?));
+    }
+    Ok(Ok(client
+        .get_object(key, range)
+        .await
+        .map_err(|_| Code::BAD_GATEWAY)?))
 }
 
 // === REST API Handlers ===
 
-pub async fn get_config(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let cfg = load_config(&a.db).await;
+fn default_target() -> String {
+    "default".into()
+}
+
+#[derive(Deserialize)]
+pub struct TargetQuery {
+    #[serde(default = "default_target")]
+    id: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub async fn get_config(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<TargetQuery>,
+) -> Result<Json<Value>, Code> {
+    auth::authorize(&a, &h, "device:add", "*").await?;
+    let cfg = load_config(&a.db, &q.id).await?;
+    let has_records: bool = query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM cloud_records WHERE storage_id=? AND (storage_kind='s3' OR object_key<>''))",
+    )
+    .bind(&q.id)
+    .fetch_one(&a.db)
+    .await
+    .map_err(internal)?;
+    let target_rows = query(
+        "SELECT t.id,t.enabled,t.direct_play,t.auto_upload_local,t.endpoint,t.public_endpoint,t.bucket,t.remote_retention_days,
+         (SELECT COUNT(*) FROM cloud_records r WHERE r.storage_id=t.id AND (r.storage_kind='s3' OR r.object_key<>'')) AS record_count
+         FROM s3_targets t ORDER BY t.id",
+    )
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let nodes: Vec<String> = target_rows
+        .iter()
+        .map(|r| r.get::<String, _>("id"))
+        .collect();
+    let targets: Vec<Value> = target_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "enabled": r.get::<i64, _>("enabled") != 0,
+                "direct_play": r.get::<i64, _>("direct_play") != 0,
+                "auto_upload_local": r.get::<i64, _>("auto_upload_local") != 0,
+                "endpoint": r.get::<String, _>("endpoint"),
+                "public_endpoint": r.get::<String, _>("public_endpoint"),
+                "bucket": r.get::<String, _>("bucket"),
+                "remote_retention_days": r.get::<i64, _>("remote_retention_days"),
+                "record_count": r.get::<i64, _>("record_count"),
+            })
+        })
+        .collect();
+    let routes = query("SELECT scope,selector,target FROM s3_routes ORDER BY scope,selector")
+        .fetch_all(&a.db)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|r| {
+            json!({
+                "scope": r.get::<String, _>("scope"),
+                "selector": r.get::<String, _>("selector"),
+                "target": r.get::<String, _>("target"),
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(Json(json!({
+        "id": q.id,
+        "nodes": nodes,
+        "targets": targets,
+        "routes": routes,
+        "has_records": has_records,
+        "direct_play": cfg.direct_play,
+        "auto_upload_local": cfg.auto_upload_local,
         "enabled": cfg.enabled,
         "endpoint": cfg.endpoint,
+        "public_endpoint": cfg.public_endpoint,
         "region": cfg.region,
         "bucket": cfg.bucket,
         "access_key": cfg.access_key,
@@ -571,9 +1095,17 @@ fn default_remote_days() -> i64 {
 
 #[derive(Deserialize)]
 pub struct SaveS3ConfigInput {
+    #[serde(default = "default_target")]
+    id: String,
+    #[serde(default)]
+    direct_play: bool,
+    #[serde(default = "yes")]
+    auto_upload_local: bool,
     enabled: bool,
     #[serde(default)]
     endpoint: String,
+    #[serde(default)]
+    public_endpoint: String,
     #[serde(default = "default_region")]
     region: String,
     #[serde(default)]
@@ -600,38 +1132,73 @@ pub async fn save_config(
     Json(p): Json<SaveS3ConfigInput>,
 ) -> Result<Code, Code> {
     let actor = auth::authorize(&a, &h, "device:add", "*").await?;
-    let cur = load_config(&a.db).await;
+    if !valid_id(&p.id) {
+        return Err(Code::BAD_REQUEST);
+    }
+    let cur = load_config(&a.db, &p.id).await?;
+    let endpoint = p.endpoint.trim();
+    let public_endpoint = p.public_endpoint.trim();
+    let bucket = p.bucket.trim();
+    let region = p.region.trim();
+    let access_key = p.access_key.trim();
+    if !cur.endpoint.is_empty()
+        && (cur.endpoint != endpoint || cur.bucket != bucket || cur.path_style != p.path_style)
+    {
+        let used: bool = query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM cloud_records WHERE storage_id=? AND (storage_kind='s3' OR object_key<>''))",
+        )
+        .bind(&p.id)
+        .fetch_one(&a.db)
+        .await
+        .map_err(internal)?;
+        if used {
+            return Err(Code::CONFLICT);
+        }
+        if p.secret_key.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            return Err(Code::BAD_REQUEST);
+        }
+    }
     let secret = match p.secret_key.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_owned(),
         _ => cur.secret_key,
     };
-    let endpoint = p.endpoint.trim();
-    let bucket = p.bucket.trim();
-    let region = p.region.trim();
-    let access_key = p.access_key.trim();
     if !(0..=3650).contains(&p.remote_retention_days) {
         return Err(Code::BAD_REQUEST);
     }
-    if p.enabled {
-        let Ok(u) = Url::parse(endpoint) else {
-            return Err(Code::BAD_REQUEST);
-        };
-        let ok_scheme = u.scheme() == "https" || (u.scheme() == "http" && p.allow_plain_http);
-        if !ok_scheme
-            || u.host_str().is_none()
+    if !public_endpoint.is_empty() && !validate_endpoint(public_endpoint, p.allow_plain_http) {
+        return Err(Code::BAD_REQUEST);
+    }
+    if (p.enabled || !endpoint.is_empty())
+        && (!validate_endpoint(endpoint, p.allow_plain_http)
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || matches!(bucket, "." | "..")
+            || p.prefix.split('/').any(|v| matches!(v, "." | ".."))
             || bucket.is_empty()
             || region.is_empty()
             || access_key.is_empty()
-            || secret.is_empty()
-        {
-            return Err(Code::BAD_REQUEST);
-        }
+            || secret.is_empty())
+    {
+        return Err(Code::BAD_REQUEST);
     }
-    wvp_storage::db::query(
-        "INSERT INTO s3_config(id,enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) VALUES(1,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,endpoint=excluded.endpoint,region=excluded.region,bucket=excluded.bucket,access_key=excluded.access_key,secret_key=excluded.secret_key,prefix=excluded.prefix,path_style=excluded.path_style,allow_plain_http=excluded.allow_plain_http,delete_local_after_upload=excluded.delete_local_after_upload,remote_retention_days=excluded.remote_retention_days,updated=CURRENT_TIMESTAMP",
+    query(
+        "INSERT INTO s3_targets(id,direct_play,auto_upload_local,enabled,endpoint,public_endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         ON CONFLICT(id) DO UPDATE SET \
+         direct_play=excluded.direct_play,auto_upload_local=excluded.auto_upload_local,enabled=excluded.enabled,\
+         endpoint=excluded.endpoint,public_endpoint=excluded.public_endpoint,region=excluded.region,\
+         bucket=excluded.bucket,access_key=excluded.access_key,secret_key=excluded.secret_key,\
+         prefix=excluded.prefix,path_style=excluded.path_style,allow_plain_http=excluded.allow_plain_http,\
+         delete_local_after_upload=excluded.delete_local_after_upload,remote_retention_days=excluded.remote_retention_days,\
+         updated=CURRENT_TIMESTAMP",
     )
+    .bind(&p.id)
+    .bind(i64::from(p.direct_play))
+    .bind(i64::from(p.auto_upload_local))
     .bind(i64::from(p.enabled))
     .bind(endpoint)
+    .bind(public_endpoint)
     .bind(region)
     .bind(bucket)
     .bind(access_key)
@@ -648,20 +1215,64 @@ pub async fn save_config(
         &a.db,
         &actor,
         "record.s3.config",
-        bucket,
+        &p.id,
         &format!(
-            "enabled={} delete_local={}",
-            p.enabled, p.delete_local_after_upload
+            "enabled={} direct_play={} auto_local={} delete_local={}",
+            p.enabled, p.direct_play, p.auto_upload_local, p.delete_local_after_upload
         ),
     )
     .await;
     Ok(Code::OK)
 }
 
+pub async fn delete_target(
+    State(a): State<App>,
+    h: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    if !valid_id(&id) {
+        return Err(Code::BAD_REQUEST);
+    }
+    if id == "default" {
+        return Err(Code::CONFLICT);
+    }
+    let exists: bool = query_scalar("SELECT EXISTS(SELECT 1 FROM s3_targets WHERE id=?)")
+        .bind(&id)
+        .fetch_one(&a.db)
+        .await
+        .map_err(internal)?;
+    if !exists {
+        return Err(Code::NOT_FOUND);
+    }
+    let in_records: bool =
+        query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_records WHERE storage_id=?)")
+            .bind(&id)
+            .fetch_one(&a.db)
+            .await
+            .map_err(internal)?;
+    let in_routes: bool = query_scalar("SELECT EXISTS(SELECT 1 FROM s3_routes WHERE target=?)")
+        .bind(&id)
+        .fetch_one(&a.db)
+        .await
+        .map_err(internal)?;
+    if in_records || in_routes {
+        return Err(Code::CONFLICT);
+    }
+    query("DELETE FROM s3_targets WHERE id=?")
+        .bind(&id)
+        .execute(&a.db)
+        .await
+        .map_err(internal)?;
+    audit::record(&a.db, &actor, "record.s3.target.delete", &id, "deleted").await;
+    Ok(Code::OK)
+}
+
 pub async fn list_jobs(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    let rows = wvp_storage::db::query(
-        "SELECT j.record_id,j.object_key,j.status,j.attempts,j.next_retry_at,j.last_error,j.updated,r.file_name,r.file_size FROM s3_upload_jobs j LEFT JOIN cloud_records r ON r.id=j.record_id ORDER BY j.updated DESC LIMIT 100",
+    auth::authorize(&a, &h, "device:add", "*").await?;
+    let rows = query(
+        "SELECT j.record_id,j.object_key,j.status,j.attempts,j.next_retry_at,j.last_error,j.updated,r.file_name,r.file_size,r.storage_id \
+         FROM s3_upload_jobs j LEFT JOIN cloud_records r ON r.id=j.record_id ORDER BY j.updated DESC LIMIT 100",
     )
     .fetch_all(&a.db)
     .await
@@ -670,6 +1281,7 @@ pub async fn list_jobs(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>
         rows.into_iter()
             .map(|r| {
                 json!({
+                    "storage_id": r.get::<Option<String>, _>("storage_id").unwrap_or_default(),
                     "record_id": r.get::<String, _>("record_id"),
                     "object_key": r.get::<String, _>("object_key"),
                     "status": r.get::<String, _>("status"),
@@ -700,4 +1312,101 @@ pub async fn sync_now(
     let root = a.cloud_record.record_root().await;
     let force = body.map(|b| b.force).unwrap_or(false);
     Ok(Json(sync_queue_and_cleanup(&a.db, &root, force).await))
+}
+
+#[derive(Deserialize)]
+pub struct RouteInput {
+    scope: String,
+    selector: String,
+    target: String,
+}
+
+pub async fn save_route(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<RouteInput>,
+) -> Result<Code, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let selector = p.selector.trim();
+    if !matches!(p.scope.as_str(), "global" | "channel" | "device" | "group")
+        || selector.is_empty()
+        || selector.len() > 128
+        || (p.scope == "global" && selector != "*")
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    if p.target.is_empty() {
+        query("DELETE FROM s3_routes WHERE scope=? AND selector=?")
+            .bind(&p.scope)
+            .bind(selector)
+            .execute(&a.db)
+            .await
+            .map_err(internal)?;
+    } else {
+        if !load_config(&a.db, &p.target).await?.enabled {
+            return Err(Code::CONFLICT);
+        }
+        query(
+            "INSERT INTO s3_routes(scope,selector,target) VALUES(?,?,?) ON CONFLICT(scope,selector) DO UPDATE SET target=excluded.target",
+        )
+        .bind(&p.scope)
+        .bind(selector)
+        .bind(&p.target)
+        .execute(&a.db)
+        .await
+        .map_err(internal)?;
+    }
+    audit::record(
+        &a.db,
+        &actor,
+        "record.s3.route",
+        selector,
+        &format!("scope={} target={}", p.scope, p.target),
+    )
+    .await;
+    Ok(Code::OK)
+}
+
+#[derive(Deserialize)]
+pub struct HistoryInput {
+    channel_id: String,
+}
+
+pub async fn backfill(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(p): Json<HistoryInput>,
+) -> Result<Json<Value>, Code> {
+    let actor = auth::authorize(&a, &h, "device:add", "*").await?;
+    let records = query(
+        "SELECT id,file_name FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND archive_status='local' AND object_key='' ORDER BY start_time DESC LIMIT 100",
+    )
+    .bind(&p.channel_id)
+    .fetch_all(&a.db)
+    .await
+    .map_err(internal)?;
+    let mut count = 0;
+    for row in records {
+        let mut tx = a.db.begin().await.map_err(internal)?;
+        if enqueue_record(
+            &mut tx,
+            &row.get::<String, _>("id"),
+            &p.channel_id,
+            &row.get::<String, _>("file_name"),
+        )
+        .await?
+        {
+            count += 1;
+        }
+        tx.commit().await.map_err(internal)?;
+    }
+    audit::record(
+        &a.db,
+        &actor,
+        "record.s3.backfill",
+        &p.channel_id,
+        &format!("queued={count}"),
+    )
+    .await;
+    Ok(Json(json!({"queued":count})))
 }

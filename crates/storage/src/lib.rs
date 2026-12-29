@@ -100,6 +100,19 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
             "INTEGER NOT NULL DEFAULT 0",
         ),
         ("active_dialogs", "stream_gen", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "cloud_records",
+            "storage_id",
+            "TEXT NOT NULL DEFAULT 'default'",
+        ),
+        ("cloud_records", "record_tag", "TEXT NOT NULL DEFAULT ''"),
+        ("s3_targets", "public_endpoint", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "s3_targets",
+            "auto_upload_local",
+            "INTEGER NOT NULL DEFAULT 1",
+        ),
+        ("s3_upload_jobs", "lease", "TEXT NOT NULL DEFAULT ''"),
         ("cloud_records", "object_key", "TEXT NOT NULL DEFAULT ''"),
         (
             "cloud_records",
@@ -139,6 +152,9 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ensure_column(db, table, col, def).await?;
     }
     for idx in [
+        "CREATE INDEX IF NOT EXISTS idx_cloud_records_storage_expiry ON cloud_records(storage_id, storage_kind, start_time)",
+        "CREATE INDEX IF NOT EXISTS idx_cloud_records_local_cleanup ON cloud_records(storage_kind, archive_status, start_time)",
+        "CREATE INDEX IF NOT EXISTS idx_s3_upload_jobs_status_retry ON s3_upload_jobs(status, next_retry_at)",
         "CREATE INDEX IF NOT EXISTS idx_onvif_devices_status_zone ON onvif_devices(status, network_zone, created DESC)",
         "CREATE INDEX IF NOT EXISTS idx_onvif_profiles_device ON onvif_profiles(onvif_device_id)",
         "CREATE INDEX IF NOT EXISTS idx_jt808_terminals_status ON jt808_terminals(status, created DESC)",
@@ -151,6 +167,13 @@ pub async fn init_sqlite_schema(db: &SqlitePool) -> Result<(), sqlx::Error> {
     ] {
         sqlx::query(idx).execute(db).await?;
     }
+    sqlx::query(
+        "INSERT INTO s3_targets(id,enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days) \
+         SELECT 'default',enabled,endpoint,region,bucket,access_key,secret_key,prefix,path_style,allow_plain_http,delete_local_after_upload,remote_retention_days \
+         FROM s3_config WHERE id=1 ON CONFLICT(id) DO NOTHING",
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 

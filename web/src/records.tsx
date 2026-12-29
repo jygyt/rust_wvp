@@ -46,8 +46,10 @@ type CloudRecordRow = {
   start_time: number;
   duration: number;
   storage_kind: string;
+  storage_id?: string;
   object_key?: string;
   archive_status?: string;
+  record_tag?: string;
   created: string;
 };
 
@@ -705,6 +707,13 @@ export function Records({
     await stopPlayback(true);
     setError("");
     setPbHint("");
+    if (rec.file_name.toLowerCase().endsWith(".flv")) {
+      const msg =
+        "该文件为历史 FLV 录像，浏览器原生不支持直接点播，请点击右侧「下载」保存到本地播放。";
+      setPbHint(msg);
+      setNotice(msg);
+      return;
+    }
     setCloudActiveId(rec.id);
     setPbProto("MP4 Range");
     if (videoRef.current) {
@@ -1648,14 +1657,24 @@ export function Records({
                                   : undefined
                               }
                             >
-                              <td className="mono">{seg.file_name}</td>
+                              <td className="mono">
+                                <div>{seg.file_name}</div>
+                                {seg.record_tag && (
+                                  <div className="text-[11px] text-[var(--muted-foreground)]">
+                                    标签: {seg.record_tag}
+                                  </div>
+                                )}
+                              </td>
                               <td className="mono">{fmtEpoch(seg.start_time)}</td>
                               <td className="num">{fmtDur(seg.duration)}</td>
                               <td className="num">{fmtSize(seg.file_size)}</td>
                               <td>
-                                <span className="session-tag">
+                                <span
+                                  className="session-tag"
+                                  title={seg.object_key || undefined}
+                                >
                                   {seg.storage_kind === "s3"
-                                    ? "S3 对象存储"
+                                    ? `S3 · ${seg.storage_id || "default"}`
                                     : seg.archive_status === "pending"
                                       ? "本地 · 待归档"
                                       : seg.archive_status === "failed"
