@@ -82,6 +82,57 @@ test.describe.serial("Rust WVP Browser Regression Suite", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
   });
 
+  test("Storage operations: capacity, stale data, responsive alerts and plan drill-down", async ({ page }, info) => {
+    await loginAs(page, "admin", ADMIN_PASS);
+    await page.getByRole("button", { name: /计划录像/ }).first().click();
+    const panel = page.getByRole("region", { name: "存储运维" });
+    await expect(panel.getByText("当前没有处于录制时段的计划")).toBeVisible();
+    const id = "34020000001320000001";
+    let fail = false;
+    await page.route("**/api/v1/cloud-records/storage", async (route) => {
+      if (fail) return route.fulfill({ status: 503 });
+      await route.fulfill({ json: {
+        disk: { status: "warning", total_bytes: 1024 ** 4, available_bytes: 80 * 1024 ** 3 },
+        watermark_bytes: 10 * 1024 ** 3, total_bytes: 8 * 1024 ** 3, usage_percent: 80,
+        record_count: 207, last_cleanup: null, cleanup_failed: 1, alert: false,
+        recording: { enabled_plans: 42, active: 31, due: 32, missing: 2, stale: 1, not_recording: 1,
+          missing_channels: [
+            { channel_id: id, name: "东区地下停车场北侧出入口高清全景摄像机", reason: "segment_timeout", last_end: 1710010200 },
+            { channel_id: "34020000001320000002", name: "西门监控", reason: "not_recording", last_end: null },
+          ] },
+      } });
+    });
+    const refresh = panel.getByRole("button", { name: "刷新", exact: true });
+    await refresh.click();
+    await expect(panel.getByText("分片超时", { exact: true })).toBeVisible();
+    for (const theme of ["浅色", "深色"]) {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.getByRole("button", { name: theme + "主题", exact: true }).click();
+      for (const width of [1440, 1280, 1024, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await expect(panel.getByText(id)).toBeVisible();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(2);
+        await page.screenshot({path: info.outputPath("storage-" + theme + "-" + width + ".png"), fullPage: true});
+      }
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.setViewportSize({ width: 720, height: 450 });
+    await expect(panel.getByText(id)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(2);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    fail = true;
+    await refresh.click();
+    await expect(panel.getByText(/刷新失败/)).toBeVisible();
+    await expect(panel.getByText(id)).toBeVisible();
+    fail = false;
+    await panel.getByRole("button", { name: /重试/ }).click();
+    await expect(panel.getByText(/刷新失败/)).toHaveCount(0);
+    await panel.getByRole("textbox").fill(id);
+    await panel.getByRole("button", { name: "查看计划" }).press("Enter");
+    await expect(page.getByLabel("搜索录像计划通道")).toHaveValue(id);
+  });
+
   test("2. Multi-node ZLM scheduling, maintenance draining, consecutive-failure degradation, and sessions modal", async ({
     page,
   }) => {

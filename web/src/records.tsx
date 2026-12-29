@@ -16,12 +16,13 @@ import type { Channel } from "./catalog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PaginationBar } from "@/components/ui/primitives";
+import { StorageOperations, type StorageInfo } from "./storage-operations";
 import { S3StorageSettings } from "./s3-storage";
 
 import { Select } from "@/components/ui/select";
 type DeviceLite = { id: string; name: string; status: string };
 
-type SourceTab = "device" | "cloud" | "plans" | "s3";
+type SourceTab = "device" | "cloud" | "plans" | "s3" | "operations";
 
 type RecordItem = {
   device_id: string;
@@ -61,15 +62,6 @@ type RecordPlanRow = {
   max_bytes: number;
   recording: boolean;
   updated: string;
-};
-
-type StorageInfo = {
-  total_bytes: number;
-  watermark_bytes: number;
-  usage_percent: number;
-  alert: boolean;
-  record_count: number;
-  last_cleanup: number | null;
 };
 
 type DownloadTask = {
@@ -152,6 +144,7 @@ const dlStatusLabel: Record<string, string> = {
 };
 
 export type RecordJumpTarget = {
+  operations?: boolean;
   channelId: string;
   alarmTime?: string;
   recordId?: string;
@@ -256,6 +249,7 @@ export function Records({
 
   useEffect(() => {
     if (!jumpTarget) return;
+    if (jumpTarget.operations) { setSourceTab("operations"); return; }
     if (jumpTarget.channelId) {
       setSelectedId(jumpTarget.channelId);
     }
@@ -385,14 +379,39 @@ export function Records({
     }
   }, [dlPage, dlPageSize]);
 
+  const [storageError, setStorageError] = useState(false);
+  const [storageUpdated, setStorageUpdated] = useState(0);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const storageRequest = useRef(false);
   const loadStorage = useCallback(async () => {
+    if (storageRequest.current) return;
+    storageRequest.current = true;
+    setStorageBusy(true);
     try {
-      const r = await fetch("/api/v1/cloud-records/storage");
-      if (r.ok) setStorage((await r.json()) as StorageInfo);
+      const r = await fetch("/api/v1/cloud-records/storage", {signal: AbortSignal.timeout(10000)});
+      if (!r.ok) throw Error();
+      setStorage((await r.json()) as StorageInfo);
+      setStorageUpdated(Date.now());
+      setStorageError(false);
     } catch {
-      /* ignore */
+      setStorageError(true);
+    } finally {
+      storageRequest.current = false;
+      setStorageBusy(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (sourceTab !== "operations") return;
+    const refresh = () => { if (!document.hidden) void loadStorage(); };
+    refresh();
+    document.addEventListener("visibilitychange",refresh);
+    const timer = window.setInterval(refresh,30000);
+    return () => {
+      document.removeEventListener("visibilitychange",refresh);
+      window.clearInterval(timer);
+    };
+  },[loadStorage,sourceTab]);
 
   const loadCloudRecords = useCallback(async () => {
     if (!selectedId) {
@@ -828,9 +847,11 @@ export function Records({
         started: number;
         stopped: number;
         deleted: number;
+        failed: number;
+        cleanup_failed: number;
       };
       setNotice(
-        `调度完成：启动 ${res.started} 路，停止 ${res.stopped} 路，清理过期/超额文件 ${res.deleted} 个。`,
+        `调度完成：启动 ${res.started} 路，停止 ${res.stopped} 路，清理 ${res.deleted} 个文件。调度失败 ${res.failed} 项，清理失败 ${res.cleanup_failed} 个。`,
       );
       await Promise.all([loadPlans(), loadStorage()]);
       if (sourceTab === "cloud") await loadCloudRecords();
@@ -879,7 +900,7 @@ export function Records({
   }
 
   return (
-    <div className="records-layout panel">
+    <div className={`records-layout panel ${sourceTab === "operations" ? "ops-open" : ""}`}>
       <aside aria-label="回放通道">
         <label className="rec-search">
           <Search size={15} />
@@ -914,6 +935,7 @@ export function Records({
                 if (c.id !== selectedId) {
                   void stopPlayback(true);
                   setSelectedId(c.id);
+                  if (sourceTab === "plans") { setPlanQ(""); setPlanPage(1); }
                   setCloudPage(1);
                   setSegPage(1);
                   setItems(null);
@@ -942,6 +964,7 @@ export function Records({
                 ["device", "设备录像"],
                 ["cloud", "云端录像"],
                 ["plans", "录像计划"],
+                ["operations", "存储运维"],
                 ["s3", "存储与归档"],
               ] as const
             ).map(([k, label]) => (
@@ -960,7 +983,7 @@ export function Records({
             ))}
           </div>
 
-          {sourceTab !== "plans" && sourceTab !== "s3" && (
+          {sourceTab !== "plans" && sourceTab !== "operations" && sourceTab !== "s3" && (
             <>
               <label className="rec-dt">
                 开始
@@ -1019,7 +1042,7 @@ export function Records({
             </div>
           )}
 
-          {sourceTab !== "device" && storage && (
+          {sourceTab !== "device" && sourceTab !== "operations" && storage && (
             <div className="rec-storage-chip">
               <HardDrive size={14} />
               <span className="mono">
@@ -1056,7 +1079,17 @@ export function Records({
           </p>
         )}
 
-        {sourceTab === "s3" ? (
+        {sourceTab === "operations" ? (
+          <StorageOperations data={storage} busy={storageBusy} error={storageError} updated={storageUpdated}
+            refresh={loadStorage}
+            openPlan={(id) => {
+              setSelectedId(id);
+              setPlanQ(id);
+              setPlanPage(1);
+              setSourceTab("plans");
+            }}
+          />
+        ) : sourceTab === "s3" ? (
           <S3StorageSettings
             canManage={canManagePlans}
             onSynced={() => {
@@ -1070,7 +1103,7 @@ export function Records({
               <div className="rec-box">
                 <div className="rec-box-head">
                   <h3>
-                    通道录像计划 · {activeChannel?.name ?? "请选择通道"}
+                    通道录像计划 · {activeChannel?.name ?? plans.find(p => p.channel_id === selectedId)?.channel_name ?? "请选择通道"}
                   </h3>
                 </div>
                 <form

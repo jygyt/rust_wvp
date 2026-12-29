@@ -1819,6 +1819,50 @@
     overflow: hidden;
   }
 
+  .records-layout.ops-open { grid-template-columns: minmax(0, 1fr); }
+  .records-layout.ops-open aside { display: none; }
+  .records-layout .rec-source-tabs { flex-wrap: wrap; max-width: 100%; }
+  .storage-ops { font-size: var(--text-sm); }
+  .ops-measures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ops-measures > div { display: grid; gap: 7px; padding: 14px 16px; border-left: 1px solid var(--border); }
+  .ops-measures > div:first-child { border: none; }
+  .ops-measures strong { font-size: 20px; font-weight: 500; }
+  .ops-measures small, .ops-muted, .ops-table small { font-size: 12px; color: var(--muted); }
+  .ops-measures progress { display: block; width: 100%; height: 6px; border: none; border-radius: 5px; overflow: hidden; accent-color: var(--primary); }
+  .ops-measures progress::-webkit-progress-bar { background: var(--border); }
+  .ops-measures progress::-webkit-progress-value { background: var(--primary); }
+  .ops-measures progress[data-risk="warning"]::-webkit-progress-value { background: var(--warning); }
+  .ops-measures progress[data-risk="critical"]::-webkit-progress-value { background: var(--danger); }
+  .ops-empty { display: flex; justify-content: center; align-items: center; gap: 8px; padding: 32px 12px; color: var(--muted); }
+  .ops-table { max-height: 48vh; overflow: auto; }
+  .ops-table table { width: 100%; }
+  .ops-table th { position: sticky; top: 0; background: var(--card); z-index: 1; }
+  .ops-table td:first-child { max-width: 280px; overflow-wrap: anywhere; white-space: normal; }
+  .ops-table small { display: block; overflow-wrap: anywhere; }
+  .ops-table :is(th,td):last-child { text-align: right; }
+  @media (max-width: 900px) {
+    .ops-measures { grid-template-columns: 1fr; }
+    .ops-measures > div { border-left: none; border-top: 1px solid var(--border); padding: 10px 12px; }
+    .records-layout .rec-source-tabs button, .storage-ops button { min-height: 44px; }
+  }
+  @media (max-width: 760px) {
+    .records-layout .rec-source-tabs { width: 100%; }
+    .records-layout .rec-source-tabs button { flex: 1 1 88px; padding-inline: 4px; }
+    .storage-ops .rec-box-head input { flex: 1 1 160px; min-width: 0; }
+    .ops-table { max-height: none; }
+    .ops-table table, .ops-table tbody { display: block; min-width: 0; }
+    .ops-table thead { position: absolute; clip-path: inset(100%); width: 1px; height: 1px; overflow: hidden; }
+    .ops-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 10px; gap: 6px; border-bottom: 1px solid var(--border); }
+    .ops-table td, .ops-table td:first-child { max-width: none; white-space: normal; border: none; padding: 0; }
+    .ops-table td:first-child { grid-column: 1 / -1; }
+    .ops-table td:nth-child(2) { grid-column: 1; }
+    .ops-table td:nth-child(3), .ops-table td:nth-child(4) { grid-column: 1 / -1; color: var(--muted); }
+    .ops-table td:nth-child(3)::before { content: "分片结束 "; }
+    .ops-table td:nth-child(4)::before { content: "建议检查 "; }
+    .ops-table td:last-child { grid-column: 2; grid-row: 2; }
+    .ops-table td:nth-child(2), .ops-table td:last-child { align-self: center; }
+  }
+
   .records-layout aside {
     border-right: 1px solid var(--border);
     padding: var(--space-2);

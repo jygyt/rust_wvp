@@ -36,6 +36,7 @@ tracing = "0.1"
 sha2 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
+fs2 = "0.4.3"
 
 [dev-dependencies]
 wvp-tools = { path = "../tools" }

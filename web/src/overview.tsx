@@ -68,6 +68,8 @@ type OverviewData = {
   storage?: {
     total_bytes: number;
     watermark_bytes: number;
+    disk?: { status: "unknown" | "warning" | "critical" | "ok" };
+    cleanup_failed?: number | null;
     usage_percent: number;
     alert: boolean;
     record_count: number;
@@ -94,6 +96,7 @@ type OverviewData = {
   };
   recording?: {
     enabled_plans: number;
+    due: number;
     active: number;
     missing: number;
     missing_channels: Array<{ channel_id: string; name: string }>;
@@ -216,28 +219,20 @@ export function Overview({
         </Banner>
       )}
 
-      {data?.storage?.alert && (
-        <Banner variant="warning" className="mb-0">
-          云端录像磁盘水位告警：当前占用 {data.storage.usage_percent}%（共{" "}
-          {data.storage.record_count} 个录像文件），请检查保留策略或触发清理。
-        </Banner>
-      )}
-
-      {(data?.recording?.missing ?? 0) > 0 && (
-        <Banner variant="warning" className="mb-0">
+      {data?.storage && (data.storage.alert || !!data.storage.cleanup_failed ||
+        (data.storage.disk && data.storage.disk.status !== "ok") || !!data.recording?.missing) && (
+        <Banner variant={data.storage.disk?.status === "critical" ? "error" : "warning"} className="mb-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              计划录像缺口告警：{data?.recording?.missing} 路已启用录像计划当前未在录制（
-              {(data?.recording?.missing_channels ?? [])
-                .slice(0, 3)
-                .map((c) => c.name)
-                .join("、")}
-              {(data?.recording?.missing ?? 0) > 3 ? " 等" : ""}）。
-            </span>
+            <div>
+              {data.storage.disk?.status === "critical" && "录像磁盘可用空间不超过 5%，请立即检查。"}
+              {data.storage.disk?.status === "warning" && "录像磁盘可用空间不超过 10%。"}
+              {data.storage.disk?.status === "unknown" && "无法读取录像磁盘容量，请检查目录挂载。"}
+              {data.storage.alert && "本地录像已达到清理水位。"}
+              {!!data.storage.cleanup_failed && `上次清理有 ${data.storage.cleanup_failed} 个文件未删除。`}
+              {!!data.recording?.missing && `计划录像异常 ${data.recording.missing} 路（${data.recording.missing_channels.slice(0,3).map(c=>c.name).join("、")}${data.recording.missing>3?" 等":""}）。`}
+            </div>
             {onOpenRecords && (
-              <Button size="sm" variant="outline" onClick={onOpenRecords}>
-                查看录像计划
-              </Button>
+              <Button size="sm" variant="outline" onClick={onOpenRecords}>查看存储运维</Button>
             )}
           </div>
         </Banner>
@@ -660,14 +655,14 @@ export function Overview({
             <span className="ov-label">计划录像</span>
             <strong className="num">
               {data?.recording
-                ? `${data.recording.active} / ${data.recording.enabled_plans}`
+                ? `${data.recording.active} / ${data.recording.due}`
                 : "—"}
               <small>路</small>
             </strong>
             <span className="ov-sub">
               {data?.recording?.missing
-                ? `缺口 ${data.recording.missing} 路未录制`
-                : "计划录制正常"}
+                ? `异常 ${data.recording.missing} 路`
+                : !data?.recording ? "—" : data.recording.due ? "在录 / 当前应录" : "当前无应录通道"}
             </span>
           </button>
 

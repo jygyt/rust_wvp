@@ -1545,35 +1545,10 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         })
     })
     .collect();
-    let rec_rows = wvp_storage::db::query(
-        "SELECT rp.channel_id,rp.recording,COALESCE(c.name, rp.channel_id) AS ch_name \
-         FROM record_plans rp LEFT JOIN channels c ON c.channel_id=rp.channel_id WHERE rp.enabled=1",
-    )
-    .fetch_all(&a.db)
-    .await
-    .unwrap_or_default();
-    let mut rec_enabled = 0usize;
-    let mut rec_active = 0usize;
-    let mut rec_missing = 0usize;
-    let mut rec_missing_channels = Vec::new();
-    for r in rec_rows {
-        let cid: String = r.get("channel_id");
-        if !(vis_all || vis_ch.contains(&cid)) {
-            continue;
-        }
-        rec_enabled += 1;
-        if r.get::<i64, _>("recording") != 0 {
-            rec_active += 1;
-        } else {
-            rec_missing += 1;
-            if rec_missing_channels.len() < 8 {
-                rec_missing_channels.push(json!({
-                    "channel_id": cid,
-                    "name": r.get::<String, _>("ch_name"),
-                }));
-            }
-        }
-    }
+    let recording = a
+        .cloud_record
+        .recording_health(&a.db, vis_all, &vis_ch, 8)
+        .await?;
     let ext = count_external_protocols(&a.db, &user, true).await?;
     let all_total = devices.len() + ext.onvif_total + ext.jt808_total + ext.vendor_total;
     let all_online = dev_online + ext.onvif_online + ext.jt808_online + ext.vendor_online;
@@ -1617,12 +1592,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         "alarms": {
             "pending": alarms_pending,
         },
-        "recording": {
-            "enabled_plans": rec_enabled,
-            "active": rec_active,
-            "missing": rec_missing,
-            "missing_channels": rec_missing_channels,
-        },
+        "recording": recording,
         "media_nodes": media_nodes,
         "media_node_issues": media_node_issues,
         "storage": storage,

@@ -22,6 +22,7 @@ const DEFAULT_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default 
 
 #[derive(Clone)]
 struct ActiveRecording {
+    since: i64,
     stream: String,
     profile: Profile,
     media: Media,
@@ -41,6 +42,7 @@ struct Inner {
     watermark_bytes: u64,
     active: HashMap<String, ActiveRecording>,
     last_cleanup: Option<i64>,
+    cleanup_failed: Option<usize>,
 }
 
 fn default_tz_offset_min() -> i32 {
@@ -77,6 +79,7 @@ impl Default for Inner {
             watermark_bytes: DEFAULT_WATERMARK_BYTES,
             active: HashMap::new(),
             last_cleanup: None,
+            cleanup_failed: None,
         }
     }
 }
@@ -91,6 +94,46 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+const SEGMENT_GRACE: i64 = 900;
+
+fn stale_segment(now: i64, since: Option<i64>, end: Option<i64>) -> bool {
+    since.is_some_and(|start| now.saturating_sub(start.max(end.unwrap_or(start))) > SEGMENT_GRACE)
+}
+
+fn disk_snapshot(total: u64, available: u64) -> Value {
+    if total == 0 || available > total {
+        return json!({"status":"unknown"});
+    }
+    let status = if available <= total / 20 {
+        "critical"
+    } else if available <= total / 10 {
+        "warning"
+    } else {
+        "ok"
+    };
+    json!({"status":status,"total_bytes":total,"available_bytes":available})
+}
+
+async fn probe_disk(root: PathBuf) -> Value {
+    // A stalled network mount must not exhaust the blocking thread pool.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(permit) = SLOTS.try_acquire() else {
+        return json!({"status":"unknown"});
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if !root.is_dir() {
+            return None;
+        }
+        let stats = fs2::statvfs(&root).ok()?;
+        Some(disk_snapshot(stats.total_space(), stats.available_space()))
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
+        Ok(Ok(Some(value))) => value,
+        _ => json!({"status":"unknown"}),
+    }
+}
+
 fn parse_hhmm(raw: &str) -> Option<u16> {
     let (h, m) = raw.trim().split_once(':')?;
     let h: u16 = h.parse().ok()?;
@@ -103,9 +146,14 @@ fn parse_hhmm(raw: &str) -> Option<u16> {
 }
 
 pub fn current_local_hhmm(tz_offset_min: i32) -> u16 {
-    let shifted = now_epoch().saturating_add(i64::from(tz_offset_min) * 60);
-    let sod = shifted.rem_euclid(86_400) as u16;
-    sod / 60
+    local_minute(now_epoch(), tz_offset_min)
+}
+
+fn local_minute(epoch: i64, offset: i32) -> u16 {
+    (epoch
+        .div_euclid(60)
+        .saturating_add(i64::from(offset))
+        .rem_euclid(1440)) as u16
 }
 
 pub fn in_window(now_hhmm: u16, start: &str, end: &str) -> bool {
@@ -338,10 +386,81 @@ impl CloudRecordPool {
         ok
     }
 
-    pub async fn storage_summary(&self, db: &DbPool) -> Result<Value, Code> {
-        let (watermark, last_cleanup) = {
+    pub async fn recording_health(
+        &self,
+        db: &DbPool,
+        all: bool,
+        allowed: &std::collections::HashSet<String>,
+        limit: usize,
+    ) -> Result<Value, Code> {
+        let now = now_epoch();
+        let (minute, starts) = {
             let inner = self.0.lock().await;
-            (inner.watermark_bytes, inner.last_cleanup)
+            (
+                local_minute(now, inner.tz_offset_min),
+                inner
+                    .active
+                    .iter()
+                    .map(|(id, rec)| (id.clone(), rec.since))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        // One indexed lookup per enabled plan in a single database round trip.
+        let rows=wvp_storage::db::query(
+            "SELECT p.channel_id,p.window_start,p.window_end,p.recording,COALESCE(c.name,p.channel_id) AS name,
+             (SELECT r.start_time+r.duration FROM cloud_records r WHERE r.channel_id=p.channel_id
+              AND r.duration>0 AND r.file_size>0 AND r.start_time<=? ORDER BY r.start_time DESC LIMIT 1) AS last_end
+             FROM record_plans p LEFT JOIN channels c ON c.channel_id=p.channel_id
+             WHERE p.enabled=1 ORDER BY p.channel_id",
+        ).bind(now).fetch_all(db).await.map_err(internal)?;
+        let (mut enabled, mut due, mut active, mut missing, mut stale) = (0, 0, 0, 0, 0);
+        let mut issues = Vec::new();
+        for row in rows {
+            let id: String = row.get("channel_id");
+            if !all && !allowed.contains(&id) {
+                continue;
+            }
+            enabled += 1;
+            if !in_window(
+                minute,
+                &row.get::<String, _>("window_start"),
+                &row.get::<String, _>("window_end"),
+            ) {
+                continue;
+            }
+            due += 1;
+            let end = row
+                .get::<Option<i64>, _>("last_end")
+                .filter(|end| *end <= now + 60);
+            let reason = if row.get::<i64, _>("recording") == 0 {
+                missing += 1;
+                "not_recording"
+            } else {
+                active += 1;
+                if !stale_segment(now, starts.get(&id).copied(), end) {
+                    continue;
+                }
+                stale += 1;
+                "segment_timeout"
+            };
+            if issues.len() < limit {
+                issues.push(json!({"channel_id":id,"name":row.get::<String,_>("name"),"reason":reason,"last_end":end}));
+            }
+        }
+        Ok(
+            json!({"enabled_plans":enabled,"due":due,"active":active,"missing":missing+stale,"not_recording":missing,"stale":stale,"missing_channels":issues}),
+        )
+    }
+
+    pub async fn storage_summary(&self, db: &DbPool) -> Result<Value, Code> {
+        let (watermark, last_cleanup, cleanup_failed, root) = {
+            let inner = self.0.lock().await;
+            (
+                inner.watermark_bytes,
+                inner.last_cleanup,
+                inner.cleanup_failed,
+                inner.record_root.clone(),
+            )
         };
         let row = wvp_storage::db::query(
             "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) AS total, COUNT(*) AS cnt FROM cloud_records WHERE storage_kind='local'",
@@ -368,6 +487,8 @@ impl CloudRecordPool {
             "alert": alert,
             "record_count": count,
             "last_cleanup": last_cleanup,
+            "cleanup_failed":cleanup_failed,
+            "disk":probe_disk(root).await,
         }))
     }
 
@@ -462,6 +583,7 @@ impl CloudRecordPool {
             self.0.lock().await.active.insert(
                 channel.to_owned(),
                 ActiveRecording {
+                    since: now_epoch(),
                     stream,
                     profile,
                     media,
@@ -713,7 +835,11 @@ impl CloudRecordPool {
             }
         }
 
-        self.0.lock().await.last_cleanup = Some(now);
+        {
+            let mut inner = self.0.lock().await;
+            inner.last_cleanup = Some(now);
+            inner.cleanup_failed = Some(deferred.len());
+        }
         if deleted > 0 || !deferred.is_empty() {
             audit::record(
                 db,
@@ -951,8 +1077,14 @@ pub async fn list_records(
 }
 
 pub async fn storage(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    Ok(Json(a.cloud_record.storage_summary(&a.db).await?))
+    let user = auth::has_any_role_with_action(&a, &h, "device:list").await?;
+    let (all, allowed) = auth::allowed_channels_for_action(&a.db, &user, "device:list").await?;
+    let mut summary = a.cloud_record.storage_summary(&a.db).await?;
+    summary["recording"] = a
+        .cloud_record
+        .recording_health(&a.db, all, &allowed, usize::MAX)
+        .await?;
+    Ok(Json(summary))
 }
 
 #[derive(Deserialize)]
@@ -1065,4 +1197,40 @@ pub async fn serve_file(
         );
     }
     builder.body(Body::from(buf)).map_err(internal)
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    #[test]
+    fn late_evening_and_wrapping_windows() {
+        assert_eq!(local_minute(65536, 0), 1092);
+        assert_eq!(local_minute(86399, 0), 1439);
+        assert_eq!(local_minute(86399, 480), 479);
+        assert!(in_window(1439, "22:00", "06:00"));
+        assert!(in_window(10, "22:00", "06:00"));
+        assert!(!in_window(600, "22:00", "06:00"));
+    }
+
+    #[test]
+    fn recording_grace_and_segment_recovery() {
+        assert!(!stale_segment(1000, Some(100), None));
+        assert!(stale_segment(1001, Some(100), None));
+        assert!(stale_segment(2000, Some(100), Some(1099)));
+        assert!(!stale_segment(2000, Some(100), Some(1900)));
+    }
+
+    #[tokio::test]
+    async fn disk_status_boundaries_and_missing_mount() {
+        assert_eq!(disk_snapshot(100, 5)["status"], "critical");
+        assert_eq!(disk_snapshot(100, 10)["status"], "warning");
+        assert_eq!(disk_snapshot(100, 11)["status"], "ok");
+        assert_eq!(disk_snapshot(0, 0)["status"], "unknown");
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = probe_disk(dir.path().to_owned()).await;
+        assert!(snapshot["total_bytes"].as_u64().unwrap() > 0);
+        let missing = dir.path().join("missing");
+        assert_eq!(probe_disk(missing.clone()).await["status"], "unknown");
+        assert!(!missing.exists());
+    }
 }

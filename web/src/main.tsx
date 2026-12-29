@@ -499,6 +499,7 @@ function Devices({
     [initial, choose] = useState<Channel | null>(null),
     [recordJump, setRecordJump] = useState<{
       channelId: string;
+      operations?: boolean;
       alarmTime?: string;
       recordId?: string;
       nonce: number;
@@ -662,6 +663,7 @@ function Devices({
     input = useRef<HTMLInputElement>(null);
 
   function view(next: string) {
+    if (next !== "records") setRecordJump(null);
     setTab(next);
     const target = "/" + next;
     if (window.location.pathname !== target) {
@@ -1634,7 +1636,10 @@ function Devices({
                 onOpenSip={() => setSipSignal((n) => n + 1)}
                 onOpenMedia={() => view("media")}
                 onOpenAlarms={() => view("alarms")}
-                onOpenRecords={() => view("records")}
+                onOpenRecords={canPlay ? () => {
+                  setRecordJump({ channelId: "", operations: true, nonce: Date.now() });
+                  view("records");
+                } : undefined}
               />
             ) : tab === "audit" && canUsers ? (
               <AuditLogs />

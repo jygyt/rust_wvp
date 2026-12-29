@@ -602,6 +602,10 @@ async fn cleanup_keeps_index_and_retries_failed_removal() {
     let result = f.tick().await;
     assert_eq!(result["deleted"], 0);
     assert_eq!(result["total_bytes"], 64);
+    assert_eq!(
+        f.app.cloud_record.storage_summary(&f.app.db).await.unwrap()["cleanup_failed"],
+        1
+    );
     std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, [0; 64]).unwrap();
     assert_eq!(f.tick().await["deleted"], 1);
@@ -671,4 +675,26 @@ async fn quota_stops_after_removing_only_required_bytes() {
     assert!(!dir.path().join("a.mp4").exists());
     assert!(dir.path().join("b.mp4").exists());
     assert!(dir.path().join("c.mp4").exists());
+}
+
+#[tokio::test]
+async fn recording_health_filters_scope_and_schedule() {
+    let f = Fixture::new().await;
+    let allowed = std::collections::HashSet::new();
+    let pool = &f.app.cloud_record;
+    let db = &f.app.db;
+    let hidden = pool.recording_health(db, false, &allowed, 8).await.unwrap();
+    assert_eq!(hidden["enabled_plans"], 0);
+    assert_eq!(hidden["missing_channels"], json!([]));
+    let visible = pool.recording_health(db, true, &allowed, 8).await.unwrap();
+    assert_eq!(visible["missing"], 1);
+    assert_eq!(visible["missing_channels"][0]["reason"], "not_recording");
+    query("UPDATE record_plans SET window_start='invalid'")
+        .execute(db)
+        .await
+        .unwrap();
+    let outside = pool.recording_health(db, true, &allowed, 8).await.unwrap();
+    assert_eq!(outside["enabled_plans"], 1);
+    assert_eq!(outside["due"], 0);
+    assert_eq!(outside["missing"], 0);
 }
