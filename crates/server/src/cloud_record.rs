@@ -166,7 +166,9 @@ pub fn resolve_record_path(
     prefixes.push("/opt/media/www/record");
     for prefix in prefixes {
         let p = prefix.trim_end_matches('/');
-        if let Some(rest) = normalized.strip_prefix(p) {
+        if !p.is_empty()
+            && let Some(rest) = normalized.strip_prefix(p).and_then(|r| r.strip_prefix('/'))
+        {
             let rel = rest.trim_start_matches('/');
             if !rel.is_empty() && !rel.contains("..") {
                 let candidate = root.join(rel);
@@ -177,6 +179,34 @@ pub fn resolve_record_path(
         }
     }
     None
+}
+
+async fn remove_clip(
+    db: &DbPool,
+    root: &FsPath,
+    prefix: Option<&str>,
+    id: &str,
+    path: &str,
+) -> Result<bool, Code> {
+    let Some(file) = resolve_record_path(root, path, prefix) else {
+        tracing::warn!(id, "recording path unavailable, keeping index");
+        return Ok(false);
+    };
+    // Only claim local files that are not awaiting archival. Roll back the
+    // index change on filesystem failure so the next pass can retry it.
+    let mut tx = db.begin().await.map_err(internal)?;
+    let claimed=wvp_storage::db::query(
+        "DELETE FROM cloud_records WHERE id=? AND file_path=? AND storage_kind='local' AND archive_status='local'",
+    ).bind(id).bind(path).execute(&mut tx).await.map_err(internal)?;
+    if claimed.rows_affected() != 1 {
+        return Ok(false);
+    }
+    if let Err(err) = tokio::fs::remove_file(file).await {
+        tracing::warn!(id,%err,"recording deletion failed, keeping index");
+        return Ok(false);
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(true)
 }
 
 fn parse_range_header(raw: &str, total: u64) -> Option<(u64, u64)> {
@@ -308,7 +338,7 @@ impl CloudRecordPool {
         ok
     }
 
-    pub async fn storage_summary(&self, db: &DbPool) -> Value {
+    pub async fn storage_summary(&self, db: &DbPool) -> Result<Value, Code> {
         let (watermark, last_cleanup) = {
             let inner = self.0.lock().await;
             (inner.watermark_bytes, inner.last_cleanup)
@@ -323,7 +353,7 @@ impl CloudRecordPool {
                 r.get::<i64, _>("total").max(0) as u64,
                 r.get::<i64, _>("cnt").max(0) as u64,
             ),
-            Err(_) => (0, 0),
+            Err(err) => return Err(internal(err)),
         };
         let usage_percent = if watermark == 0 {
             0.0
@@ -331,14 +361,14 @@ impl CloudRecordPool {
             ((total_bytes as f64 / watermark as f64) * 100.0).min(100.0)
         };
         let alert = watermark > 0 && total_bytes >= watermark;
-        json!({
+        Ok(json!({
             "total_bytes": total_bytes,
             "watermark_bytes": watermark,
             "usage_percent": (usage_percent * 10.0).round() / 10.0,
             "alert": alert,
             "record_count": count,
             "last_cleanup": last_cleanup,
-        })
+        }))
     }
 
     async fn apply_plan(&self, app: &App, channel: &str, desired: Option<Profile>) -> PlanUpdate {
@@ -582,112 +612,118 @@ impl CloudRecordPool {
                 inner.zlm_prefix.clone(),
             )
         };
-        let mut to_delete: Vec<(String, String)> = Vec::new();
-
+        let mut deleted = 0u64;
+        // Count failed files for reporting but reserve their bytes in the deletion
+        // budget so they cannot trigger compensating deletion of newer clips.
+        let mut deferred = std::collections::HashSet::<String>::new();
+        let mut deferred_bytes = 0u64;
         for row in &plans {
             let ch: String = row.get("channel_id");
-            let retention_days = row.get::<i64, _>("retention_days").max(1);
-            let max_bytes = row.get::<i64, _>("max_bytes").max(0);
-            let cutoff = now.saturating_sub(retention_days * 86_400);
-
-            if let Ok(expired) = wvp_storage::db::query(
-                "SELECT id,file_path FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND (start_time + duration) < ?",
-            )
-            .bind(&ch)
-            .bind(cutoff)
-            .fetch_all(db)
-            .await
-            {
-                for r in expired {
-                    to_delete.push((r.get("id"), r.get("file_path")));
+            let cutoff = now.saturating_sub(row.get::<i64, _>("retention_days").max(1) * 86_400);
+            let limit = row.get::<i64, _>("max_bytes").max(0);
+            // Remove expired clips first. Quota eviction then sees only the remaining bytes.
+            let expired = wvp_storage::db::query(
+                "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND archive_status='local' AND (start_time + duration) < ?",
+            ).bind(&ch).bind(cutoff).fetch_all(db).await.map_err(internal)?;
+            for clip in expired {
+                if remove_clip(
+                    db,
+                    &root,
+                    zlm_prefix.as_deref(),
+                    &clip.get::<String, _>("id"),
+                    &clip.get::<String, _>("file_path"),
+                )
+                .await?
+                {
+                    deleted += 1;
+                } else {
+                    deferred.insert(clip.get("id"));
+                    deferred_bytes = deferred_bytes
+                        .saturating_add(clip.get::<i64, _>("file_size").max(0) as u64);
                 }
             }
-
-            if max_bytes > 0
-                && let Ok(all_ch) = wvp_storage::db::query(
-                    "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' ORDER BY start_time ASC",
-                )
-                .bind(&ch)
-                .fetch_all(db)
-                .await
-            {
-                let mut sum: i64 = all_ch.iter().map(|r| r.get::<i64, _>("file_size")).sum();
-                for r in all_ch {
-                    if sum <= max_bytes {
-                        break;
-                    }
-                    let id: String = r.get("id");
-                    if !to_delete.iter().any(|(d, _)| d == &id) {
-                        sum -= r.get::<i64, _>("file_size");
-                        to_delete.push((id, r.get("file_path")));
-                    }
+            if limit == 0 {
+                continue;
+            }
+            let clips = wvp_storage::db::query(
+                "SELECT id,file_path,file_size FROM cloud_records WHERE channel_id=? AND storage_kind='local' AND archive_status='local' ORDER BY start_time,id",
+            ).bind(&ch).fetch_all(db).await.map_err(internal)?;
+            let clips: Vec<_> = clips
+                .into_iter()
+                .filter(|clip| !deferred.contains(&clip.get::<String, _>("id")))
+                .collect();
+            let mut bytes: i64 = clips
+                .iter()
+                .map(|r| r.get::<i64, _>("file_size").max(0))
+                .sum();
+            for clip in clips {
+                if bytes <= limit {
+                    break;
                 }
+                bytes -= clip.get::<i64, _>("file_size").max(0);
+                if !remove_clip(
+                    db,
+                    &root,
+                    zlm_prefix.as_deref(),
+                    &clip.get::<String, _>("id"),
+                    &clip.get::<String, _>("file_path"),
+                )
+                .await?
+                {
+                    deferred.insert(clip.get("id"));
+                    deferred_bytes = deferred_bytes
+                        .saturating_add(clip.get::<i64, _>("file_size").max(0) as u64);
+                    continue;
+                }
+                deleted += 1;
             }
         }
-
-        let mut deleted = 0u64;
-        for (id, fpath) in to_delete {
-            if let Some(safe) = resolve_record_path(&root, &fpath, zlm_prefix.as_deref()) {
-                let _ = tokio::fs::remove_file(safe).await;
-            }
-            if wvp_storage::db::query("DELETE FROM cloud_records WHERE id=?")
-                .bind(&id)
-                .execute(db)
-                .await
-                .is_ok_and(|r| r.rows_affected() > 0)
-            {
+        let mut total_bytes = wvp_storage::db::query_scalar::<i64>(
+            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM cloud_records WHERE storage_kind='local'",
+        ).fetch_one(db).await.map_err(internal)?.max(0) as u64;
+        if watermark > 0 && total_bytes.saturating_sub(deferred_bytes) >= watermark {
+            let target = (watermark as f64 * 0.85) as u64;
+            let oldest = wvp_storage::db::query(
+                "SELECT id,file_path,file_size FROM cloud_records WHERE storage_kind='local' AND archive_status='local' ORDER BY start_time,id LIMIT 200",
+            ).fetch_all(db).await.map_err(internal)?;
+            for clip in oldest {
+                if deferred.contains(&clip.get::<String, _>("id")) {
+                    continue;
+                }
+                if total_bytes.saturating_sub(deferred_bytes) <= target {
+                    break;
+                }
+                if !remove_clip(
+                    db,
+                    &root,
+                    zlm_prefix.as_deref(),
+                    &clip.get::<String, _>("id"),
+                    &clip.get::<String, _>("file_path"),
+                )
+                .await?
+                {
+                    deferred.insert(clip.get("id"));
+                    deferred_bytes = deferred_bytes
+                        .saturating_add(clip.get::<i64, _>("file_size").max(0) as u64);
+                    continue;
+                }
+                total_bytes =
+                    total_bytes.saturating_sub(clip.get::<i64, _>("file_size").max(0) as u64);
                 deleted += 1;
             }
         }
 
-        // Step 3: Global watermark eviction down to 85% target if still above high watermark.
-        let mut total_bytes: u64 = wvp_storage::db::query_scalar::<i64>(
-            "SELECT CAST(COALESCE(SUM(file_size),0) AS BIGINT) FROM cloud_records WHERE storage_kind='local'",
-        )
-        .fetch_one(db)
-        .await
-        .unwrap_or(0)
-        .max(0) as u64;
-        let high_watermark_hit = watermark > 0 && total_bytes >= watermark;
-        if high_watermark_hit {
-            let target = (watermark as f64 * 0.85) as u64;
-            if let Ok(oldest) = wvp_storage::db::query(
-                "SELECT id,file_path,file_size FROM cloud_records WHERE storage_kind='local' ORDER BY start_time ASC LIMIT 200",
-            )
-            .fetch_all(db)
-            .await
-            {
-                for r in oldest {
-                    if total_bytes <= target {
-                        break;
-                    }
-                    let id: String = r.get("id");
-                    let fpath: String = r.get("file_path");
-                    let sz = r.get::<i64, _>("file_size").max(0) as u64;
-                    if let Some(safe) = path_within(&root, FsPath::new(&fpath)) {
-                        let _ = tokio::fs::remove_file(safe).await;
-                    }
-                    if wvp_storage::db::query("DELETE FROM cloud_records WHERE id=?")
-                        .bind(&id)
-                        .execute(db)
-                        .await
-                        .is_ok_and(|res| res.rows_affected() > 0)
-                    {
-                        total_bytes = total_bytes.saturating_sub(sz);
-                        deleted += 1;
-                    }
-                }
-            }
-        }
-
         self.0.lock().await.last_cleanup = Some(now);
-        if deleted > 0 {
+        if deleted > 0 || !deferred.is_empty() {
             audit::record(
                 db,
                 "system",
                 "record.cleanup",
                 "cloud_records",
-                &format!("deleted={deleted} remaining_bytes={total_bytes}"),
+                &format!(
+                    "deleted={deleted} remaining_bytes={total_bytes} cleanup_failed={}",
+                    deferred.len()
+                ),
             )
             .await;
         }
@@ -697,6 +733,7 @@ impl CloudRecordPool {
             "stopped": stopped,
             "failed": failed,
             "deleted": deleted,
+            "cleanup_failed": deferred.len(),
             "disk_alert": watermark > 0 && total_bytes >= watermark,
             "total_bytes": total_bytes,
             "watermark_bytes": watermark,
@@ -915,7 +952,7 @@ pub async fn list_records(
 
 pub async fn storage(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     auth::has_any_role_with_action(&a, &h, "device:list").await?;
-    Ok(Json(a.cloud_record.storage_summary(&a.db).await))
+    Ok(Json(a.cloud_record.storage_summary(&a.db).await?))
 }
 
 #[derive(Deserialize)]

@@ -1520,7 +1520,7 @@ async fn overview(State(a): State<App>, h: HeaderMap) -> Result<Json<Value>, Cod
         Vec::new()
     };
 
-    let storage = a.cloud_record.storage_summary(&a.db).await;
+    let storage = a.cloud_record.storage_summary(&a.db).await?;
     let alarms_pending = alarm::count_pending(&a.db, vis_all, &vis_ch).await;
     let media_nodes = a.media.summary(&a.db).await;
     let media_node_issues: Vec<Value> = wvp_storage::db::query(
@@ -1697,7 +1697,7 @@ async fn prometheus_metrics(
         .summary(true, &std::collections::HashSet::new())
         .await;
     let media_sum = a.media.summary(&a.db).await;
-    let storage_sum = a.cloud_record.storage_summary(&a.db).await;
+    let storage_sum = a.cloud_record.storage_summary(&a.db).await?;
     let cascade_active = a.cascade.active_session_count().await;
     let alarms_pending =
         alarm::count_pending(&a.db, true, &std::collections::HashSet::new()).await as u64;

@@ -551,3 +551,124 @@ async fn failed_cleanup_enqueue_does_not_lose_original_binding() {
         .unwrap();
     assert_eq!(key, "k");
 }
+
+async fn cleanup_fixture(watermark: u64) -> (Fixture, tempfile::TempDir) {
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    f.app
+        .cloud_record
+        .configure_for_test(dir.path().to_path_buf(), watermark)
+        .await;
+    query("UPDATE record_plans SET enabled=0,retention_days=1,max_bytes=100")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    (f, dir)
+}
+
+async fn insert_clip(f: &Fixture, name: &str, expired: bool, size: i64) {
+    let start = if expired {
+        1
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    query("INSERT INTO cloud_records(id,channel_id,stream_id,file_name,file_path,file_size,start_time) VALUES(?,'ch','clip',?,?,?,?)")
+        .bind(name).bind(name).bind(format!("/opt/media/bin/www/record/{name}")).bind(size).bind(start)
+        .execute(&f.app.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_counts_expired_bytes_once() {
+    let (f, dir) = cleanup_fixture(0).await;
+    for (name, expired) in [("old.mp4", true), ("recent.mp4", false)] {
+        std::fs::write(dir.path().join(name), [0; 80]).unwrap();
+        insert_clip(&f, name, expired, 80).await;
+    }
+    let result = f.tick().await;
+    assert_eq!(result["deleted"], 1);
+    assert!(dir.path().join("recent.mp4").exists());
+    assert_eq!(result["total_bytes"], 80);
+}
+
+#[tokio::test]
+async fn cleanup_keeps_index_and_retries_failed_removal() {
+    let (f, dir) = cleanup_fixture(0).await;
+    let path = dir.path().join("locked.mp4");
+    std::fs::create_dir(&path).unwrap();
+    insert_clip(&f, "locked.mp4", true, 64).await;
+    let result = f.tick().await;
+    assert_eq!(result["deleted"], 0);
+    assert_eq!(result["total_bytes"], 64);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, [0; 64]).unwrap();
+    assert_eq!(f.tick().await["deleted"], 1);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn cleanup_watermark_resolves_container_paths() {
+    let (f, dir) = cleanup_fixture(50).await;
+    let path = dir.path().join("recent.mp4");
+    std::fs::write(&path, [0; 80]).unwrap();
+    insert_clip(&f, "recent.mp4", false, 80).await;
+    assert_eq!(f.tick().await["deleted"], 1);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn storage_summary_propagates_query_failure() {
+    let f = Fixture::new().await;
+    query("ALTER TABLE cloud_records RENAME TO unavailable_records")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    assert!(f.app.cloud_record.storage_summary(&f.app.db).await.is_err());
+}
+
+#[tokio::test]
+async fn cleanup_preserves_unarchived_uploads() {
+    let (f, dir) = cleanup_fixture(50).await;
+    let path = dir.path().join("upload.mp4");
+    std::fs::write(&path, [0; 120]).unwrap();
+    insert_clip(&f, "upload.mp4", true, 120).await;
+    query("UPDATE cloud_records SET archive_status='pending'")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    let result = f.tick().await;
+    assert_eq!(result["deleted"], 0);
+    assert_eq!(result["disk_alert"], true);
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn cleanup_does_not_replace_failed_deletion_with_newer_footage() {
+    let (f, dir) = cleanup_fixture(100).await;
+    insert_clip(&f, "unmounted.mp4", true, 90).await;
+    std::fs::write(dir.path().join("keep.mp4"), [0; 80]).unwrap();
+    insert_clip(&f, "keep.mp4", false, 80).await;
+    let result = f.tick().await;
+    assert_eq!(result["cleanup_failed"], 1);
+    assert_eq!(result["deleted"], 0);
+    assert_eq!(result["total_bytes"], 170);
+    assert_eq!(result["disk_alert"], true);
+    assert!(dir.path().join("keep.mp4").exists());
+}
+
+#[tokio::test]
+async fn quota_stops_after_removing_only_required_bytes() {
+    let (f, dir) = cleanup_fixture(0).await;
+    for name in ["a.mp4", "b.mp4", "c.mp4"] {
+        std::fs::write(dir.path().join(name), [0; 45]).unwrap();
+        insert_clip(&f, name, false, 45).await;
+    }
+    let result = f.tick().await;
+    assert_eq!(result["deleted"], 1);
+    assert_eq!(result["total_bytes"], 90);
+    assert!(!dir.path().join("a.mp4").exists());
+    assert!(dir.path().join("b.mp4").exists());
+    assert!(dir.path().join("c.mp4").exists());
+}
