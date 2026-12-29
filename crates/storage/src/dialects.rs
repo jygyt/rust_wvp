@@ -289,6 +289,7 @@ mod tests {
                 "record_tag",
                 "idx_cloud_records_storage_expiry",
                 "idx_cloud_records_local_cleanup",
+                "idx_cloud_records_start_id",
                 "idx_s3_upload_jobs_status_retry",
             ] {
                 assert!(ddl.contains(required), "{d:?} DDL missing {required}");

@@ -290,9 +290,13 @@ pub async fn match_registered_target(
     s3_bucket: &str,
 ) -> Result<Option<String>, Code> {
     let bucket = s3_bucket.trim();
+    let has_hook_ep = !s3_endpoint.trim().is_empty();
     let hook_ep = normalize_endpoint(s3_endpoint);
     let hook_pub = normalize_endpoint(s3_public_endpoint);
-    if bucket.is_empty() || (hook_ep.is_none() && hook_pub.is_none()) {
+    if bucket.is_empty()
+        || (has_hook_ep && hook_ep.is_none())
+        || (!has_hook_ep && hook_pub.is_none())
+    {
         return Ok(None);
     }
     let rows = query(
@@ -305,9 +309,13 @@ pub async fn match_registered_target(
     for row in rows {
         let ep = normalize_endpoint(&row.get::<String, _>("endpoint"));
         let pub_ep = normalize_endpoint(&row.get::<String, _>("public_endpoint"));
-        let matched = (hook_ep.is_some()
-            && (hook_ep == ep || (pub_ep.is_some() && hook_ep == pub_ep)))
-            || (hook_pub.is_some() && ((pub_ep.is_some() && hook_pub == pub_ep) || hook_pub == ep));
+        // If s3_endpoint is present, it must match the registered target; a spoofed endpoint
+        // paired with a valid public_endpoint is rejected.
+        let matched = if has_hook_ep {
+            hook_ep == ep || (pub_ep.is_some() && hook_ep == pub_ep)
+        } else {
+            hook_pub.is_some() && ((pub_ep.is_some() && hook_pub == pub_ep) || hook_pub == ep)
+        };
         if matched {
             return Ok(Some(row.get("id")));
         }
@@ -889,7 +897,7 @@ async fn sync_target(
                 let (client, db, target_id) = (client.clone(), db.clone(), target.to_owned());
                 del_workers.spawn(async move {
                     if client.delete_object(&key).await.is_err() {
-                        return Ok::<u64, Code>(0);
+                        return Ok::<Option<u64>, Code>(None);
                     }
                     let affected = query(
                         "DELETE FROM cloud_records WHERE id=? AND storage_id=? AND object_key=? AND storage_kind='s3'",
@@ -901,12 +909,12 @@ async fn sync_target(
                     .await
                     .map_err(internal)?
                     .rows_affected();
-                    Ok(affected.max(1))
+                    Ok(Some(affected))
                 });
             }
             match del_workers.join_next().await {
                 None => break,
-                Some(Ok(Ok(n))) if n > 0 => deleted += n,
+                Some(Ok(Ok(Some(n)))) => deleted += n,
                 _ => failed += 1,
             }
         }
@@ -1141,8 +1149,15 @@ pub async fn save_config(
     let bucket = p.bucket.trim();
     let region = p.region.trim();
     let access_key = p.access_key.trim();
+    let endpoint_changed = match (
+        normalize_endpoint(&cur.endpoint),
+        normalize_endpoint(endpoint),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => cur.endpoint.trim() != endpoint,
+    };
     if !cur.endpoint.is_empty()
-        && (cur.endpoint != endpoint || cur.bucket != bucket || cur.path_style != p.path_style)
+        && (endpoint_changed || cur.bucket != bucket || cur.path_style != p.path_style)
     {
         let used: bool = query_scalar(
             "SELECT EXISTS(SELECT 1 FROM cloud_records WHERE storage_id=? AND (storage_kind='s3' OR object_key<>''))",
@@ -1237,9 +1252,10 @@ pub async fn delete_target(
     if id == "default" {
         return Err(Code::CONFLICT);
     }
+    let mut tx = a.db.begin().await.map_err(internal)?;
     let exists: bool = query_scalar("SELECT EXISTS(SELECT 1 FROM s3_targets WHERE id=?)")
         .bind(&id)
-        .fetch_one(&a.db)
+        .fetch_one(&mut tx)
         .await
         .map_err(internal)?;
     if !exists {
@@ -1248,12 +1264,12 @@ pub async fn delete_target(
     let in_records: bool =
         query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_records WHERE storage_id=?)")
             .bind(&id)
-            .fetch_one(&a.db)
+            .fetch_one(&mut tx)
             .await
             .map_err(internal)?;
     let in_routes: bool = query_scalar("SELECT EXISTS(SELECT 1 FROM s3_routes WHERE target=?)")
         .bind(&id)
-        .fetch_one(&a.db)
+        .fetch_one(&mut tx)
         .await
         .map_err(internal)?;
     if in_records || in_routes {
@@ -1261,9 +1277,10 @@ pub async fn delete_target(
     }
     query("DELETE FROM s3_targets WHERE id=?")
         .bind(&id)
-        .execute(&a.db)
+        .execute(&mut tx)
         .await
         .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     audit::record(&a.db, &actor, "record.s3.target.delete", &id, "deleted").await;
     Ok(Code::OK)
 }

@@ -164,7 +164,15 @@ export function S3StorageSettings({
         if (jRes.ok) {
           setJobs((await jRes.json()) as S3JobRow[]);
         }
-        setError("");
+        if (!cRes.ok || !jRes.ok) {
+          setError(
+            cRes.status === 403 || jRes.status === 403
+              ? "没有查看对象存储配置的权限"
+              : "加载对象存储配置或上传队列失败",
+          );
+        } else {
+          setError("");
+        }
       } catch {
         setError("无法加载对象存储配置");
       }
@@ -238,7 +246,7 @@ export function S3StorageSettings({
           prefix: prefix.trim(),
           path_style: pathStyle,
           allow_plain_http: allowPlain,
-          delete_local_after_upload: deleteLocal,
+          delete_local_after_upload: autoUploadLocal && deleteLocal,
           remote_retention_days: Number(remoteDays) || 0,
         }),
       });
@@ -666,7 +674,11 @@ export function S3StorageSettings({
                   type="checkbox"
                   checked={autoUploadLocal}
                   disabled={!canManage}
-                  onChange={(e) => setAutoUploadLocal(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setAutoUploadLocal(checked);
+                    if (!checked) setDeleteLocal(false);
+                  }}
                 />
                 同时归档本机本地录像（纯 ZLM 直传节点建议关闭）
               </label>

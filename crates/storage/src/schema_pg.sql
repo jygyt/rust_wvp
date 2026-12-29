@@ -199,6 +199,7 @@ CREATE TABLE IF NOT EXISTS cloud_records(
 CREATE INDEX IF NOT EXISTS idx_cloud_records_ch_start ON cloud_records(channel_id, start_time DESC);
 CREATE INDEX IF NOT EXISTS idx_cloud_records_storage_expiry ON cloud_records(storage_id, storage_kind, start_time);
 CREATE INDEX IF NOT EXISTS idx_cloud_records_local_cleanup ON cloud_records(storage_kind, archive_status, start_time);
+CREATE INDEX IF NOT EXISTS idx_cloud_records_start_id ON cloud_records(start_time DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS stream_proxies(
   id TEXT PRIMARY KEY,

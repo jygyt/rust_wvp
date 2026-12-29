@@ -897,10 +897,16 @@ async fn zlm_s3_hook_ingests_registered_target_directly_and_rejects_unknown_or_t
         .unwrap();
     assert_eq!(jobs, 0);
 
-    // 2. Unregistered endpoint and traversal object_key must be rejected (not persisted).
-    for (fname, ep, key) in [
-        ("evil.mp4", "http://evil.invalid:9000", "record/a.mp4"),
-        ("trav.mp4", "http://172.30.6.252:39000", "../secret.mp4"),
+    // 2. Unregistered endpoint, spoofed endpoint paired with valid public_endpoint, and traversal object_key must be rejected.
+    for (fname, ep, pub_ep, key) in [
+        ("evil.mp4", "http://evil.invalid:9000", "", "record/a.mp4"),
+        (
+            "spoof.mp4",
+            "http://evil.invalid:9000",
+            "https://vod.example.invalid",
+            "record/spoof.mp4",
+        ),
+        ("trav.mp4", "http://172.30.6.252:39000", "", "../secret.mp4"),
     ] {
         let r = send_hook(
             &f.app,
@@ -916,6 +922,7 @@ async fn zlm_s3_hook_ingests_registered_target_directly_and_rejects_unknown_or_t
                 "time_len": 10.0,
                 "storage_type": "s3",
                 "s3_endpoint": ep,
+                "s3_public_endpoint": pub_ep,
                 "s3_bucket": "video",
                 "s3_object_key": key
             }),
@@ -1030,7 +1037,7 @@ async fn s3_public_endpoint_presign_direct_play_download_and_target_delete_guard
         "download redirect must sign response-content-disposition: {dl_loc}"
     );
 
-    // Updating public_endpoint / direct_play on a target with history succeeds; changing bucket returns 409.
+    // Updating public_endpoint / direct_play (or equivalent trailing-slash endpoint) on a target with history succeeds; changing bucket returns 409.
     let ok_update = call(
         &f.app,
         "cloud-records/s3/config",
@@ -1040,7 +1047,7 @@ async fn s3_public_endpoint_presign_direct_play_download_and_target_delete_guard
             "enabled": true,
             "direct_play": true,
             "auto_upload_local": false,
-            "endpoint": "http://10.0.0.10:9000",
+            "endpoint": "http://10.0.0.10:9000/",
             "public_endpoint": "https://cdn.example.invalid",
             "bucket": "minio-east",
             "access_key": "AKIA1",
