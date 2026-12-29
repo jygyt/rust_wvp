@@ -561,4 +561,42 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn legacy_db_upgrades_cloud_records_and_s3_targets_cleanly() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        // Simulate a pre-upgrade production DB missing storage_id, record_tag, archive_status, and s3_targets.
+        sqlx::raw_sql(
+            "CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '');
+             CREATE TABLE channels(channel_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'ON', revision INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE cloud_records(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, stream_id TEXT NOT NULL, file_name TEXT NOT NULL, file_path TEXT NOT NULL, file_size INTEGER NOT NULL DEFAULT 0, start_time INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, storage_kind TEXT NOT NULL DEFAULT 'local', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(stream_id, file_name));
+             CREATE TABLE s3_config(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, endpoint TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT 'us-east-1', bucket TEXT NOT NULL DEFAULT '', access_key TEXT NOT NULL DEFAULT '', secret_key TEXT NOT NULL DEFAULT '', prefix TEXT NOT NULL DEFAULT 'wvp/', path_style INTEGER NOT NULL DEFAULT 1, allow_plain_http INTEGER NOT NULL DEFAULT 0, delete_local_after_upload INTEGER NOT NULL DEFAULT 0, remote_retention_days INTEGER NOT NULL DEFAULT 30, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+             INSERT INTO s3_config(id, enabled, endpoint, bucket, access_key, secret_key, allow_plain_http) VALUES(1, 1, 'http://127.0.0.1:9000', 'legacy', 'ak', 'sk', 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        init_sqlite_schema(&pool).await.unwrap();
+
+        let migrated_bucket: String =
+            sqlx::query_scalar("SELECT bucket FROM s3_targets WHERE id='default'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(migrated_bucket, "legacy");
+        let idxs: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_cloud_records%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(idxs.contains(&"idx_cloud_records_storage_expiry".to_owned()));
+        assert!(idxs.contains(&"idx_cloud_records_local_cleanup".to_owned()));
+        assert!(idxs.contains(&"idx_cloud_records_start_id".to_owned()));
+    }
 }
