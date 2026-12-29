@@ -331,7 +331,7 @@ async fn onvif_relays_crud_duplicate_detection_batch_enroll_and_staged_diagnose(
         "diagnostic pull must clean up temporary proxy"
     );
 
-    // 4. Batch enroll: 1 valid + 1 invalid -> enrolled=1, failed=1, duplicate=0.
+    // 4. Batch enroll: preserve input order across concurrent jobs and duplicate addresses.
     let br1 = call(
         &app,
         "onvif/devices/batch-enroll",
@@ -342,7 +342,8 @@ async fn onvif_relays_crud_duplicate_detection_batch_enroll_and_staged_diagnose(
             "default_network_zone": "zone-b",
             "items": [
                 {"xaddr": cam_xaddr, "name": "B区批量1"},
-                {"xaddr": "ftp://invalid-scheme/onvif", "name": "无效设备"}
+                {"xaddr": "ftp://invalid-scheme/onvif", "name": "无效设备"},
+                {"xaddr": cam_xaddr, "name": "重复设备"}
             ]
         })),
     )
@@ -351,7 +352,13 @@ async fn onvif_relays_crud_duplicate_detection_batch_enroll_and_staged_diagnose(
     let bv1 = read_json(br1).await;
     assert_eq!(bv1["enrolled"], 1);
     assert_eq!(bv1["failed"], 1);
-    assert_eq!(bv1["duplicate"], 0);
+    assert_eq!(bv1["duplicate"], 1);
+    assert_eq!(bv1["results"][0]["status"], "enrolled");
+    assert_eq!(bv1["results"][1]["status"], "failed");
+    assert_eq!(
+        bv1["results"][2]["existing_device_id"],
+        bv1["results"][0]["id"]
+    );
 
     // 5. Re-discover -> now flags already_enrolled=true!
     let dv2 = read_json(

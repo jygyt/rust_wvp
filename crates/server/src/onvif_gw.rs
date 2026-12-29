@@ -721,22 +721,9 @@ pub async fn batch_enroll(
         .map(|(id, xa)| (normalize_xaddr_key(&xa), id))
         .collect();
 
-    let mut enrolled = 0usize;
-    let mut duplicate = 0usize;
-    let mut failed = 0usize;
-    let mut results = Vec::with_capacity(p.items.len());
-    for item in &p.items {
-        let key = normalize_xaddr_key(&item.xaddr);
-        if let Some(eid) = existing.get(&key) {
-            duplicate += 1;
-            results.push(json!({
-                "xaddr": item.xaddr.trim(),
-                "ok": true,
-                "status": "duplicate",
-                "existing_device_id": eid,
-            }));
-            continue;
-        }
+    // Keep alternate credentials for the same endpoint in request order.
+    let mut groups = std::collections::HashMap::<String, Vec<(usize, EnrollInput)>>::new();
+    for (index, item) in p.items.iter().enumerate() {
         let input = EnrollInput {
             xaddr: item.xaddr.clone(),
             name: item.name.clone(),
@@ -753,42 +740,56 @@ pub async fn batch_enroll(
                 .clone()
                 .unwrap_or_else(|| p.default_network_zone.clone()),
         };
-        match enroll_one(&a, &input).await {
-            Ok(val) => {
-                enrolled += 1;
-                if let Some(id) = val["id"].as_str() {
-                    existing.insert(key, id.to_owned());
+        groups
+            .entry(normalize_xaddr_key(&item.xaddr))
+            .or_default()
+            .push((index, input));
+    }
+    let mut results = vec![Value::Null; p.items.len()];
+    let mut groups = groups.into_iter();
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        while jobs.len() < 4 {
+            let Some((key, items)) = groups.next() else {
+                break;
+            };
+            let mut known = existing.remove(&key);
+            let app = a.clone();
+            jobs.spawn(async move {
+                let mut output=Vec::new();
+                for (index,input) in items {
+                    let xaddr=input.xaddr.trim();
+                    let value=if let Some(id)=known.as_ref() {
+                        json!({"xaddr":xaddr,"ok":true,"status":"duplicate","existing_device_id":id})
+                    } else {
+                        match enroll_one(&app,&input).await {
+                            Ok(val)=>{
+                                known=val["id"].as_str().map(str::to_owned);
+                                json!({"xaddr":xaddr,"ok":true,"status":"enrolled","id":val["id"],"name":val["name"],
+                                    "network_zone":val["network_zone"],"profiles":val["profiles"].as_array().map_or(0,Vec::len)})
+                            }
+                            Err((Code::CONFLICT,msg))=>json!({"xaddr":xaddr,"ok":true,"status":"duplicate","error":msg}),
+                            Err((_,msg))=>json!({"xaddr":xaddr,"ok":false,"status":"failed","error":msg}),
+                        }
+                    };
+                    output.push((index,value));
                 }
-                results.push(json!({
-                    "xaddr": item.xaddr.trim(),
-                    "ok": true,
-                    "status": "enrolled",
-                    "id": val["id"],
-                    "name": val["name"],
-                    "network_zone": val["network_zone"],
-                    "profiles": val["profiles"].as_array().map_or(0, Vec::len),
-                }));
-            }
-            Err((Code::CONFLICT, msg)) => {
-                duplicate += 1;
-                results.push(json!({
-                    "xaddr": item.xaddr.trim(),
-                    "ok": true,
-                    "status": "duplicate",
-                    "error": msg,
-                }));
-            }
-            Err((_, msg)) => {
-                failed += 1;
-                results.push(json!({
-                    "xaddr": item.xaddr.trim(),
-                    "ok": false,
-                    "status": "failed",
-                    "error": msg,
-                }));
-            }
+                output
+            });
+        }
+        let Some(job) = jobs.join_next().await else {
+            break;
+        };
+        for (index, value) in job.map_err(internal)? {
+            results[index] = value;
         }
     }
+    let enrolled = results.iter().filter(|r| r["status"] == "enrolled").count();
+    let duplicate = results
+        .iter()
+        .filter(|r| r["status"] == "duplicate")
+        .count();
+    let failed = results.len() - enrolled - duplicate;
     audit::record(
         &a.db,
         &actor,
